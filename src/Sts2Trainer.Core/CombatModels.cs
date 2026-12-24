@@ -1,0 +1,282 @@
+using System;
+using System.Collections.Generic;
+
+namespace Sts2Trainer.Core;
+
+public enum CardCategory
+{
+    Attack,
+    Skill,
+    Power,
+    Status,
+    Curse,
+    Other
+}
+
+/// <summary>
+/// Semantic combat jobs extracted from BOTH DynamicVars/Keywords/TargetType AND card description text.
+/// </summary>
+[Flags]
+public enum CardRoles
+{
+    None = 0,
+    FrontloadDamage = 1 << 0,
+    AoE = 1 << 1,
+    Block = 1 << 2,
+    Weak = 1 << 3,
+    Vulnerable = 1 << 4,
+    StrengthDown = 1 << 5,
+    OtherDebuff = 1 << 6,
+    BuffScaling = 1 << 7,
+    Draw = 1 << 8,
+    EnergyOrStars = 1 << 9,
+    Sustain = 1 << 10,
+    Sly = 1 << 11,
+    DiscardSynergy = 1 << 12,
+    ExhaustSynergy = 1 << 13,
+    ForgeOrStarsPayoff = 1 << 14,
+    OstyOrSummon = 1 << 15
+}
+
+[Flags]
+public enum CardDynamics
+{
+    None = 0,
+    Exhaust = 1 << 0,
+    Innate = 1 << 1,
+    Retain = 1 << 2,
+    Ethereal = 1 << 3,
+    Unplayable = 1 << 4,
+    Enchanted = 1 << 5
+}
+
+public sealed record PlayerDefensePowers(
+    int Plating = 0,
+    int FrostOrbBlock = 0,
+    int Disintegration = 0,
+    int Buffer = 0,
+    int Intangible = 0,
+    int Strength = 0,
+    int Dexterity = 0,
+    int Weak = 0,
+    int Frail = 0,
+    bool NoBlock = false,
+    bool RetainsBlock = false);
+
+public sealed record AttackHitGroup(int SingleDamage, int Repeats)
+{
+    public int Total => Math.Max(0, SingleDamage) * Math.Max(0, Repeats);
+}
+
+public sealed record RelicSnapshot(
+    string Id,
+    string Title,
+    string DescriptionText,
+    int Counter = -1);
+
+public sealed record PowerInfoSnapshot(
+    string Id,
+    string Title,
+    int Amount,
+    bool IsDebuff,
+    string DescriptionText = "");
+
+public sealed record EnemyCombatSnapshot(
+    int Index,
+    string Id,
+    string Name,
+    int Hp,
+    int MaxHp,
+    int Block,
+    int Poison = 0,
+    int Doom = 0,
+    int Vulnerable = 0,
+    int Weak = 0,
+    int Plating = 0,
+    int HardenedShellRemaining = -1,
+    int SlipperyStacks = 0,
+    int Strength = 0,
+    IReadOnlyList<AttackHitGroup>? AttackHits = null,
+    IReadOnlyList<PowerInfoSnapshot>? AllPowers = null)
+{
+    public IReadOnlyList<AttackHitGroup> SafeHits => AttackHits ?? Array.Empty<AttackHitGroup>();
+    public IReadOnlyList<PowerInfoSnapshot> SafePowers => AllPowers ?? Array.Empty<PowerInfoSnapshot>();
+
+    public int TotalRawAttackDamage
+    {
+        get
+        {
+            int sum = 0;
+            foreach (AttackHitGroup h in SafeHits) sum += h.Total;
+            return sum;
+        }
+    }
+}
+
+public sealed record CardSnapshot(
+    string Id,
+    string Title,
+    CardCategory Category,
+    int Cost,
+    bool CostsX,
+    int StarCost,
+    bool IsUpgraded,
+    CardRoles Roles = CardRoles.None,
+    CardDynamics Dynamics = CardDynamics.None,
+    int DrawAmount = 0,
+    string DescriptionText = "",
+    // Concrete combat simulation stats (populated for hand cards; defaults to 0 outside combat)
+    bool IsPlayable = true,
+    bool TargetAllEnemies = false,
+    bool RequiresEnemyTarget = false,
+    int BaseDamage = 0,
+    int Hits = 1,
+    int EffectiveBlock = 0,
+    int AppliesVulnerable = 0,
+    int AppliesWeak = 0,
+    int AppliesStrengthDown = 0,
+    int AppliesPoison = 0,
+    int AppliesDoom = 0,
+    int GainsStrength = 0,
+    int GainsDexterity = 0,
+    int GainsPlating = 0,
+    int GainsEnergy = 0,
+    int GainsStars = 0,
+    int SelfHpLoss = 0,
+    // v3.4: Engine-derived upgrade deltas & non-commutative / periodic DCF mechanics
+    int UpgradeDamageDelta = 0,
+    int UpgradeBlockDelta = 0,
+    int UpgradeCostDelta = 0,
+    bool UpgradesAllHand = false,
+    bool UpgradesOneHand = false,
+    int PerTurnBlock = 0,
+    int PerTurnSelfHpLoss = 0,
+    int PerTurnDamage = 0,
+    int PerTurnStrength = 0,
+    int PerTurnDraw = 0,
+    int PerTurnEnergy = 0,
+    bool TriggerOnExhaustDraw = false,
+    int TriggerOnExhaustBlock = 0,
+    int TriggerOnAttackBlock = 0,
+    int TriggerOnCardPlayBlock = 0,
+    int TriggerOnCardPlayDamage = 0,
+    bool DoublesNextAttack = false,
+    bool DoublesNextSkill = false,
+    bool DoublesNextPower = false)
+{
+    public bool LeavesCycleAfterFirstPlay =>
+        Category == CardCategory.Power || Dynamics.HasFlag(CardDynamics.Exhaust);
+
+    public string FormatShortRoleTags()
+    {
+        var tags = new List<string>();
+        if (Roles.HasFlag(CardRoles.AoE)) tags.Add("群体");
+        else if (Roles.HasFlag(CardRoles.FrontloadDamage)) tags.Add("直伤");
+        if (Roles.HasFlag(CardRoles.Block)) tags.Add("格挡");
+        if (Roles.HasFlag(CardRoles.StrengthDown)) tags.Add("降攻");
+        if (Roles.HasFlag(CardRoles.Weak)) tags.Add("虚弱");
+        if (Roles.HasFlag(CardRoles.Vulnerable)) tags.Add("易伤");
+        if (Roles.HasFlag(CardRoles.OtherDebuff)) tags.Add("负面");
+        if (Roles.HasFlag(CardRoles.BuffScaling)) tags.Add("增益/成长");
+        if (Roles.HasFlag(CardRoles.Draw)) tags.Add(DrawAmount > 0 ? $"过牌+{DrawAmount}" : "过牌");
+        if (Roles.HasFlag(CardRoles.EnergyOrStars)) tags.Add("产费/星");
+        if (Roles.HasFlag(CardRoles.Sly)) tags.Add("狡诈");
+        if (Roles.HasFlag(CardRoles.DiscardSynergy)) tags.Add("弃牌联动");
+        if (Roles.HasFlag(CardRoles.ExhaustSynergy)) tags.Add("消耗联动");
+        if (Roles.HasFlag(CardRoles.ForgeOrStarsPayoff)) tags.Add("锻造/星核");
+        if (Roles.HasFlag(CardRoles.OstyOrSummon)) tags.Add("召唤/Osty");
+        if (Roles.HasFlag(CardRoles.Sustain)) tags.Add("续航");
+        if (Dynamics.HasFlag(CardDynamics.Exhaust)) tags.Add("消耗");
+        if (Dynamics.HasFlag(CardDynamics.Innate)) tags.Add("固有");
+        if (Dynamics.HasFlag(CardDynamics.Retain)) tags.Add("保留");
+        if (Dynamics.HasFlag(CardDynamics.Enchanted)) tags.Add("附魔");
+        return tags.Count == 0 ? "常规" : string.Join("·", tags);
+    }
+}
+
+public sealed record PotionSnapshot(
+    string Id,
+    string Title,
+    string DescriptionText,
+    bool IsActiveUsable,
+    bool IsAutomatic,
+    bool IsAoE = false,
+    int Damage = 0,
+    int Block = 0,
+    int Heal = 0,
+    int Draw = 0,
+    int Energy = 0,
+    int Strength = 0,
+    int Dexterity = 0,
+    int Vulnerable = 0,
+    int Weak = 0,
+    bool GrantsIntangibleOrBuffer = false);
+
+public sealed record CombatSnapshot(
+    string EncounterId,
+    int ActIndex,
+    int Floor,
+    int RoundNumber,
+    int TurnNumber,
+    int PlayerHp,
+    int PlayerMaxHp,
+    int PlayerBlock,
+    int Energy,
+    int MaxEnergy,
+    int Stars,
+    int BaseDrawPerTurn,
+    PlayerDefensePowers PlayerPowers,
+    IReadOnlyList<EnemyCombatSnapshot> Enemies,
+    IReadOnlyList<CardSnapshot> DrawPile,
+    IReadOnlyList<CardSnapshot> Hand,
+    IReadOnlyList<CardSnapshot> DiscardPile,
+    IReadOnlyList<CardSnapshot> ExhaustPile,
+    string RoomTypeTag = "Monster",
+    IReadOnlyList<PotionSnapshot>? Potions = null,
+    string EncounterTitle = "",
+    string CharacterTitle = "",
+    IReadOnlyList<RelicSnapshot>? Relics = null,
+    IReadOnlyList<PowerInfoSnapshot>? AllPlayerPowers = null,
+    int PostCombatHeal = 0)
+{
+    public IReadOnlyList<PotionSnapshot> SafePotions => Potions ?? Array.Empty<PotionSnapshot>();
+    public IReadOnlyList<RelicSnapshot> SafeRelics => Relics ?? Array.Empty<RelicSnapshot>();
+    public IReadOnlyList<PowerInfoSnapshot> SafePlayerPowers => AllPlayerPowers ?? Array.Empty<PowerInfoSnapshot>();
+}
+
+public sealed record DefenseOutcome(
+    int ExactHpLost,
+    int EffectiveEndBlock,
+    int TotalIncomingRaw,
+    int DisintegrationDamage,
+    int PlatingBonus,
+    int FrostBonus,
+    int BuffersConsumed,
+    int Overblock);
+
+public sealed record PlannedCardAction(
+    string CardTitle,
+    string? TargetEnemyName);
+
+public sealed record TurnPlanOption(
+    string Tag,
+    bool IsFullLethal,
+    int ExpectedHpLost,
+    int TotalDamageDealt,
+    int EnemiesKilled,
+    int RemainingEnergy,
+    double ScalingValue,
+    IReadOnlyList<PlannedCardAction> Steps);
+
+public sealed record CombatSolutionSummary(
+    DefenseOutcome CurrentDefenseIfEndNow,
+    bool HandHasPlayableDraw,
+    IReadOnlyList<string> PlayableDrawCardNames,
+    IReadOnlyList<TurnPlanOption> RecommendedPlans,
+    IReadOnlyList<string>? PotionSuggestions = null,
+    IReadOnlyList<string>? ControlSuggestions = null,
+    double EstimatedRemainingTurns = 3.0)
+{
+    public IReadOnlyList<string> SafePotionSuggestions => PotionSuggestions ?? Array.Empty<string>();
+    public IReadOnlyList<string> SafeControlSuggestions => ControlSuggestions ?? Array.Empty<string>();
+}

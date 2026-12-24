@@ -1,0 +1,153 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace Sts2Trainer.Core.Overworld;
+
+public sealed record RestSiteOptionSnapshot(
+    string OptionId,
+    string Title,
+    string Description,
+    bool IsEnabled);
+
+public sealed record RestSiteOptionEvaluation(
+    int Rank,
+    string OptionId,
+    string Title,
+    int Score,
+    string OneLineReason);
+
+public sealed record RestSiteAnalysisSummary(
+    int ActNumber,
+    int PlayerHp,
+    int PlayerMaxHp,
+    double HpRatio,
+    IReadOnlyList<RestSiteOptionEvaluation> RankedOptions,
+    IReadOnlyList<string> TopUpgradeSuggestions);
+
+/// <summary>
+/// Evaluates Rest Site (Campfire) decisions: Rest vs Smith vs Relic options (Dig/Lift/Clone/etc.),
+/// plus prioritizes the highest-impact upgradable cards in the player's deck.
+/// </summary>
+public static class RestSiteAnalyzer
+{
+    public static RestSiteAnalysisSummary Analyze(
+        IReadOnlyList<RestSiteOptionSnapshot> options,
+        IReadOnlyList<CardSnapshot> upgradableCards,
+        int playerHp,
+        int playerMaxHp,
+        int actIndex,
+        bool bossSoon = false)
+    {
+        int actNumber = Math.Max(1, actIndex + 1);
+        double hpRatio = playerMaxHp > 0 ? Math.Clamp((double)playerHp / playerMaxHp, 0.0, 1.0) : 1.0;
+
+        // Rank upgradable cards by practical impact (Engine / Debuff / AoE / Scaling > basic Strike/Defend)
+        List<string> topUpgrades = upgradableCards
+            .GroupBy(c => c.Id)
+            .Select(g => g.First())
+            .OrderByDescending(ScoreCardForUpgrade)
+            .Take(3)
+            .Select(c => $"{c.Title} ({c.FormatShortRoleTags()})")
+            .ToList();
+
+        var scored = new List<(RestSiteOptionSnapshot Opt, double Score, string Reason)>();
+        foreach (RestSiteOptionSnapshot opt in options)
+        {
+            if (!opt.IsEnabled) continue;
+
+            string id = opt.OptionId.ToUpperInvariant();
+            string cleanTitle = CardTextSemanticParser.StripFormatting(opt.Title);
+            string cleanDesc = CardTextSemanticParser.StripFormatting(opt.Description);
+            string full = $"{id} {cleanTitle} {cleanDesc}".ToLowerInvariant();
+
+            double score = 50.0;
+            string reason;
+
+            if (id.Contains("HEAL") || full.Contains("休息") || full.Contains("回复") || full.Contains("rest"))
+            {
+                if (hpRatio < 0.40 || (bossSoon && hpRatio < 0.58))
+                {
+                    score = 86.0;
+                    reason = $"血线告急({hpRatio * 100:F0}%)，优先回血保命防暴毙";
+                }
+                else if (hpRatio < 0.62)
+                {
+                    score = 68.0;
+                    reason = $"血量偏低({hpRatio * 100:F0}%)，若前方有精英/Boss 建议稳血";
+                }
+                else
+                {
+                    score = 32.0;
+                    reason = $"血量健康({hpRatio * 100:F0}%)，回血收益低，优先敲牌或特殊选项";
+                }
+            }
+            else if (id.Contains("SMITH") || full.Contains("锻造") || full.Contains("升级") || full.Contains("smith"))
+            {
+                if (upgradableCards.Count == 0)
+                {
+                    score = 15.0;
+                    reason = "当前牌组无可升级卡牌";
+                }
+                else
+                {
+                    score = hpRatio >= 0.55 ? 82.0 : 56.0;
+                    string top = topUpgrades.Count > 0 ? $"建议优先升级【{topUpgrades[0]}】" : "稳定提升核心卡强度";
+                    reason = top;
+                }
+            }
+            else if (id.Contains("LIFT") || full.Contains("举重") || full.Contains("力量"))
+            {
+                score = hpRatio >= 0.50 ? 78.0 : 52.0;
+                reason = "永久 +1 力量全卡组受益，通常优于普通升级";
+            }
+            else if (id.Contains("DIG") || full.Contains("挖掘") || full.Contains("遗物"))
+            {
+                score = hpRatio >= 0.55 ? 76.0 : 48.0;
+                reason = "免费获取遗物长期上限高（血线健康时优选）";
+            }
+            else if (id.Contains("CLONE") || full.Contains("复制"))
+            {
+                score = hpRatio >= 0.55 ? 80.0 : 50.0;
+                reason = "复制附魔/核心卡可产生质变";
+            }
+            else
+            {
+                score = 62.0;
+                reason = string.IsNullOrWhiteSpace(cleanDesc) ? "特殊火堆选项，结合当前构筑权衡" : cleanDesc;
+            }
+
+            scored.Add((opt, score, reason));
+        }
+
+        List<RestSiteOptionEvaluation> ranked = scored
+            .OrderByDescending(x => x.Score)
+            .Select((x, idx) => new RestSiteOptionEvaluation(
+                Rank: idx + 1,
+                OptionId: x.Opt.OptionId,
+                Title: CardTextSemanticParser.StripFormatting(x.Opt.Title),
+                Score: (int)Math.Round(x.Score),
+                OneLineReason: x.Reason))
+            .ToList();
+
+        return new RestSiteAnalysisSummary(actNumber, playerHp, playerMaxHp, hpRatio, ranked, topUpgrades);
+    }
+
+    private static double ScoreCardForUpgrade(CardSnapshot c)
+    {
+        double s = 10.0;
+        bool isBasicStrikeOrDefend = c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
+                                     c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase);
+        if (isBasicStrikeOrDefend) s -= 20.0;
+        if (c.Category == CardCategory.Power) s += 16.0;
+        if (c.Roles.HasFlag(CardRoles.Draw)) s += 14.0;
+        if (c.Roles.HasFlag(CardRoles.EnergyOrStars)) s += 15.0;
+        if (c.Roles.HasFlag(CardRoles.Vulnerable) || c.Roles.HasFlag(CardRoles.Weak) || c.Roles.HasFlag(CardRoles.StrengthDown)) s += 12.0;
+        if (c.Roles.HasFlag(CardRoles.AoE)) s += 11.0;
+        if (c.Roles.HasFlag(CardRoles.BuffScaling)) s += 10.0;
+        if (c.Roles.HasFlag(CardRoles.FrontloadDamage)) s += 6.0;
+        if (c.Roles.HasFlag(CardRoles.Block)) s += 5.0;
+        if (c.Cost >= 2) s += 4.0; // Upgrading 2+ cost cards often cuts cost or scales big numbers
+        return s;
+    }
+}

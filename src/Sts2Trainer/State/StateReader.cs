@@ -1,0 +1,852 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.Powers;
+using MegaCrit.Sts2.Core.Hooks;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Orbs;
+using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.MonsterMoves.Intents;
+using MegaCrit.Sts2.Core.Nodes.Combat;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
+using MegaCrit.Sts2.Core.Entities.Potions;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.ValueProps;
+using Sts2Trainer.Core;
+
+namespace Sts2Trainer.State;
+
+public static class StateReader
+{
+    private static Dictionary<Type, PowerType>? _powerTypeLookup;
+
+    private static PowerType ResolvePowerType(Type powerModelType)
+    {
+        if (_powerTypeLookup == null)
+        {
+            var dict = new Dictionary<Type, PowerType>();
+            try
+            {
+                foreach (PowerModel power in ModelDb.AllPowers)
+                {
+                    dict[power.GetType()] = power.Type;
+                }
+            }
+            catch
+            {
+                // Keep empty map fallback
+            }
+
+            _powerTypeLookup = dict;
+        }
+
+        return _powerTypeLookup.TryGetValue(powerModelType, out PowerType pt) ? pt : PowerType.None;
+    }
+
+    public static CardCategory MapCategory(CardType type) => type switch
+    {
+        CardType.Attack => CardCategory.Attack,
+        CardType.Skill => CardCategory.Skill,
+        CardType.Power => CardCategory.Power,
+        CardType.Status => CardCategory.Status,
+        CardType.Curse => CardCategory.Curse,
+        _ => CardCategory.Other
+    };
+
+    public static CardSnapshot ToCardSnapshot(CardModel card, CombatState? combatState = null, Player? player = null, bool inHand = false)
+    {
+        int cost = 0;
+        bool costsX = false;
+        try
+        {
+            costsX = card.EnergyCost.CostsX;
+            cost = costsX ? -1 : card.EnergyCost.GetWithModifiers(CostModifiers.All);
+        }
+        catch
+        {
+            cost = card.EnergyCost.Canonical;
+        }
+
+        int starCost = 0;
+        try
+        {
+            starCost = Math.Max(0, card.GetStarCostWithModifiers());
+        }
+        catch
+        {
+            starCost = Math.Max(0, card.CanonicalStarCost);
+        }
+
+        string title;
+        try
+        {
+            title = string.IsNullOrWhiteSpace(card.Title) ? card.Id.Entry : card.Title;
+        }
+        catch
+        {
+            title = card.Id.Entry;
+        }
+
+        string rawDesc = string.Empty;
+        try
+        {
+            rawDesc = card.GetDescriptionForPile(inHand ? PileType.Hand : PileType.None);
+        }
+        catch
+        {
+            try { rawDesc = card.Description.GetFormattedText(); } catch { rawDesc = string.Empty; }
+        }
+
+        string cleanDesc = CardTextSemanticParser.StripFormatting(rawDesc);
+        ParsedTextSemantics textSem = CardTextSemanticParser.Parse(cleanDesc);
+
+        CardRoles roles = textSem.ExtraRoles;
+        CardDynamics dynamics = ExtractDynamics(card) | textSem.ExtraDynamics;
+        int drawAmount = textSem.EstimatedDraw;
+        int baseDamage = 0;
+        int hits = 1;
+        int baseBlock = 0;
+        int appliesVuln = textSem.EstimatedVulnerable;
+        int appliesWeak = textSem.EstimatedWeak;
+        int appliesStrDown = textSem.EstimatedStrengthDown;
+        int appliesPoison = 0;
+        int appliesDoom = 0;
+        int gainsStr = 0;
+        int gainsDex = 0;
+        int gainsPlating = textSem.EstimatedPlating;
+        int gainsEnergy = 0;
+        int gainsStars = 0;
+        int selfHpLoss = 0;
+
+        if (card.Type == CardType.Power)
+        {
+            roles |= CardRoles.BuffScaling;
+        }
+
+        try
+        {
+            if (card.Keywords.Contains(CardKeyword.Sly))
+            {
+                roles |= CardRoles.Sly | CardRoles.DiscardSynergy;
+            }
+        }
+        catch { }
+
+        bool isAllEnemies = card.TargetType == TargetType.AllEnemies || textSem.IsAoE;
+        bool requiresEnemyTarget = card.TargetType == TargetType.AnyEnemy;
+
+        try
+        {
+            foreach (DynamicVar dv in card.DynamicVars.Values)
+            {
+                int val = (int)Math.Floor(dv.BaseValue);
+                switch (dv)
+                {
+                    case DamageVar:
+                    case CalculatedDamageVar:
+                    case OstyDamageVar:
+                        roles |= CardRoles.FrontloadDamage;
+                        if (isAllEnemies) roles |= CardRoles.AoE;
+                        baseDamage = Math.Max(baseDamage, val);
+                        break;
+
+                    case HitCountVar:
+                    case RepeatVar:
+                        if (val > 1) hits = Math.Max(hits, val);
+                        break;
+
+                    case BlockVar:
+                    case CalculatedBlockVar:
+                        roles |= CardRoles.Block;
+                        baseBlock = Math.Max(baseBlock, val);
+                        break;
+
+                    case CardsVar:
+                        if (val > 0)
+                        {
+                            roles |= CardRoles.Draw;
+                            drawAmount = Math.Max(drawAmount, val);
+                        }
+                        break;
+
+                    case EnergyVar:
+                        if (val > 0)
+                        {
+                            roles |= CardRoles.EnergyOrStars;
+                            gainsEnergy = Math.Max(gainsEnergy, val);
+                        }
+                        break;
+
+                    case StarsVar:
+                        if (val > 0)
+                        {
+                            roles |= CardRoles.EnergyOrStars;
+                            gainsStars = Math.Max(gainsStars, val);
+                        }
+                        break;
+
+                    case ForgeVar:
+                        roles |= CardRoles.ForgeOrStarsPayoff | CardRoles.BuffScaling;
+                        break;
+
+                    case SummonVar:
+                        roles |= CardRoles.OstyOrSummon | CardRoles.BuffScaling;
+                        break;
+
+                    case HealVar:
+                        roles |= CardRoles.Sustain;
+                        break;
+
+                    case HpLossVar:
+                        if (val > 0) selfHpLoss = Math.Max(selfHpLoss, val);
+                        break;
+
+                    case PowerVar<VulnerablePower>:
+                        roles |= CardRoles.Vulnerable;
+                        appliesVuln = Math.Max(appliesVuln, val);
+                        break;
+
+                    case PowerVar<WeakPower>:
+                        roles |= CardRoles.Weak;
+                        appliesWeak = Math.Max(appliesWeak, val);
+                        break;
+
+                    case PowerVar<PoisonPower>:
+                        roles |= CardRoles.OtherDebuff;
+                        appliesPoison = Math.Max(appliesPoison, val);
+                        break;
+
+                    case PowerVar<DoomPower>:
+                        roles |= CardRoles.OtherDebuff;
+                        appliesDoom = Math.Max(appliesDoom, val);
+                        break;
+
+                    case PowerVar<StrengthPower>:
+                        if (val > 0 && card.TargetType == TargetType.Self)
+                        {
+                            roles |= CardRoles.BuffScaling;
+                            gainsStr = Math.Max(gainsStr, val);
+                        }
+                        else if (val < 0 || card.TargetType is TargetType.AnyEnemy or TargetType.AllEnemies)
+                        {
+                            roles |= CardRoles.StrengthDown;
+                            appliesStrDown = Math.Max(appliesStrDown, Math.Abs(val));
+                        }
+                        break;
+
+                    case PowerVar<DexterityPower>:
+                        if (val > 0)
+                        {
+                            roles |= CardRoles.BuffScaling;
+                            gainsDex = Math.Max(gainsDex, val);
+                        }
+                        break;
+
+                    case PowerVar<PlatingPower>:
+                        if (val > 0)
+                        {
+                            roles |= CardRoles.Block | CardRoles.BuffScaling;
+                            gainsPlating = Math.Max(gainsPlating, val);
+                        }
+                        break;
+
+                    default:
+                        Type dvType = dv.GetType();
+                        if (dvType.IsGenericType && dvType.GetGenericTypeDefinition() == typeof(PowerVar<>))
+                        {
+                            Type powerTypeArg = dvType.GetGenericArguments()[0];
+                            PowerType pType = ResolvePowerType(powerTypeArg);
+                            if (pType == PowerType.Debuff) roles |= CardRoles.OtherDebuff;
+                            else if (pType == PowerType.Buff) roles |= CardRoles.BuffScaling;
+                        }
+                        break;
+                }
+            }
+        }
+        catch { }
+
+        if (card.Type == CardType.Attack && !roles.HasFlag(CardRoles.FrontloadDamage))
+        {
+            roles |= CardRoles.FrontloadDamage;
+            if (isAllEnemies) roles |= CardRoles.AoE;
+        }
+
+        // If Power card has periodic self-HP loss (e.g. Crimson Mantle), that HP loss occurs on future turns, not immediately.
+        if (card.Type == CardType.Power && textSem.PerTurnSelfHpLoss > 0)
+        {
+            selfHpLoss = 0;
+        }
+
+        // If Power card only grants block on future turns (e.g. "每回合开始获得7格挡"), do not count it as immediate this-turn block.
+        if (card.Type == CardType.Power && textSem.PerTurnBlock > 0 &&
+            (cleanDesc.Contains("每回合开始") || cleanDesc.ToLowerInvariant().Contains("start of your turn")))
+        {
+            baseBlock = 0;
+        }
+
+        // Compute engine-accurate upgrade deltas for unupgraded hand cards (supports Armaments / Armaments+ sequencing!)
+        int upgradeDmgDelta = 0;
+        int upgradeBlkDelta = 0;
+        int upgradeCostDelta = 0;
+        if (inHand && !card.IsUpgraded && card.IsUpgradable)
+        {
+            try
+            {
+                CardModel clone = card.CreateClone();
+                clone.UpgradeInternal(silent: true);
+
+                if (!costsX && !clone.EnergyCost.CostsX)
+                {
+                    upgradeCostDelta = clone.EnergyCost.Canonical - card.EnergyCost.Canonical;
+                }
+
+                int upDmg = 0;
+                int upBlk = 0;
+                foreach (DynamicVar dv in clone.DynamicVars.Values)
+                {
+                    int v = (int)Math.Floor(dv.BaseValue);
+                    if (dv is DamageVar or CalculatedDamageVar or OstyDamageVar) upDmg = Math.Max(upDmg, v);
+                    else if (dv is BlockVar or CalculatedBlockVar) upBlk = Math.Max(upBlk, v);
+                }
+
+                if (baseDamage > 0 && upDmg > baseDamage) upgradeDmgDelta = upDmg - baseDamage;
+                if (baseBlock > 0 && upBlk > baseBlock) upgradeBlkDelta = upBlk - baseBlock;
+            }
+            catch { }
+        }
+
+        // Compute engine-accurate player-side modified damage & block when inside live combat.
+        int effectiveDamage = baseDamage;
+        int effectiveBlock = baseBlock;
+        bool isPlayable = !dynamics.HasFlag(CardDynamics.Unplayable);
+
+        if (inHand && combatState != null && player != null)
+        {
+            try
+            {
+                isPlayable = card.CanPlay();
+            }
+            catch
+            {
+                isPlayable = !dynamics.HasFlag(CardDynamics.Unplayable);
+            }
+
+            if (baseDamage > 0)
+            {
+                try
+                {
+                    // Pass target=null so Hook applies player Strength/Weak/Vigor/Relics WITHOUT baking target Vulnerable
+                    // (target Vulnerable is applied per-enemy dynamically during Beam Search sequencing).
+                    decimal mod = Hook.ModifyDamage(
+                        player.RunState,
+                        combatState,
+                        null,
+                        player.Creature,
+                        baseDamage,
+                        ValueProp.Move,
+                        card,
+                        null,
+                        ModifyDamageHookType.All,
+                        CardPreviewMode.Normal,
+                        out _);
+                    effectiveDamage = Math.Max(0, (int)Math.Floor(mod));
+                }
+                catch
+                {
+                    effectiveDamage = baseDamage;
+                }
+            }
+
+            if (baseBlock > 0)
+            {
+                try
+                {
+                    decimal modBlk = Hook.ModifyBlock(
+                        combatState,
+                        player.Creature,
+                        baseBlock,
+                        ValueProp.Move,
+                        card,
+                        null,
+                        out _);
+                    effectiveBlock = Math.Max(0, (int)Math.Floor(modBlk));
+                }
+                catch
+                {
+                    effectiveBlock = baseBlock;
+                }
+            }
+        }
+
+        return new CardSnapshot(
+            Id: card.Id.Entry,
+            Title: title,
+            Category: MapCategory(card.Type),
+            Cost: cost,
+            CostsX: costsX,
+            StarCost: starCost,
+            IsUpgraded: card.IsUpgraded,
+            Roles: roles,
+            Dynamics: dynamics,
+            DrawAmount: drawAmount,
+            DescriptionText: cleanDesc,
+            IsPlayable: isPlayable,
+            TargetAllEnemies: isAllEnemies,
+            RequiresEnemyTarget: requiresEnemyTarget,
+            BaseDamage: effectiveDamage,
+            Hits: hits,
+            EffectiveBlock: effectiveBlock,
+            AppliesVulnerable: appliesVuln,
+            AppliesWeak: appliesWeak,
+            AppliesStrengthDown: appliesStrDown,
+            AppliesPoison: appliesPoison,
+            AppliesDoom: appliesDoom,
+            GainsStrength: gainsStr,
+            GainsDexterity: gainsDex,
+            GainsPlating: gainsPlating,
+            GainsEnergy: gainsEnergy,
+            GainsStars: gainsStars,
+            SelfHpLoss: selfHpLoss,
+            UpgradeDamageDelta: upgradeDmgDelta,
+            UpgradeBlockDelta: upgradeBlkDelta,
+            UpgradeCostDelta: upgradeCostDelta,
+            UpgradesAllHand: textSem.UpgradesAllHand,
+            UpgradesOneHand: textSem.UpgradesOneHand,
+            PerTurnBlock: textSem.PerTurnBlock,
+            PerTurnSelfHpLoss: textSem.PerTurnSelfHpLoss,
+            PerTurnDamage: textSem.PerTurnDamage,
+            PerTurnStrength: textSem.PerTurnStrength,
+            PerTurnDraw: textSem.PerTurnDraw,
+            PerTurnEnergy: textSem.PerTurnEnergy,
+            TriggerOnExhaustDraw: textSem.TriggerOnExhaustDraw,
+            TriggerOnExhaustBlock: textSem.TriggerOnExhaustBlock,
+            TriggerOnAttackBlock: textSem.TriggerOnAttackBlock,
+            TriggerOnCardPlayBlock: textSem.TriggerOnCardPlayBlock,
+            TriggerOnCardPlayDamage: textSem.TriggerOnCardPlayDamage,
+            DoublesNextAttack: textSem.DoublesNextAttack,
+            DoublesNextSkill: textSem.DoublesNextSkill,
+            DoublesNextPower: textSem.DoublesNextPower);
+    }
+
+    private static CardDynamics ExtractDynamics(CardModel card)
+    {
+        CardDynamics dynamics = CardDynamics.None;
+        try
+        {
+            IReadOnlySet<CardKeyword> kws = card.Keywords;
+            if (kws.Contains(CardKeyword.Exhaust)) dynamics |= CardDynamics.Exhaust;
+            if (kws.Contains(CardKeyword.Innate)) dynamics |= CardDynamics.Innate;
+            if (kws.Contains(CardKeyword.Retain)) dynamics |= CardDynamics.Retain;
+            if (kws.Contains(CardKeyword.Ethereal)) dynamics |= CardDynamics.Ethereal;
+            if (kws.Contains(CardKeyword.Unplayable)) dynamics |= CardDynamics.Unplayable;
+        }
+        catch { }
+
+        try
+        {
+            if (card.Enchantment != null) dynamics |= CardDynamics.Enchanted;
+        }
+        catch { }
+
+        return dynamics;
+    }
+
+    public static IReadOnlyList<CardSnapshot> ReadPile(CardPile? pile, CombatState? combatState = null, Player? player = null, bool inHand = false)
+    {
+        if (pile == null || pile.Cards.Count == 0)
+        {
+            return Array.Empty<CardSnapshot>();
+        }
+
+        var list = new List<CardSnapshot>(pile.Cards.Count);
+        foreach (CardModel card in pile.Cards)
+        {
+            list.Add(ToCardSnapshot(card, combatState, player, inHand));
+        }
+
+        return list;
+    }
+
+    public static Player? GetLocalPlayer(CombatState? combatState = null)
+    {
+        if (combatState != null)
+        {
+            Player? me = LocalContext.GetMe(combatState);
+            if (me != null) return me;
+        }
+
+        IRunState? runState = combatState?.RunState ?? RunManager.Instance.DebugOnlyGetState();
+        if (runState != null)
+        {
+            return LocalContext.GetMe(runState) ?? runState.Players.FirstOrDefault();
+        }
+
+        return null;
+    }
+
+    public static CombatSnapshot? TryReadCombat(CombatState? combatState)
+    {
+        if (combatState == null) return null;
+
+        Player? player = GetLocalPlayer(combatState);
+        PlayerCombatState? pcs = player?.PlayerCombatState;
+        if (player == null || pcs == null) return null;
+
+        Creature playerCreature = player.Creature;
+        PlayerDefensePowers playerPowers = ReadPlayerPowers(playerCreature, pcs);
+        IReadOnlyList<Creature> allyTargets = combatState.Allies;
+
+        var aliveRaw = new List<(int OrigIdx, Creature Creature, string BaseName, float ScreenX)>();
+        int idx = 0;
+        foreach (Creature enemy in combatState.Enemies)
+        {
+            if (enemy.IsAlive && enemy.Monster != null)
+            {
+                string baseName;
+                try { baseName = enemy.Name; } catch { baseName = enemy.Monster.Id.Entry; }
+
+                float screenX = idx * 100f;
+                try
+                {
+                    NCreature? node = NCombatRoom.Instance?.GetCreatureNode(enemy);
+                    if (node != null && Godot.GodotObject.IsInstanceValid(node))
+                    {
+                        screenX = node.GlobalPosition.X;
+                    }
+                }
+                catch { }
+
+                aliveRaw.Add((idx, enemy, baseName, screenX));
+            }
+            idx++;
+        }
+
+        // Sort left-to-right by screen X so multi-enemy labels like "花园鳗[左2·19血]" match visual order!
+        var orderedAlive = aliveRaw.OrderBy(e => e.ScreenX).ThenBy(e => e.OrigIdx).ToList();
+        var nameTotals = orderedAlive
+            .GroupBy(e => e.BaseName)
+            .ToDictionary(g => g.Key, g => g.Count());
+        var nameCursor = new Dictionary<string, int>();
+
+        var enemies = new List<EnemyCombatSnapshot>(orderedAlive.Count);
+        foreach (var item in orderedAlive)
+        {
+            Creature enemy = item.Creature;
+            string displayName = item.BaseName;
+            if (nameTotals[item.BaseName] > 1)
+            {
+                int pos = nameCursor.GetValueOrDefault(item.BaseName, 0) + 1;
+                nameCursor[item.BaseName] = pos;
+                displayName = $"{item.BaseName}[左{pos}·{enemy.CurrentHp}血]";
+            }
+
+            var hitGroups = new List<AttackHitGroup>();
+            IReadOnlyList<AbstractIntent>? intents = enemy.Monster!.NextMove?.Intents;
+            if (intents != null)
+            {
+                foreach (AbstractIntent intent in intents)
+                {
+                    if (intent is AttackIntent attackIntent)
+                    {
+                        int single = 0;
+                        int repeats = Math.Max(1, attackIntent.Repeats);
+                        try { single = attackIntent.GetSingleDamage(allyTargets, enemy); } catch { single = 0; }
+                        hitGroups.Add(new AttackHitGroup(single, repeats));
+                    }
+                }
+            }
+
+            int hardenedRemaining = -1;
+            HardenedShellPower? shell = enemy.Powers.OfType<HardenedShellPower>().FirstOrDefault();
+            if (shell != null)
+            {
+                hardenedRemaining = Math.Max(0, shell.DisplayAmount);
+            }
+
+            enemies.Add(new EnemyCombatSnapshot(
+                Index: item.OrigIdx,
+                Id: enemy.Monster.Id.Entry,
+                Name: displayName,
+                Hp: enemy.CurrentHp,
+                MaxHp: enemy.MaxHp,
+                Block: enemy.Block,
+                Poison: SafePowerAmount<PoisonPower>(enemy),
+                Doom: SafePowerAmount<DoomPower>(enemy),
+                Vulnerable: SafePowerAmount<VulnerablePower>(enemy),
+                Weak: SafePowerAmount<WeakPower>(enemy),
+                Plating: SafePowerAmount<PlatingPower>(enemy),
+                HardenedShellRemaining: hardenedRemaining,
+                SlipperyStacks: SafePowerAmount<SlipperyPower>(enemy),
+                Strength: SafePowerAmount<StrengthPower>(enemy),
+                AttackHits: hitGroups,
+                AllPowers: ReadAllPowers(enemy)));
+        }
+
+        int floor = combatState.RunState is RunState rs ? rs.TotalFloor : 0;
+        int actIndex = combatState.RunState is RunState rsAct ? rsAct.CurrentActIndex : 0;
+        string encounterId = combatState.Encounter?.Id.Entry ?? "unknown_encounter";
+        string encounterTitle = encounterId;
+        try
+        {
+            string loc = combatState.Encounter?.Title.GetFormattedText() ?? "";
+            if (!string.IsNullOrWhiteSpace(loc)) encounterTitle = loc;
+        }
+        catch { }
+
+        string charTitle = player.Character.Id.Entry;
+        try
+        {
+            string locChar = player.Character.Title.GetFormattedText();
+            if (!string.IsNullOrWhiteSpace(locChar)) charTitle = locChar;
+        }
+        catch { }
+
+        string roomTypeTag = combatState.Encounter?.RoomType switch
+        {
+            RoomType.Boss => "Boss",
+            RoomType.Elite => "Elite",
+            _ => "Monster"
+        };
+
+        IReadOnlyList<RelicSnapshot> relics = ReadRelics(player);
+        int postCombatHeal = EstimatePostCombatHeal(relics);
+
+        return new CombatSnapshot(
+            EncounterId: encounterId,
+            ActIndex: actIndex,
+            Floor: floor,
+            RoundNumber: combatState.RoundNumber,
+            TurnNumber: pcs.TurnNumber,
+            PlayerHp: playerCreature.CurrentHp,
+            PlayerMaxHp: playerCreature.MaxHp,
+            PlayerBlock: playerCreature.Block,
+            Energy: pcs.Energy,
+            MaxEnergy: pcs.MaxEnergy,
+            Stars: pcs.Stars,
+            BaseDrawPerTurn: CombatManager.baseHandDrawCount,
+            PlayerPowers: playerPowers,
+            Enemies: enemies,
+            DrawPile: ReadPile(pcs.DrawPile),
+            Hand: ReadPile(pcs.Hand, combatState, player, inHand: true),
+            DiscardPile: ReadPile(pcs.DiscardPile),
+            ExhaustPile: ReadPile(pcs.ExhaustPile),
+            RoomTypeTag: roomTypeTag,
+            Potions: ReadPotions(player),
+            EncounterTitle: encounterTitle,
+            CharacterTitle: charTitle,
+            Relics: relics,
+            AllPlayerPowers: ReadAllPowers(playerCreature),
+            PostCombatHeal: postCombatHeal);
+    }
+
+    public static string ReadBossDisplayName(RunState? rs)
+    {
+        if (rs == null) return "未知Boss";
+        try
+        {
+            EncounterModel? boss = rs.Act?.BossEncounter;
+            if (boss == null) return "未知Boss";
+            string title = boss.Title.GetFormattedText();
+            return string.IsNullOrWhiteSpace(title) ? boss.Id.Entry : title;
+        }
+        catch
+        {
+            try { return rs.Act?.BossEncounter?.Id.Entry ?? "未知Boss"; } catch { return "未知Boss"; }
+        }
+    }
+
+    public static string ReadCharacterDisplayName(Player? player)
+    {
+        if (player == null) return "未知角色";
+        try
+        {
+            string t = player.Character.Title.GetFormattedText();
+            return string.IsNullOrWhiteSpace(t) ? player.Character.Id.Entry : t;
+        }
+        catch
+        {
+            return player.Character.Id.Entry;
+        }
+    }
+
+    public static IReadOnlyList<RelicSnapshot> ReadRelics(Player? player)
+    {
+        if (player == null) return Array.Empty<RelicSnapshot>();
+        var list = new List<RelicSnapshot>();
+        try
+        {
+            foreach (RelicModel r in player.Relics)
+            {
+                string title;
+                try { title = r.Title.GetFormattedText(); } catch { title = r.Id.Entry; }
+                string desc = string.Empty;
+                try { desc = CardTextSemanticParser.StripFormatting(r.DynamicDescription.GetFormattedText()); } catch { }
+                int counter = -1;
+                try { if (r.ShowCounter) counter = r.DisplayAmount; } catch { }
+                list.Add(new RelicSnapshot(r.Id.Entry, title, desc, counter));
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    public static int EstimatePostCombatHeal(IReadOnlyList<RelicSnapshot> relics)
+    {
+        int heal = 0;
+        foreach (RelicSnapshot r in relics)
+        {
+            string id = r.Id.ToUpperInvariant();
+            if (id.Contains("BURNING_BLOOD")) { heal += 6; continue; }
+            if (id.Contains("BLACK_BLOOD")) { heal += 12; continue; }
+            string d = r.DescriptionText;
+            if (d.Contains("战斗结束") && (d.Contains("回复") || d.Contains("恢复")))
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(d, @"(?:回复|恢复)\s*(\d+)");
+                if (m.Success && int.TryParse(m.Groups[1].Value, out int v)) heal += v;
+            }
+        }
+        return heal;
+    }
+
+    public static IReadOnlyList<PowerInfoSnapshot> ReadAllPowers(Creature creature)
+    {
+        var list = new List<PowerInfoSnapshot>();
+        try
+        {
+            foreach (PowerModel p in creature.Powers)
+            {
+                string title;
+                try { title = p.Title.GetFormattedText(); } catch { title = p.Id.Entry; }
+                string desc = string.Empty;
+                try
+                {
+                    desc = p.HasSmartDescription
+                        ? CardTextSemanticParser.StripFormatting(p.SmartDescription.GetFormattedText())
+                        : CardTextSemanticParser.StripFormatting(p.Description.GetFormattedText());
+                }
+                catch { }
+
+                list.Add(new PowerInfoSnapshot(
+                    Id: p.Id.Entry,
+                    Title: title,
+                    Amount: p.DisplayAmount,
+                    IsDebuff: p.TypeForCurrentAmount == PowerType.Debuff,
+                    DescriptionText: desc));
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    public static IReadOnlyList<PotionSnapshot> ReadPotions(Player player)
+    {
+        var list = new List<PotionSnapshot>();
+        try
+        {
+            foreach (PotionModel p in player.Potions)
+            {
+                string title;
+                try { title = p.Title.GetFormattedText(); } catch { title = p.Id.Entry; }
+                string desc;
+                try { desc = CardTextSemanticParser.StripFormatting(p.DynamicDescription.GetFormattedText()); } catch { desc = string.Empty; }
+
+                int dmg = 0, blk = 0, heal = 0, draw = 0, energy = 0, str = 0, dex = 0, vuln = 0, weak = 0;
+                bool isAoE = p.TargetType == TargetType.AllEnemies || desc.Contains("所有敌人") || desc.ToLowerInvariant().Contains("all enemies");
+                bool intangOrBuf = desc.Contains("无实体") || desc.Contains("缓冲") || desc.ToLowerInvariant().Contains("intangible") || desc.ToLowerInvariant().Contains("buffer");
+
+                try
+                {
+                    foreach (DynamicVar dv in p.DynamicVars.Values)
+                    {
+                        int v = (int)Math.Floor(dv.BaseValue);
+                        switch (dv)
+                        {
+                            case DamageVar: dmg = Math.Max(dmg, v); break;
+                            case BlockVar: blk = Math.Max(blk, v); break;
+                            case HealVar: heal = Math.Max(heal, v); break;
+                            case CardsVar: draw = Math.Max(draw, v); break;
+                            case EnergyVar: energy = Math.Max(energy, v); break;
+                            case PowerVar<StrengthPower>: str = Math.Max(str, v); break;
+                            case PowerVar<DexterityPower>: dex = Math.Max(dex, v); break;
+                            case PowerVar<VulnerablePower>: vuln = Math.Max(vuln, v); break;
+                            case PowerVar<WeakPower>: weak = Math.Max(weak, v); break;
+                        }
+                    }
+                }
+                catch { }
+
+                bool activeUsable = p.Usage is PotionUsage.CombatOnly or PotionUsage.AnyTime;
+                bool isAuto = p.Usage == PotionUsage.Automatic;
+
+                list.Add(new PotionSnapshot(
+                    Id: p.Id.Entry,
+                    Title: title,
+                    DescriptionText: desc,
+                    IsActiveUsable: activeUsable,
+                    IsAutomatic: isAuto,
+                    IsAoE: isAoE,
+                    Damage: dmg,
+                    Block: blk,
+                    Heal: heal,
+                    Draw: draw,
+                    Energy: energy,
+                    Strength: str,
+                    Dexterity: dex,
+                    Vulnerable: vuln,
+                    Weak: weak,
+                    GrantsIntangibleOrBuffer: intangOrBuf));
+            }
+        }
+        catch { }
+
+        return list;
+    }
+
+    private static PlayerDefensePowers ReadPlayerPowers(Creature c, PlayerCombatState pcs)
+    {
+        int frostBlock = 0;
+        try
+        {
+            foreach (OrbModel orb in pcs.OrbQueue.Orbs)
+            {
+                if (orb is FrostOrb frost)
+                {
+                    frostBlock += Math.Max(0, (int)Math.Floor(frost.PassiveVal));
+                }
+            }
+        }
+        catch { }
+
+        return new PlayerDefensePowers(
+            Plating: SafePowerAmount<PlatingPower>(c),
+            FrostOrbBlock: frostBlock,
+            Disintegration: SafePowerAmount<DisintegrationPower>(c),
+            Buffer: SafePowerAmount<BufferPower>(c),
+            Intangible: SafePowerAmount<IntangiblePower>(c),
+            Strength: SafePowerAmount<StrengthPower>(c),
+            Dexterity: SafePowerAmount<DexterityPower>(c),
+            Weak: SafePowerAmount<WeakPower>(c),
+            Frail: SafePowerAmount<FrailPower>(c),
+            NoBlock: c.HasPower<NoBlockPower>(),
+            RetainsBlock: c.HasPower<BarricadePower>() || c.HasPower<BlurPower>());
+    }
+
+    private static int SafePowerAmount<T>(Creature c) where T : PowerModel
+    {
+        try
+        {
+            return c.GetPowerAmount<T>();
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+}

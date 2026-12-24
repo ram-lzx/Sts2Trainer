@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>Sts2Trainer</AssemblyName>
+    <RootNamespace>Sts2Trainer</RootNamespace>
+    <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">D:\Steam\steamapps\common\Slay the Spire 2</Sts2GameDir>
+    <Sts2DataDir>$(Sts2GameDir)\data_sts2_windows_x86_64</Sts2DataDir>
+  </PropertyGroup>
+
+  <!-- Compile Core directly into the single mod DLL so StS2's mod loader needs no extra satellite DLLs -->
+  <ItemGroup>
+    <Compile Include="..\Sts2Trainer.Core\**\*.cs" Exclude="..\Sts2Trainer.Core\obj\**\*.cs;..\Sts2Trainer.Core\bin\**\*.cs" LinkBase="Core" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>$(Sts2DataDir)\sts2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(Sts2DataDir)\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>$(Sts2DataDir)\GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="DeployToSts2Mods" AfterTargets="Build" Condition="Exists('$(Sts2GameDir)')">
+    <PropertyGroup>
+      <ModDeployDir>$(Sts2GameDir)\mods\Sts2Trainer</ModDeployDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(ModDeployDir)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ModDeployDir)" />
+    <Copy SourceFiles="Sts2Trainer.json" DestinationFolder="$(ModDeployDir)" />
+    <Message Importance="High" Text="[Sts2Trainer] Deployed $(TargetFileName) and Sts2Trainer.json to $(ModDeployDir)" />
+  </Target>
+</Project>

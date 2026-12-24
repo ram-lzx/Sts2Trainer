@@ -1,0 +1,34 @@
+Sts2Trainer v3.4 — 《杀戮尖塔2》模块化战术教练插件（零依赖 · 原生字体 · 可拖动缩放 · 撤销一步 · 长上下文 AI）
+
+三大独立模块，随时在游戏内「设置 → Modding」或任意界面按 [F10] / 点击面板「设置」自由开关，实时生效：
+
+【1. 局内模块：精确攻防 + 跨回合能力折现 + 非交换牌序 + 撤销一步 + 战斗重演】
+- 严谨攻防结算：直接调用游戏 Hook.ModifyDamage / ModifyBlock，完整计入覆甲、冰球被动、瓦解、无实体、缓冲、滑溜、硬化外壳、毒伤与厄运斩杀。
+- 跨回合能力折现（DCF）与非交换牌序：动态估算剩余战斗回合数，对每回合换甲/成长型能力牌（如绯红披风，自动计入燃烧之血等战后回血抵扣）做跨回合折现评估；状态机完整建模手牌升级前置（如武装+先打升手牌）、触发型能力前置与下一张牌倍增。
+- 群怪位置编号 + 药水/控牌指导：同名群怪按屏幕从左到右自动编号（如 `花园鳗[左2·19血]`）；结合药水栏与抽弃牌堆给出药水时机与头槌/武装/检索/弃牌(优先狡诈)/消耗/预见具体目标牌。
+- 确定性「撤销一步」与「重演本战」：单人战斗标题栏点击「撤销一步」（或按 F7）即可通过引擎确定性事件回放精确撤回上一步出牌/用药/结束回合（支持连续多步撤销与二次选牌还原）；点击「重演本战」（或 F9）可从头重开并保留历次掉血对比（联机模式自动禁用）。
+
+【2. 抓牌模块：双源全语义协同选牌 + 能力牌折现】
+- 联合引擎 DynamicVars / Keywords / TargetType 与完整牌面文本双解析，计入持久能力牌每回合净收益与战后回血遗物协同。
+- 直接对全部候选卡 +「跳过」给出推荐排序，每张仅 1 行核心理由。
+
+【3. 局外模块：地图路线 + 事件决策 + 火堆决策】
+- 路线分析：打开地图对 ActMap 有向无环图做动态规划，随血量、金币与 Act 节奏对比各列分支并排序。
+- 事件决策：进入事件房并跟踪多阶段状态变化，评估收益与致死/诅咒风险。
+- 火堆决策：结合血量与可升级卡牌，对比休息回血 / 锻造 Top 3 敲卡 / 挖掘举重等遗物选项。
+
+【可选功能：单场战斗多轮长上下文流式 AI 教练】
+- 默认关闭（零联网、隐藏「问AI」按钮）。按 F10 勾选启用后，支持任意 OpenAI 兼容接口 / DeepSeek / 本地代理。
+- 局内单场战斗采用「长上下文连续会话」：第 1 回合发送完整牌组、全量遗物真实效果与敌我自定义状态描述，后续回合只发增量并保持前缀不变以命中服务端 KV-Cache；撤销/重演自动同步回滚上下文；局外抓牌/事件/路线/火堆同步附带遗物效果与 Boss 中文名。
+
+【原生交互体验】
+- 复用游戏官方字体；鼠标可点展开/收起；按住标题栏自由拖动位置；按住右下角「◢」自由缩放大小；自动记住布局。
+
+---
+
+[English Summary]
+Sts2Trainer v3.4 is a zero-dependency, modular Slay the Spire 2 tactical coaching mod with native fonts, draggable & resizable windows, and live per-module toggles (F10 or Settings -> Modding):
+1. [Combat] Exact Power-aware defense + multi-turn DCF Power valuation + non-commutative sequencing (Armaments+ upgrades, trigger powers, doublers) + left-to-right multi-enemy numbering + potion & deck-control advisor + deterministic Undo 1 Step (F7) & Combat Replay (F9).
+2. [Draft] Dual-source semantic parser + periodic Power DCF & synergy ranker with dynamic Skip baseline.
+3. [Overworld] DAG Map Route planner + Event decision ranker + Rest Site (Campfire) advisor.
+4. [Optional Multi-Turn Streaming AI Coach] Disabled by default; per-combat long-context session with R1 full deck/relic/power dossier + R2+ KV-cached deltas and Undo rollback.

@@ -1,0 +1,28 @@
+# .NET build artifacts
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Steam Workshop uploader binaries & packaged DLL artifacts
+workshop_tools/
+workshop_workspace/content/
+
+# Local runtime telemetry / personal settings
+*.jsonl
+settings.json
+layout.json
+catalog.json
+
+# Python caches
+__pycache__/
+*.pyc
+.venv/

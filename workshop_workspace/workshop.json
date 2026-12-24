@@ -1,0 +1,9 @@
+{
+  "title": "Sts2Trainer - 模块化战术教练 (局内牌序 / 协同抓牌 / 路线事件 / 可选AI)",
+  "description": "Modular Slay the Spire 2 tactical coach: Exact Power-aware Pareto turn solver, dual-source synergy draft ranker, DAG map route & event advisor, draggable/resizable native-font UI, and optional streaming AI.",
+  "visibility": "public",
+  "changeNote": "v3.4.0: Deterministic Undo 1 Step (F7), Per-Combat Multi-Turn AI Session (R1 full dossier + R2+ KV-cached deltas), DCF Power valuation (Crimson Mantle etc.), and Armaments+/trigger non-commutative sequencing.",
+  "tags": [],
+  "dependencies": [],
+  "contentDescriptors": []
+}

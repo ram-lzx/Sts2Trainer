@@ -1,0 +1,12 @@
+{
+  "id": "Sts2Trainer",
+  "name": "StS2 Modular Tactical Coach",
+  "author": "lzx",
+  "description": "Modular Slay the Spire 2 trainer with live per-module settings (F10 / Modding menu): [Combat] Power-aware Pareto turn solver & replay, [Draft] Dual-source card synergy ranker, [Overworld] Map route & event decision advisor.",
+  "version": "3.4.0",
+  "has_dll": true,
+  "has_pck": false,
+  "dependencies": [],
+  "affects_gameplay": false,
+  "min_game_version": "0.115.0"
+}
