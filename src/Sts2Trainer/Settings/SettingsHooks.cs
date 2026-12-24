@@ -3,39 +3,66 @@ using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Nodes.Screens.ModdingScreen;
+using MegaCrit.Sts2.Core.Nodes.Screens.PauseMenu;
+using MegaCrit.Sts2.Core.Nodes.Screens.Settings;
 using Sts2Trainer.UI;
 
 namespace Sts2Trainer.Settings;
 
 /// <summary>
-/// Adds a native-styled "Sts2Trainer 模块设置" button inside the game's built-in Settings -> Modding screen.
+/// Mounts a prominent, always-reachable "Sts2Trainer 模块设置" button on:
+/// - In-run Pause Menu (NPauseMenu, ESC / gear icon)
+/// - Game Settings Screen (NSettingsScreen, both main menu & in-run)
+/// - Modding Screen (NModdingScreen)
+/// so turning off all 3 overlay modules can NEVER lock the player out of re-opening settings.
 /// </summary>
-[HarmonyPatch(typeof(NModdingScreen), nameof(NModdingScreen._Ready))]
+[HarmonyPatch]
 public static class SettingsHooks
 {
+    private const string ButtonName = "Sts2TrainerSettingsBtn";
+
+    [HarmonyPatch(typeof(NModdingScreen), nameof(NModdingScreen._Ready))]
     [HarmonyPostfix]
     public static void AfterModdingScreenReady(NModdingScreen __instance)
     {
+        AttachSettingsButton(__instance, topOffset: 24f);
+    }
+
+    [HarmonyPatch(typeof(NSettingsScreen), nameof(NSettingsScreen._Ready))]
+    [HarmonyPostfix]
+    public static void AfterSettingsScreenReady(NSettingsScreen __instance)
+    {
+        AttachSettingsButton(__instance, topOffset: 24f);
+    }
+
+    [HarmonyPatch(typeof(NPauseMenu), nameof(NPauseMenu._Ready))]
+    [HarmonyPostfix]
+    public static void AfterPauseMenuReady(NPauseMenu __instance)
+    {
+        AttachSettingsButton(__instance, topOffset: 76f);
+    }
+
+    private static void AttachSettingsButton(Control host, float topOffset)
+    {
         try
         {
-            if (__instance.GetNodeOrNull<Button>("Sts2TrainerSettingsBtn") != null)
-            {
-                return;
-            }
+            if (host == null || !GodotObject.IsInstanceValid(host)) return;
+            if (host.GetNodeOrNull<Button>(ButtonName) != null) return;
 
-            Button btn = DraggableResizablePanel.CreateStyledButton("Sts2Trainer 模块设置 (F10)", 16);
-            btn.Name = "Sts2TrainerSettingsBtn";
+            Button btn = DraggableResizablePanel.CreateStyledButton("Sts2Trainer 模块设置 (F10)", 15);
+            btn.Name = ButtonName;
+            btn.ZIndex = 100;
             btn.SetAnchorsPreset(Control.LayoutPreset.TopRight);
-            btn.OffsetLeft = -260f;
-            btn.OffsetTop = 24f;
+            btn.OffsetLeft = -270f;
+            btn.OffsetTop = topOffset;
             btn.OffsetRight = -24f;
-            btn.OffsetBottom = 62f;
+            btn.OffsetBottom = topOffset + 40f;
             btn.Connect(BaseButton.SignalName.Pressed, Callable.From(SettingsOverlay.Open));
-            __instance.AddChild(btn);
+            host.AddChild(btn);
         }
         catch (Exception ex)
         {
-            Log.Warn($"[Sts2Trainer] SettingsHooks error: {ex.Message}");
+            Log.Warn($"[Sts2Trainer] SettingsHooks error on {host?.GetType().Name}: {ex.Message}");
         }
     }
 }

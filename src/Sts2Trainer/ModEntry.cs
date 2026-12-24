@@ -25,7 +25,7 @@ public static class ModEntry
             var harmony = new Harmony(HarmonyId);
             harmony.PatchAll(Assembly.GetExecutingAssembly());
             TrainerCoordinator.Instance.Initialize();
-            Log.Info("[Sts2Trainer] v3.4.0 Initialized (Deterministic Undo [F7], Multi-Turn Combat AI Session, DCF Power Valuation, Non-Commutative Sequencing, Modular Settings [F10]).");
+            Log.Info("[Sts2Trainer] v3.4.1 Initialized (Deterministic Undo [F7], Multi-Turn Combat AI Session, DCF Power Valuation, Non-Commutative Sequencing, Always-Reachable Settings [ESC / F6 / F10]).");
         }
         catch (Exception ex)
         {

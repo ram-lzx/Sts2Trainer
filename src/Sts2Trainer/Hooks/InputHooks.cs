@@ -9,11 +9,11 @@ namespace Sts2Trainer.Hooks;
 
 /// <summary>
 /// Optional convenience hotkeys:
+/// - F6 / F10: toggle Sts2Trainer module settings window anywhere (F6 fallback for laptops where F10 requires Fn)
 /// - F7: singleplayer undo 1 step (when 【局内】 enabled)
 /// - F8: toggle combat HUD (when 【局内】 enabled)
 /// - F9: singleplayer combat replay (when 【局内】 enabled)
-/// - F10: toggle Sts2Trainer module settings window anywhere
-/// Primary interaction is via clickable buttons on HUDs and the Settings -> Modding screen.
+/// Primary interaction is via clickable buttons on HUDs, Pause Menu (ESC), Settings, and Modding screens.
 /// </summary>
 [HarmonyPatch(typeof(NGame), nameof(NGame._Input))]
 public static class InputHooks
@@ -28,7 +28,7 @@ public static class InputHooks
                 return;
             }
 
-            if (keyEvent.Keycode == Key.F10)
+            if (keyEvent.Keycode is Key.F10 or Key.F6)
             {
                 SettingsOverlay.Toggle();
             }
