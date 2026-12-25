@@ -37,7 +37,11 @@ public static class RestSiteAnalyzer
         int playerHp,
         int playerMaxHp,
         int actIndex,
-        bool bossSoon = false)
+        bool bossSoon = false,
+        int petHp = -1,
+        int petMaxHp = 0,
+        string petName = "瓦皮",
+        MapLookaheadSnapshot? mapLookahead = null)
     {
         int actNumber = Math.Max(1, actIndex + 1);
         double hpRatio = playerMaxHp > 0 ? Math.Clamp((double)playerHp / playerMaxHp, 0.0, 1.0) : 1.0;
@@ -64,7 +68,43 @@ public static class RestSiteAnalyzer
             double score = 50.0;
             string reason;
 
-            if (id.Contains("HEAL") || full.Contains("休息") || full.Contains("回复") || full.Contains("rest"))
+            if (id.Contains("MEND") || (petMaxHp > 0 && id != "HEAL" && cleanTitle.Contains("回复") && !cleanTitle.Contains("休息")))
+            {
+                // Pet / Companion heal (e.g. Wuppy 7/60): evaluate by pet missing HP + upcoming Elite/Boss, NOT player's HP!
+                if (petMaxHp > 0 && petHp >= 0)
+                {
+                    int missingPetHp = Math.Max(0, petMaxHp - petHp);
+                    double petRatio = (double)petHp / petMaxHp;
+                    bool eliteAhead = mapLookahead?.StepsToNearestElite is >= 1 and <= 2;
+                    bool anotherRestSoon = mapLookahead?.StepsToNearestRest is >= 1 and <= 3;
+
+                    if (missingPetHp <= 8)
+                    {
+                        score = 26.0;
+                        reason = $"{petName} 血量健康({petHp}/{petMaxHp})，无需回复";
+                    }
+                    else if (petHp == 0 || petRatio < 0.28)
+                    {
+                        // If player is healthy and another campfire is right after the elite, Smith is competitive; otherwise Mend is very strong!
+                        score = (eliteAhead || bossSoon) ? (hpRatio >= 0.85 && anotherRestSoon ? 79.0 : 87.0) : 74.0;
+                        string timing = eliteAhead && anotherRestSoon
+                            ? $"前方有精英且后接火堆：现在回满({petHp}/{petMaxHp}→+{missingPetHp}替身血)可大幅降精英战损，或留到精英后火堆满血进Boss"
+                            : $"{petName} 仅剩 {petHp}/{petMaxHp}，回复净赚 +{missingPetHp} 点格挡前替身血池，显著降低战损";
+                        reason = timing;
+                    }
+                    else
+                    {
+                        score = (eliteAhead || bossSoon) ? 68.0 : 54.0;
+                        reason = $"{petName} 当前 {petHp}/{petMaxHp}(缺{missingPetHp}血)，可按前方精英/Boss压力权衡";
+                    }
+                }
+                else
+                {
+                    score = 62.0;
+                    reason = string.IsNullOrWhiteSpace(cleanDesc) ? "回复队友/宠物生命，按其当前残血程度权衡" : cleanDesc;
+                }
+            }
+            else if (id.Contains("HEAL") || full.Contains("休息") || full.Contains("rest"))
             {
                 if (hpRatio < 0.40 || (bossSoon && hpRatio < 0.58))
                 {

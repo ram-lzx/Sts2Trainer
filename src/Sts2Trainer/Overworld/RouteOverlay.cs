@@ -17,13 +17,20 @@ public sealed class RouteOverlay : IDisposable
     private readonly VBoxContainer _listBox;
     private readonly PanelContainer _aiCard;
     private readonly Label _aiBodyLabel;
+    private readonly Action<RouteBranchRecommendation>? _onBranchHovered;
+    private readonly Action? _onBranchUnhovered;
     private RouteAnalysisSummary? _summary;
 
     public CanvasLayer RootNode => _panel.RootNode;
     public bool IsValid => _panel.IsValid;
 
-    public RouteOverlay(Action onAskAiClicked)
+    public RouteOverlay(
+        Action onAskAiClicked,
+        Action<RouteBranchRecommendation>? onBranchHovered = null,
+        Action? onBranchUnhovered = null)
     {
+        _onBranchHovered = onBranchHovered;
+        _onBranchUnhovered = onBranchUnhovered;
         var defaultLayout = new PanelLayoutState
         {
             X = 24f,
@@ -44,7 +51,7 @@ public sealed class RouteOverlay : IDisposable
         _panel.AddTitleBarButton("设置", SettingsOverlay.Open);
         _panel.ExpandedChanged += _ => Render();
 
-        _listBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        _listBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Pass };
         _listBox.AddThemeConstantOverride("separation", 6);
         _panel.ContentBox.AddChild(_listBox);
 
@@ -101,6 +108,12 @@ public sealed class RouteOverlay : IDisposable
             new Color(0.65f, 0.94f, 0.88f),
             bold: true));
 
+        _listBox.AddChild(DraggableResizablePanel.CreateStyledLabel(
+            "鼠标悬停下方分支卡片，可在地图上直接标出对应整条路线",
+            11,
+            new Color(0.74f, 0.78f, 0.82f),
+            bold: false));
+
         if (_summary.Branches.Count == 0)
         {
             _listBox.AddChild(DraggableResizablePanel.CreateStyledLabel("当前无可选分支路线（即将面对 Boss 或已结束）", 12, new Color(0.75f, 0.75f, 0.78f)));
@@ -113,14 +126,18 @@ public sealed class RouteOverlay : IDisposable
         }
     }
 
-    private static PanelContainer BuildBranchCard(RouteBranchRecommendation b)
+    private PanelContainer BuildBranchCard(RouteBranchRecommendation b)
     {
-        var card = new PanelContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        var card = new PanelContainer
+        {
+            MouseFilter = Control.MouseFilterEnum.Stop,
+            MouseDefaultCursorShape = Control.CursorShape.PointingHand
+        };
         Color border = b.Rank == 1
             ? new Color(0.48f, 0.94f, 0.64f, 0.92f)
             : new Color(0.38f, 0.42f, 0.48f, 0.78f);
 
-        card.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+        var normalStyle = new StyleBoxFlat
         {
             BgColor = new Color(0.13f, 0.14f, 0.17f, 0.88f),
             BorderColor = border,
@@ -136,7 +153,34 @@ public sealed class RouteOverlay : IDisposable
             ContentMarginRight = 8,
             ContentMarginTop = 5,
             ContentMarginBottom = 5
-        });
+        };
+
+        var hoverStyle = (StyleBoxFlat)normalStyle.Duplicate();
+        hoverStyle.BgColor = new Color(0.20f, 0.22f, 0.26f, 0.96f);
+        hoverStyle.BorderColor = new Color(1.0f, 0.86f, 0.34f, 1.0f);
+        hoverStyle.BorderWidthLeft = 4;
+        hoverStyle.BorderWidthRight = 2;
+        hoverStyle.BorderWidthTop = 2;
+        hoverStyle.BorderWidthBottom = 2;
+
+        card.AddThemeStyleboxOverride("panel", normalStyle);
+
+        card.Connect(Control.SignalName.MouseEntered, Callable.From(() =>
+        {
+            if (GodotObject.IsInstanceValid(card))
+            {
+                card.AddThemeStyleboxOverride("panel", hoverStyle);
+            }
+            _onBranchHovered?.Invoke(b);
+        }));
+        card.Connect(Control.SignalName.MouseExited, Callable.From(() =>
+        {
+            if (GodotObject.IsInstanceValid(card))
+            {
+                card.AddThemeStyleboxOverride("panel", normalStyle);
+            }
+            _onBranchUnhovered?.Invoke();
+        }));
 
         var vbox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         vbox.AddThemeConstantOverride("separation", 2);

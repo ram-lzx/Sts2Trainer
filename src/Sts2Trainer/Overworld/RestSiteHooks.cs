@@ -103,13 +103,20 @@ public static class RestSiteHooks
         _lastUpgradable = upgradable;
 
         bool bossSoon = rs.CurrentMapPoint != null && rs.CurrentMapPoint.coord.row >= 12;
+        MapLookaheadSnapshot? mapLookahead = StateReader.ReadMapLookahead(rs);
+        bool hasWuppy = StateReader.TryReadWuppyRelicHp(player, out int wuppyHp, out int wuppyMaxHp, out string wuppyTitle);
+
         RestSiteAnalysisSummary summary = RestSiteAnalyzer.Analyze(
             options: options,
             upgradableCards: upgradable,
             playerHp: player.Creature.CurrentHp,
             playerMaxHp: player.Creature.MaxHp,
             actIndex: rs.CurrentActIndex,
-            bossSoon: bossSoon);
+            bossSoon: bossSoon,
+            petHp: hasWuppy ? wuppyHp : -1,
+            petMaxHp: hasWuppy ? wuppyMaxHp : 0,
+            petName: wuppyTitle,
+            mapLookahead: mapLookahead);
 
         if (_overlay == null || !_overlay.IsValid)
         {
@@ -139,6 +146,10 @@ public static class RestSiteHooks
 
         string bossName = StateReader.ReadBossDisplayName(rs);
         IReadOnlyList<RelicSnapshot> relics = StateReader.ReadRelics(player);
+        MapLookaheadSnapshot? mapLookahead = StateReader.ReadMapLookahead(rs);
+        string petSummary = StateReader.TryReadWuppyRelicHp(player, out int wHp, out int wMax, out string wTitle)
+            ? $"{wTitle} {wHp}/{wMax}"
+            : string.Empty;
 
         string prompt = AiCoachClient.BuildRestSitePrompt(
             StateReader.ReadCharacterDisplayName(player),
@@ -150,7 +161,9 @@ public static class RestSiteHooks
             player.Gold,
             relics,
             _lastOptions,
-            _lastUpgradable);
+            _lastUpgradable,
+            mapLookahead,
+            petSummary);
 
         string cacheKey = $"rest|F{rs.TotalFloor}|HP{player.Creature.CurrentHp}|U{_lastUpgradable.Count}";
         RestSiteOverlay overlayRef = _overlay;

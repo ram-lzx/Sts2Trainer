@@ -192,10 +192,27 @@ public sealed class AiCoachClient
         int gold,
         IReadOnlyList<RelicSnapshot> relics,
         IReadOnlyList<RestSiteOptionSnapshot> options,
-        IReadOnlyList<CardSnapshot> upgradableCards)
+        IReadOnlyList<CardSnapshot> upgradableCards,
+        MapLookaheadSnapshot? mapLookahead = null,
+        string? petSummary = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"角色:{character} | Act {actNumber} F{floor} | 当层Boss:{bossName} | HP:{hp}/{maxHp} | 金币:{gold}");
+        if (!string.IsNullOrWhiteSpace(petSummary))
+        {
+            sb.AppendLine($"友军宠物状态: {petSummary} (火堆回复可补充其格挡前承伤血池)");
+        }
+        if (mapLookahead != null)
+        {
+            var pts = new List<string>();
+            if (mapLookahead.StepsToNearestElite > 0) pts.Add($"精英({mapLookahead.StepsToNearestElite}步)");
+            if (mapLookahead.StepsToNearestRest > 0) pts.Add($"下一火堆({mapLookahead.StepsToNearestRest}步)");
+            if (mapLookahead.StepsToNearestShop > 0) pts.Add($"商店({mapLookahead.StepsToNearestShop}步)");
+            if (pts.Count > 0)
+            {
+                sb.AppendLine($"前方路线前瞻: {string.Join(" / ", pts)}");
+            }
+        }
         sb.AppendLine($"遗物: {FormatRelicsForPrompt(relics, 12)}");
         sb.AppendLine("火堆可选操作:");
         foreach (RestSiteOptionSnapshot o in options)

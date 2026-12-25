@@ -64,15 +64,18 @@ public static class StateReader
     public static CardSnapshot ToCardSnapshot(CardModel card, CombatState? combatState = null, Player? player = null, bool inHand = false)
     {
         int cost = 0;
+        int baseCost = -1;
         bool costsX = false;
         try
         {
             costsX = card.EnergyCost.CostsX;
             cost = costsX ? -1 : card.EnergyCost.GetWithModifiers(CostModifiers.All);
+            baseCost = costsX ? -1 : card.EnergyCost.GetWithModifiers(CostModifiers.Local);
         }
         catch
         {
             cost = card.EnergyCost.Canonical;
+            baseCost = cost;
         }
 
         int starCost = 0;
@@ -303,8 +306,8 @@ public static class StateReader
             selfHpLoss = 0;
         }
 
-        // v3.5 P0 Fix: Start-of-turn periodic Powers (e.g. Crimson Mantle "在你的回合开始时，失去1点生命，获得7点格挡")
-        // MUST NOT count periodic block/energy/stars as immediate this-turn gains,
+        // v3.5/v3.6 P0 Fix: Start-of-turn periodic Powers (e.g. Crimson Mantle +7 Block, Demon Form +3 Strength)
+        // MUST NOT count periodic block/strength/dexterity/energy/stars as immediate this-turn gains,
         // while preserving genuine immediate gains BEFORE the periodic clause (e.g. NEUROSURGE immediate +3 energy)!
         int perTurnEnergy = textSem.PerTurnEnergy;
         int perTurnStars = textSem.PerTurnStars;
@@ -314,6 +317,10 @@ public static class StateReader
             {
                 baseBlock = 0;
             }
+            if (textSem.PerTurnStrength > 0 && gainsStr > 0)
+            {
+                gainsStr = Math.Max(0, gainsStr - textSem.PerTurnStrength);
+            }
             if (textSem.PerTurnEnergy > 0 && gainsEnergy > 0)
             {
                 gainsEnergy = Math.Max(0, gainsEnergy - textSem.PerTurnEnergy);
@@ -322,6 +329,24 @@ public static class StateReader
             {
                 gainsStars = Math.Max(0, gainsStars - textSem.PerTurnStars);
             }
+        }
+
+        // v3.6: Extract end-of-turn in-hand Status/Curse penalties and play constraints across all 37 StS2 Status/Curse cards
+        ExtractStatusCurseEndOfTurnMechanics(
+            card, cleanDesc,
+            out int eotSelfHpLoss,
+            out int eotSelfDamage,
+            out bool eotRegretPerHandCard,
+            out bool mustPlayFirst,
+            out int maxCardsCapWhileInHand,
+            out bool advancesSandpit,
+            out int eotDebuffPenalty);
+
+        // Playable Status cards whose HP loss triggers only if LEFT IN HAND at end of turn (e.g. BECKON -6 HP)
+        // MUST NOT treat that penalty as immediate on-play selfHpLoss!
+        if (eotSelfHpLoss > 0 && (card.Type is CardType.Status or CardType.Curse))
+        {
+            selfHpLoss = 0;
         }
 
         // Compute engine-accurate upgrade deltas for unupgraded hand cards (supports Armaments / Armaments+ sequencing!)
@@ -470,7 +495,132 @@ public static class StateReader
             PerTurnStars: perTurnStars,
             EndsTurn: textSem.EndsTurn,
             GainsIntangible: gainsIntangible,
-            GainsBuffer: gainsBuffer);
+            GainsBuffer: gainsBuffer,
+            BaseCost: baseCost,
+            EndOfTurnSelfHpLoss: eotSelfHpLoss,
+            EndOfTurnSelfDamage: eotSelfDamage,
+            EndOfTurnLoseHpPerHandCard: eotRegretPerHandCard,
+            MustPlayFirst: mustPlayFirst,
+            MaxCardsPerTurnWhileInHand: maxCardsCapWhileInHand,
+            AdvancesSandpit: advancesSandpit,
+            EndOfTurnDebuffPenalty: eotDebuffPenalty);
+    }
+
+    private static void ExtractStatusCurseEndOfTurnMechanics(
+        CardModel card,
+        string cleanDesc,
+        out int eotSelfHpLoss,
+        out int eotSelfDamage,
+        out bool eotRegretPerHandCard,
+        out bool mustPlayFirst,
+        out int maxCardsCapWhileInHand,
+        out bool advancesSandpit,
+        out int eotDebuffPenalty)
+    {
+        eotSelfHpLoss = 0;
+        eotSelfDamage = 0;
+        eotRegretPerHandCard = false;
+        mustPlayFirst = false;
+        maxCardsCapWhileInHand = 0;
+        advancesSandpit = false;
+        eotDebuffPenalty = 0;
+
+        if (card.Type is not (CardType.Status or CardType.Curse))
+        {
+            return;
+        }
+
+        string id = card.Id.Entry.ToUpperInvariant();
+        if (id == "BECKON")
+        {
+            eotSelfHpLoss = ExtractCardNumberOrDefault(card, cleanDesc, 6);
+        }
+        else if (id == "BAD_LUCK")
+        {
+            eotSelfHpLoss = ExtractCardNumberOrDefault(card, cleanDesc, 13);
+        }
+        else if (id == "REGRET")
+        {
+            eotRegretPerHandCard = true;
+        }
+        else if (id == "TOXIC")
+        {
+            eotSelfDamage = ExtractCardNumberOrDefault(card, cleanDesc, 5);
+        }
+        else if (id == "BURN")
+        {
+            eotSelfDamage = ExtractCardNumberOrDefault(card, cleanDesc, card.IsUpgraded ? 4 : 2);
+        }
+        else if (id is "INFECTION" or "WITHER")
+        {
+            eotSelfDamage = ExtractCardNumberOrDefault(card, cleanDesc, 3);
+        }
+        else if (id == "DECAY")
+        {
+            eotSelfDamage = ExtractCardNumberOrDefault(card, cleanDesc, 2);
+        }
+        else if (id == "NORMALITY")
+        {
+            maxCardsCapWhileInHand = 3;
+        }
+        else if (id == "ENTHRALLED")
+        {
+            mustPlayFirst = true;
+        }
+        else if (id == "FRANTIC_ESCAPE")
+        {
+            advancesSandpit = true;
+        }
+        else if (id is "DOUBT" or "SHAME")
+        {
+            eotDebuffPenalty = 6;
+        }
+        else if (id == "DEBT")
+        {
+            eotDebuffPenalty = 4;
+        }
+        else if (cleanDesc.Contains("回合结束时") || cleanDesc.ToLowerInvariant().Contains("end of your turn"))
+        {
+            var hpLossMatch = System.Text.RegularExpressions.Regex.Match(cleanDesc, @"失去\s*(\d+)\s*点?生命|lose\s*(\d+)\s*hp", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (hpLossMatch.Success)
+            {
+                string valStr = !string.IsNullOrEmpty(hpLossMatch.Groups[1].Value) ? hpLossMatch.Groups[1].Value : hpLossMatch.Groups[2].Value;
+                int.TryParse(valStr, out eotSelfHpLoss);
+            }
+            else
+            {
+                var dmgMatch = System.Text.RegularExpressions.Regex.Match(cleanDesc, @"受到\s*(\d+)\s*点?伤害|take\s*(\d+)\s*damage", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (dmgMatch.Success)
+                {
+                    string valStr = !string.IsNullOrEmpty(dmgMatch.Groups[1].Value) ? dmgMatch.Groups[1].Value : dmgMatch.Groups[2].Value;
+                    int.TryParse(valStr, out eotSelfDamage);
+                }
+            }
+        }
+    }
+
+    private static int ExtractCardNumberOrDefault(CardModel card, string cleanDesc, int fallback)
+    {
+        try
+        {
+            foreach (DynamicVar dv in card.DynamicVars.Values)
+            {
+                if (dv is HpLossVar or DamageVar)
+                {
+                    int v = (int)Math.Floor(dv.BaseValue);
+                    if (v > 0) return v;
+                }
+            }
+        }
+        catch { }
+
+        var m = System.Text.RegularExpressions.Regex.Match(cleanDesc, @"(?:失去|受到|lose|take)\s*(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (m.Success && int.TryParse(m.Groups[1].Value, out int parsed) && parsed > 0)
+        {
+            return parsed;
+        }
+
+        return fallback;
     }
 
     private static CardDynamics ExtractDynamics(CardModel card)
@@ -692,6 +842,23 @@ public static class StateReader
         }
         catch { }
 
+        // Read Wuppy companion pet HP (absorbs enemy powered attacks BEFORE player Block!)
+        int wuppyHp = 0;
+        int wuppyMaxHp = 0;
+        try
+        {
+            foreach (Creature ally in combatState.Allies)
+            {
+                if (ally.IsAlive && !ally.IsPlayer && ally.HasPower<WuppysLoyaltyPower>())
+                {
+                    wuppyHp = Math.Max(0, ally.CurrentHp);
+                    wuppyMaxHp = Math.Max(wuppyHp, ally.MaxHp);
+                    break;
+                }
+            }
+        }
+        catch { }
+
         IReadOnlyList<OrbSnapshot> orbs = ReadOrbs(pcs, out int orbCapacity);
         MapLookaheadSnapshot? mapLookahead = ReadMapLookahead(rs);
 
@@ -726,7 +893,9 @@ public static class StateReader
             OstyMaxHp: ostyMaxHp,
             Orbs: orbs,
             OrbCapacity: orbCapacity,
-            MapLookahead: mapLookahead);
+            MapLookahead: mapLookahead,
+            WuppyHp: wuppyHp,
+            WuppyMaxHp: wuppyMaxHp);
     }
 
     private static string SummarizeNonAttackIntent(AbstractIntent intent) => intent switch
@@ -1042,6 +1211,20 @@ public static class StateReader
         }
         catch { }
 
+        int freeCardStacks = 0;
+        try
+        {
+            foreach (PowerModel p in c.Powers)
+            {
+                string pid = p.Id.Entry.ToUpperInvariant();
+                if (pid.Contains("VOID_FORM"))
+                {
+                    freeCardStacks = Math.Max(freeCardStacks, Math.Max(0, p.DisplayAmount));
+                }
+            }
+        }
+        catch { }
+
         return new PlayerDefensePowers(
             Plating: SafePowerAmount<PlatingPower>(c),
             FrostOrbBlock: frostBlock,
@@ -1053,7 +1236,32 @@ public static class StateReader
             Weak: SafePowerAmount<WeakPower>(c),
             Frail: SafePowerAmount<FrailPower>(c),
             NoBlock: c.HasPower<NoBlockPower>(),
-            RetainsBlock: c.HasPower<BarricadePower>() || c.HasPower<BlurPower>());
+            RetainsBlock: c.HasPower<BarricadePower>() || c.HasPower<BlurPower>(),
+            FreeAttackStacks: SafePowerAmount<FreeAttackPower>(c),
+            FreeCardStacks: freeCardStacks);
+    }
+
+    public static bool TryReadWuppyRelicHp(Player? player, out int currentHp, out int maxHp, out string title)
+    {
+        currentHp = 0;
+        maxHp = 0;
+        title = "瓦皮";
+        if (player == null) return false;
+        try
+        {
+            foreach (RelicModel r in player.Relics)
+            {
+                if (r is MegaCrit.Sts2.Core.Models.Relics.Wuppy wuppy)
+                {
+                    currentHp = Math.Max(0, wuppy.CurrentHp);
+                    maxHp = Math.Max(1, wuppy.MaxHp);
+                    try { title = wuppy.Title.GetFormattedText(); } catch { title = "瓦皮"; }
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
     }
 
     private static int SafePowerAmount<T>(Creature c) where T : PowerModel

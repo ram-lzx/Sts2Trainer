@@ -41,7 +41,11 @@ public sealed record RouteBranchRecommendation(
     int BalancedMonsters,
     int Score,
     string Tag,
-    string OneLineReason);
+    string OneLineReason,
+    IReadOnlyList<(int Col, int Row)>? BalancedPath = null)
+{
+    public IReadOnlyList<(int Col, int Row)> SafeBalancedPath => BalancedPath ?? Array.Empty<(int Col, int Row)>();
+}
 
 public sealed record RouteAnalysisSummary(
     int ActNumber,
@@ -102,6 +106,7 @@ public static class RouteAnalyzer
         double wAncient = 12.0;
 
         var bestMemo = new Dictionary<string, PathProfile>();
+        var bestNextKey = new Dictionary<string, string>();
         var maxEliteMemo = new Dictionary<string, int>();
         var maxRestMemo = new Dictionary<string, int>();
         var maxShopMemo = new Dictionary<string, int>();
@@ -134,6 +139,7 @@ public static class RouteAnalyzer
             int m = node.Kind == RouteNodeKind.Monster ? 1 : 0;
 
             PathProfile bestChild = new(0, 0, 0, 0, 0, 0);
+            string? chosenChildKey = null;
             bool hasChild = false;
             foreach ((int cc, int cr) in node.Children)
             {
@@ -143,8 +149,14 @@ public static class RouteAnalyzer
                 if (!hasChild || cp.Score > bestChild.Score)
                 {
                     bestChild = cp;
+                    chosenChildKey = ck;
                     hasChild = true;
                 }
+            }
+
+            if (chosenChildKey != null)
+            {
+                bestNextKey[key] = chosenChildKey;
             }
 
             PathProfile res = new(
@@ -178,18 +190,33 @@ public static class RouteAnalyzer
             return total;
         }
 
-        var scored = new List<(MapNodeSnapshot Node, PathProfile Best, int MaxE, int MaxR, int MaxS, int MaxU)>();
+        IReadOnlyList<(int Col, int Row)> ReconstructBalancedPath(string startKey)
+        {
+            var path = new List<(int Col, int Row)>();
+            var visited = new HashSet<string>();
+            string? cur = startKey;
+            while (cur != null && visited.Add(cur) && nodeByKey.TryGetValue(cur, out MapNodeSnapshot? n))
+            {
+                path.Add((n.Col, n.Row));
+                cur = bestNextKey.TryGetValue(cur, out string? nxt) ? nxt : null;
+            }
+            return path;
+        }
+
+        var scored = new List<(MapNodeSnapshot Node, PathProfile Best, int MaxE, int MaxR, int MaxS, int MaxU, IReadOnlyList<(int Col, int Row)> Path)>();
         foreach ((int col, int row) in nextCandidates.Distinct())
         {
             string k = $"{col},{row}";
             if (!nodeByKey.TryGetValue(k, out MapNodeSnapshot? node)) continue;
+            PathProfile best = SolveBest(k);
             scored.Add((
                 node,
-                SolveBest(k),
+                best,
                 SolveMaxKind(k, RouteNodeKind.Elite, maxEliteMemo),
                 SolveMaxKind(k, RouteNodeKind.RestSite, maxRestMemo),
                 SolveMaxKind(k, RouteNodeKind.Shop, maxShopMemo),
-                SolveMaxKind(k, RouteNodeKind.Unknown, maxUnknownMemo)));
+                SolveMaxKind(k, RouteNodeKind.Unknown, maxUnknownMemo),
+                ReconstructBalancedPath(k)));
         }
 
         var ranked = scored
@@ -220,7 +247,8 @@ public static class RouteAnalyzer
                     BalancedMonsters: x.Best.Monsters,
                     Score: (int)Math.Round(x.Best.Score),
                     Tag: tag,
-                    OneLineReason: reason);
+                    OneLineReason: reason,
+                    BalancedPath: x.Path);
             })
             .ToList();
 

@@ -61,7 +61,9 @@ public sealed record PlayerDefensePowers(
     int Weak = 0,
     int Frail = 0,
     bool NoBlock = false,
-    bool RetainsBlock = false);
+    bool RetainsBlock = false,
+    int FreeAttackStacks = 0,
+    int FreeCardStacks = 0);
 
 public sealed record AttackHitGroup(int SingleDamage, int Repeats)
 {
@@ -185,7 +187,16 @@ public sealed record CardSnapshot(
     int PerTurnStars = 0,
     bool EndsTurn = false,
     int GainsIntangible = 0,
-    int GainsBuffer = 0)
+    int GainsBuffer = 0,
+    // v3.6: True base cost (excluding temporary FreeAttack/FreeCard buffs) & Status/Curse end-of-turn mechanics
+    int BaseCost = -1,
+    int EndOfTurnSelfHpLoss = 0,
+    int EndOfTurnSelfDamage = 0,
+    bool EndOfTurnLoseHpPerHandCard = false,
+    bool MustPlayFirst = false,
+    int MaxCardsPerTurnWhileInHand = 0,
+    bool AdvancesSandpit = false,
+    int EndOfTurnDebuffPenalty = 0)
 {
     public bool LeavesCycleAfterFirstPlay =>
         Category == CardCategory.Power || Dynamics.HasFlag(CardDynamics.Exhaust);
@@ -269,7 +280,9 @@ public sealed record CombatSnapshot(
     int OstyMaxHp = 0,
     IReadOnlyList<OrbSnapshot>? Orbs = null,
     int OrbCapacity = 0,
-    MapLookaheadSnapshot? MapLookahead = null)
+    MapLookaheadSnapshot? MapLookahead = null,
+    int WuppyHp = 0,
+    int WuppyMaxHp = 0)
 {
     public IReadOnlyList<PotionSnapshot> SafePotions => Potions ?? Array.Empty<PotionSnapshot>();
     public IReadOnlyList<RelicSnapshot> SafeRelics => Relics ?? Array.Empty<RelicSnapshot>();
@@ -287,7 +300,9 @@ public sealed record DefenseOutcome(
     int BuffersConsumed,
     int Overblock,
     int OstyHpAbsorbed = 0,
-    int DeathExplosionDamage = 0);
+    int DeathExplosionDamage = 0,
+    int WuppyHpAbsorbed = 0,
+    int HandPenaltyDamage = 0);
 
 public sealed record PlannedCardAction(
     string CardTitle,

@@ -269,6 +269,7 @@ public sealed class CombatAiSession
         };
         if (snap.PlayerBlock > 0) statusParts.Add($"甲{snap.PlayerBlock}");
         if (snap.Stars > 0) statusParts.Add($"星{snap.Stars}");
+        if (snap.WuppyHp > 0) statusParts.Add($"瓦皮 {snap.WuppyHp}/{(snap.WuppyMaxHp > 0 ? snap.WuppyMaxHp : snap.WuppyHp)}");
         if (snap.OstyHp > 0) statusParts.Add($"Osty {snap.OstyHp}/{(snap.OstyMaxHp > 0 ? snap.OstyMaxHp : snap.OstyHp)}");
         if (snap.OrbCapacity > 0 || snap.SafeOrbs.Count > 0)
         {

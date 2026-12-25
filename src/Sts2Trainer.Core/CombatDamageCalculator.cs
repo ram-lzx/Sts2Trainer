@@ -58,7 +58,10 @@ public static class CombatDamageCalculator
         IReadOnlyDictionary<int, int>? enemyPoisonOverrides = null,
         IReadOnlySet<int>? stunnedEnemyIndices = null,
         IReadOnlyDictionary<int, int>? addedEnemyStrength = null,
-        int extraExplosionDamage = 0)
+        int extraExplosionDamage = 0,
+        int wuppyHp = 0,
+        int endOfTurnBlockableHandDamage = 0,
+        int endOfTurnUnblockableHandHpLoss = 0)
     {
         return SimulateEndOfTurnDefenseDetailed(
             currentBlock,
@@ -72,7 +75,10 @@ public static class CombatDamageCalculator
             enemyPoisonOverrides,
             stunnedEnemyIndices,
             addedEnemyStrength,
-            extraExplosionDamage).Outcome;
+            extraExplosionDamage,
+            wuppyHp,
+            endOfTurnBlockableHandDamage,
+            endOfTurnUnblockableHandHpLoss).Outcome;
     }
 
     public static DetailedDefenseOutcome SimulateEndOfTurnDefenseDetailed(
@@ -87,12 +93,17 @@ public static class CombatDamageCalculator
         IReadOnlyDictionary<int, int>? enemyPoisonOverrides = null,
         IReadOnlySet<int>? stunnedEnemyIndices = null,
         IReadOnlyDictionary<int, int>? addedEnemyStrength = null,
-        int extraExplosionDamage = 0)
+        int extraExplosionDamage = 0,
+        int wuppyHp = 0,
+        int endOfTurnBlockableHandDamage = 0,
+        int endOfTurnUnblockableHandHpLoss = 0)
     {
         int platingBonus = Math.Max(0, playerPowers.Plating + addedPlating);
         int frostBonus = Math.Max(0, playerPowers.FrostOrbBlock);
         int effectiveStartBlock = Math.Max(0, currentBlock) + platingBonus + frostBonus;
         int remainingBlock = effectiveStartBlock;
+        int remainingWuppyHp = Math.Max(0, wuppyHp);
+        int wuppyAbsorbed = 0;
         int remainingOstyHp = Math.Max(0, ostyHp);
         int ostyAbsorbed = 0;
         int remainingBuffer = Math.Max(0, playerPowers.Buffer);
@@ -113,6 +124,25 @@ public static class CombatDamageCalculator
                 ref remainingBuffer, ref hpLost, ref buffersUsed,
                 out _);
         }
+
+        // 1.5 End-of-turn Status/Curse cards still in hand:
+        // - Blockable damage (Toxic 5, Burn 2/4, Infection 3, Wither 3, Decay 2) hits Block -> Osty -> Buffer -> HP
+        // - Unblockable HP loss (Beckon 6, Bad Luck 13, Regret N) bypasses Block directly to HP!
+        int handBlockable = Math.Max(0, endOfTurnBlockableHandDamage);
+        int handUnblockable = Math.Max(0, endOfTurnUnblockableHandHpLoss);
+        if (handBlockable > 0)
+        {
+            ApplySingleHitToPlayer(
+                handBlockable, intangible,
+                ref remainingBlock, ref remainingOstyHp, ref ostyAbsorbed,
+                ref remainingBuffer, ref hpLost, ref buffersUsed,
+                out _);
+        }
+        if (handUnblockable > 0)
+        {
+            hpLost += handUnblockable;
+        }
+        int totalHandPenalty = handBlockable + handUnblockable;
 
         // 2. Death explosion damage (e.g., Steam Eruption / Explosive killed this turn).
         int explosionDmg = Math.Max(0, extraExplosionDamage);
@@ -191,6 +221,17 @@ public static class CombatDamageCalculator
                 totalEnemyRaw += perHit * hitGroup.Repeats;
                 for (int r = 0; r < hitGroup.Repeats; r++)
                 {
+                    // WuppysLoyaltyPower.ModifyPreBlockDamageTarget redirects powered enemy attacks
+                    // to Wuppy BEFORE player Block!
+                    if (remainingWuppyHp > 0)
+                    {
+                        int absorbedByWuppy = Math.Min(remainingWuppyHp, perHit);
+                        remainingWuppyHp -= absorbedByWuppy;
+                        wuppyAbsorbed += absorbedByWuppy;
+                        // Wuppy takes the entire redirected hit (overkill does not spill to player)
+                        continue;
+                    }
+
                     ApplySingleHitToPlayer(
                         perHit, intangible,
                         ref remainingBlock, ref remainingOstyHp, ref ostyAbsorbed,
@@ -228,7 +269,9 @@ public static class CombatDamageCalculator
             BuffersConsumed: buffersUsed,
             Overblock: remainingBlock,
             OstyHpAbsorbed: ostyAbsorbed,
-            DeathExplosionDamage: explosionDmg);
+            DeathExplosionDamage: explosionDmg,
+            WuppyHpAbsorbed: wuppyAbsorbed,
+            HandPenaltyDamage: totalHandPenalty);
 
         return new DetailedDefenseOutcome(outcome, fullBlockedEnemies, unblockedHitsByEnemy);
     }

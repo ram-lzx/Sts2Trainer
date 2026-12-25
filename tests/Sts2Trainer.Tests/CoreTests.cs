@@ -1215,4 +1215,175 @@ public class CoreTests
         Assert.Contains("小刀[新]", userR9);                   // R2 card was evicted -> re-explained!
         Assert.DoesNotContain("所有敌人本回合失去7点力量", userR9); // R1 is still pinned -> NOT duplicated!
     }
+
+    [Fact]
+    public void V36_BeckonHandPenalty_CountsUnblockableHpLossAndPlaysBeckonToSaveHp()
+    {
+        // Reproduces real Soul Fysh screenshot: 17 Block, 0 incoming attack, 2/3 energy, 2x Beckon (-6 HP each if left in hand) + Bludgeon+/Relentless (2 cost, 20 dmg)
+        var enemy = new EnemyCombatSnapshot(0, "SOUL_FYSH", "灵魂异鱼", Hp: 161, MaxHp: 211, Block: 0);
+        var hand = new List<CardSnapshot>
+        {
+            new("BECKON", "呼唤", CardCategory.Status, 1, false, 0, false, EndOfTurnSelfHpLoss: 6),
+            new("BECKON", "呼唤", CardCategory.Status, 1, false, 0, false, EndOfTurnSelfHpLoss: 6),
+            new("UNRELENTING", "无情猛攻+", CardCategory.Attack, 2, false, 0, true, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 20)
+        };
+
+        var snap = new CombatSnapshot(
+            "SOUL_FYSH", 0, 16, 3, 3, PlayerHp: 83, PlayerMaxHp: 94, PlayerBlock: 17, Energy: 2, MaxEnergy: 3, Stars: 0, BaseDrawPerTurn: 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss");
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.Equal(12, sol.CurrentDefenseIfEndNow.ExactHpLost); // Unblockable 6+6 bypasses 17 Block!
+        Assert.Equal(12, sol.CurrentDefenseIfEndNow.HandPenaltyDamage);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        // Defensive/optimal plan MUST play both Beckons to save 12 HP -> 0 HP lost!
+        TurnPlanOption best = sol.RecommendedPlans[0];
+        Assert.Equal(0, best.ExpectedHpLost);
+        Assert.Equal(2, best.Steps.Count(s => s.CardTitle == "呼唤"));
+    }
+
+    [Fact]
+    public void V36_NormalityCapsPlaysAt3_AndEnthralledMustPlayFirst()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "DUMMY", "靶子", Hp: 100, MaxHp: 100, Block: 0);
+
+        // Normality in hand caps total cards played at 3
+        var handNorm = new List<CardSnapshot>
+        {
+            new("NORMALITY", "凡庸", CardCategory.Curse, -1, false, 0, false, Dynamics: CardDynamics.Unplayable, IsPlayable: false, MaxCardsPerTurnWhileInHand: 3),
+            new("ANGER", "愤怒", CardCategory.Attack, 0, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6),
+            new("ANGER", "愤怒", CardCategory.Attack, 0, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6),
+            new("ANGER", "愤怒", CardCategory.Attack, 0, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6),
+            new("ANGER", "愤怒", CardCategory.Attack, 0, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6)
+        };
+        var snapNorm = new CombatSnapshot(
+            "NORM", 0, 5, 1, 1, 70, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            Array.Empty<CardSnapshot>(), handNorm, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+        CombatSolutionSummary solNorm = TurnPlanSolver.Solve(snapNorm);
+        Assert.True(solNorm.RecommendedPlans[0].Steps.Count <= 3);
+
+        // Enthralled MUST be played first before any other card
+        var handEnth = new List<CardSnapshot>
+        {
+            new("ENTHRALLED", "执迷", CardCategory.Curse, 2, false, 0, false, MustPlayFirst: true),
+            new("STRIKE", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6)
+        };
+        var snapEnth = new CombatSnapshot(
+            "ENTH", 0, 5, 1, 1, 70, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            Array.Empty<CardSnapshot>(), handEnth, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+        CombatSolutionSummary solEnth = TurnPlanSolver.Solve(snapEnth);
+        Assert.Equal("执迷", solEnth.RecommendedPlans[0].Steps[0].CardTitle);
+    }
+
+    [Fact]
+    public void V36_FreeAttackConsumesOnce_AndDemonFormDoesNotGrantImmediateStrength()
+    {
+        // Reproduces exact Toadpole screenshot: 3/3 energy, FreeAttackStacks=1, Demon Form(3), Bash(base 2, temp 0), Strike(base 1, temp 0) vs 24 HP Toadpole (Thorns 2, 3x3=9)
+        var toadpole = new EnemyCombatSnapshot(0, "TOADPOLE", "蟾蜍蝌蚪", Hp: 24, MaxHp: 24, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(3, 3) },
+            AllPowers: new[] { new PowerInfoSnapshot("THORNS_POWER", "荆棘", 2, false) });
+
+        var hand = new List<CardSnapshot>
+        {
+            new("DEMON_FORM", "恶魔形态", CardCategory.Power, 3, false, 0, false,
+                Roles: CardRoles.BuffScaling, GainsStrength: 3, PerTurnStrength: 3, IsStartOfTurnPeriodic: true, BaseCost: 3),
+            new("BASH", "痛击", CardCategory.Attack, 0, false, 0, false,
+                Roles: CardRoles.FrontloadDamage | CardRoles.Vulnerable, RequiresEnemyTarget: true, BaseDamage: 8, AppliesVulnerable: 2, BaseCost: 2),
+            new("STRIKE", "打击", CardCategory.Attack, 0, false, 0, false,
+                Roles: CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6, BaseCost: 1),
+            new("DEFEND", "防御", CardCategory.Skill, 1, false, 0, false,
+                Roles: CardRoles.Block, EffectiveBlock: 5, BaseCost: 1)
+        };
+
+        var snap = new CombatSnapshot(
+            "TOADPOLES_WEAK", 0, 4, 2, 2, PlayerHp: 91, PlayerMaxHp: 94, PlayerBlock: 0, Energy: 3, MaxEnergy: 3, Stars: 0, BaseDrawPerTurn: 5,
+            new PlayerDefensePowers(FreeAttackStacks: 1), new[] { toadpole },
+            Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        // MUST NOT hallucinate a fake 24-damage full lethal with Demon Form -> Bash -> Strike!
+        Assert.False(sol.RecommendedPlans[0].IsFullLethal);
+        foreach (TurnPlanOption plan in sol.RecommendedPlans)
+        {
+            // Verify Demon Form(3) + Bash(free) + Strike(base 1) cannot all be played on 3 energy with only 1 FreeAttack!
+            bool hasAllThree = plan.Steps.Any(s => s.CardTitle == "恶魔形态") &&
+                               plan.Steps.Any(s => s.CardTitle == "痛击") &&
+                               plan.Steps.Any(s => s.CardTitle == "打击");
+            Assert.False(hasAllThree, "Illegal sequence: only 1 FreeAttack stack exists!");
+        }
+    }
+
+    [Fact]
+    public void V36_WuppyAbsorbsPoweredAttacksBeforePlayerBlock()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "E", "敌", Hp: 40, MaxHp: 40, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 2) });
+
+        // Wuppy has 15 HP, player has 5 Block:
+        // Hit 1 (10): redirected to Wuppy (Wuppy 15 -> 5), Player Block untouched (5)!
+        // Hit 2 (10): redirected to Wuppy (Wuppy 5 -> 0, overkill does not spill), Player HP lost = 0!
+        DefenseOutcome d = CombatDamageCalculator.SimulateEndOfTurnDefense(
+            currentBlock: 5,
+            playerPowers: new PlayerDefensePowers(),
+            enemies: new[] { enemy },
+            wuppyHp: 15);
+
+        Assert.Equal(0, d.ExactHpLost);
+        Assert.Equal(15, d.WuppyHpAbsorbed);
+        Assert.Equal(5, d.Overblock);
+    }
+
+    [Fact]
+    public void V36_RestSiteAnalyzer_EvaluatesWuppyMendByPetHpNotPlayerFullHp()
+    {
+        var opts = new List<RestSiteOptionSnapshot>
+        {
+            new("HEAL", "休息", "回复30%最大生命。", IsEnabled: true),
+            new("SMITH", "锻造", "升级一张牌。", IsEnabled: true),
+            new("MEND", "回复", "回复瓦皮的生命。", IsEnabled: true)
+        };
+        var upgradable = new List<CardSnapshot>
+        {
+            new("BASH", "痛击", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage | CardRoles.Vulnerable)
+        };
+        var lookahead = new MapLookaheadSnapshot("灵魂异鱼", StepsToNearestElite: 2, StepsToNearestRest: 3);
+
+        RestSiteAnalysisSummary res = RestSiteAnalyzer.Analyze(
+            opts, upgradable, playerHp: 94, playerMaxHp: 94, actIndex: 0,
+            bossSoon: false, petHp: 7, petMaxHp: 60, petName: "瓦皮", mapLookahead: lookahead);
+
+        RestSiteOptionEvaluation mend = res.RankedOptions.First(o => o.OptionId == "MEND");
+        RestSiteOptionEvaluation heal = res.RankedOptions.First(o => o.OptionId == "HEAL");
+        Assert.Equal(32, heal.Score); // Full HP player shouldn't rest
+        Assert.True(mend.Score >= 75, $"Expected MEND for 7/60 Wuppy to score >= 75, got {mend.Score}");
+        Assert.Contains("7/60", mend.OneLineReason);
+    }
+
+    [Fact]
+    public void V36_RouteAnalyzer_ReconstructsBalancedPathForMapHoverHighlight()
+    {
+        var nodes = new List<MapNodeSnapshot>
+        {
+            new(1, 0, RouteNodeKind.Monster, new[] { (1, 1), (2, 1) }),
+            new(1, 1, RouteNodeKind.Elite, new[] { (1, 2) }),
+            new(2, 1, RouteNodeKind.Unknown, new[] { (2, 2) }),
+            new(1, 2, RouteNodeKind.RestSite, Array.Empty<(int, int)>()),
+            new(2, 2, RouteNodeKind.Monster, Array.Empty<(int, int)>())
+        };
+
+        RouteAnalysisSummary summary = RouteAnalyzer.Analyze(
+            nodes, new[] { (1, 0) }, actIndex: 0, currentRow: -1, playerHp: 75, playerMaxHp: 80, gold: 100);
+
+        Assert.Single(summary.Branches);
+        var path = summary.Branches[0].SafeBalancedPath;
+        Assert.Equal(3, path.Count);
+        Assert.Equal((1, 0), path[0]);
+        Assert.Equal((1, 1), path[1]); // High HP picks Elite over Unknown
+        Assert.Equal((1, 2), path[2]); // Then RestSite
+    }
 }
