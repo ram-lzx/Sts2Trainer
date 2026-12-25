@@ -46,6 +46,8 @@ public sealed class TrainerCoordinator
     private bool _combatWonFlag;
     private int _loggedCardPlayCursor;
     private int _combatStepCounter;
+    private readonly Dictionary<int, List<string>> _enemyIntentHistory = new();
+    private int _lastRecordedIntentRound = -1;
 
     private PendingTurnRecord? _pendingTurn;
 
@@ -137,6 +139,8 @@ public sealed class TrainerCoordinator
             _loggedCardPlayCursor = CombatManager.Instance.History.CardPlaysFinished.Count();
             _combatStepCounter = 0;
             _lastAutoAiTurnNumber = -1;
+            _enemyIntentHistory.Clear();
+            _lastRecordedIntentRound = -1;
             SubscribePlayerPhase(combatState);
 
             if (!_undo.IsUndoing)
@@ -191,7 +195,7 @@ public sealed class TrainerCoordinator
             }
 
             DefenseOutcome def = CombatDamageCalculator.SimulateEndOfTurnDefense(
-                snap.PlayerBlock, snap.PlayerPowers, snap.Enemies);
+                snap.PlayerBlock, snap.PlayerPowers, snap.Enemies, ostyHp: snap.OstyHp);
             List<string> handIdsAfter = snap.Hand.Select(c => c.Id).ToList();
             var enemiesAliveAfter = new List<object>();
             foreach (Creature enemy in _activeCombatState.Enemies)
@@ -290,7 +294,7 @@ public sealed class TrainerCoordinator
             if (snap == null) return;
 
             DefenseOutcome def = CombatDamageCalculator.SimulateEndOfTurnDefense(
-                snap.PlayerBlock, snap.PlayerPowers, snap.Enemies);
+                snap.PlayerBlock, snap.PlayerPowers, snap.Enemies, ostyHp: snap.OstyHp);
 
             // Ensure any cards played right before turn end are captured
             if (_pendingTurn.PlayedEvents.Count == 0)
@@ -379,6 +383,8 @@ public sealed class TrainerCoordinator
             _undo.Detach();
             _undo.ClearHistory();
             _combatAiSession.Reset();
+            _enemyIntentHistory.Clear();
+            _lastRecordedIntentRound = -1;
             DetachCombatHud();
             _activeCombatState = null;
         }
@@ -489,11 +495,46 @@ public sealed class TrainerCoordinator
         _combatHud = null;
     }
 
+    private CombatSnapshot? ReadCombatWithHistory(CombatState combatState)
+    {
+        CombatSnapshot? snap = StateReader.TryReadCombat(combatState, SnapshotEnemyIntentHistory());
+        if (snap == null) return null;
+
+        if (snap.RoundNumber != _lastRecordedIntentRound && snap.Enemies.Count > 0)
+        {
+            _lastRecordedIntentRound = snap.RoundNumber;
+            foreach (EnemyCombatSnapshot e in snap.Enemies)
+            {
+                if (string.IsNullOrWhiteSpace(e.IntentSummary)) continue;
+                if (!_enemyIntentHistory.TryGetValue(e.Index, out List<string>? hist))
+                {
+                    hist = new List<string>();
+                    _enemyIntentHistory[e.Index] = hist;
+                }
+                hist.Add(e.IntentSummary);
+                if (hist.Count > 4) hist.RemoveAt(0);
+            }
+            snap = StateReader.TryReadCombat(combatState, SnapshotEnemyIntentHistory());
+        }
+
+        return snap;
+    }
+
+    private IReadOnlyDictionary<int, IReadOnlyList<string>> SnapshotEnemyIntentHistory()
+    {
+        var copy = new Dictionary<int, IReadOnlyList<string>>(_enemyIntentHistory.Count);
+        foreach (var kv in _enemyIntentHistory)
+        {
+            copy[kv.Key] = kv.Value.ToArray();
+        }
+        return copy;
+    }
+
     private void HandleAskCombatAi(bool bypassCache)
     {
         if (_activeCombatState == null || _combatHud == null || !_combatHud.IsValid) return;
 
-        CombatSnapshot? snap = StateReader.TryReadCombat(_activeCombatState);
+        CombatSnapshot? snap = ReadCombatWithHistory(_activeCombatState);
         if (snap == null) return;
 
         CombatSolutionSummary localSol = TurnPlanSolver.Solve(snap);
@@ -528,7 +569,7 @@ public sealed class TrainerCoordinator
     {
         if (!ModSettingsStore.Instance.EnableCombat || _combatHud == null || !_combatHud.IsValid) return;
 
-        CombatSnapshot? snap = StateReader.TryReadCombat(combatState);
+        CombatSnapshot? snap = ReadCombatWithHistory(combatState);
         if (snap == null) return;
 
         CombatSolutionSummary solution = TurnPlanSolver.Solve(snap);

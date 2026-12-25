@@ -221,64 +221,10 @@ public sealed class AiCoachClient
 
     public static string BuildCombatPrompt(CombatSnapshot snap, CombatSolutionSummary localSol)
     {
-        var sb = new StringBuilder();
-        sb.AppendLine($"战斗:{snap.EncounterId} ({snap.RoomTypeTag}) R{snap.RoundNumber} | HP:{snap.PlayerHp}/{snap.PlayerMaxHp} 护甲:{snap.PlayerBlock} 能量:{snap.Energy}/{snap.MaxEnergy} 星:{snap.Stars}");
-        sb.AppendLine($"我方状态: 力量{snap.PlayerPowers.Strength} 敏捷{snap.PlayerPowers.Dexterity} 覆甲{snap.PlayerPowers.Plating} 瓦解{snap.PlayerPowers.Disintegration} 缓冲{snap.PlayerPowers.Buffer} 无实体{snap.PlayerPowers.Intangible}");
-        if (snap.SafePotions.Count > 0)
-        {
-            sb.AppendLine("持有药水:");
-            foreach (PotionSnapshot p in snap.SafePotions)
-            {
-                string tag = p.IsAutomatic ? "[自动触发]" : "[可主动喝]";
-                sb.AppendLine($"- {p.Title}{tag}: {p.DescriptionText}");
-            }
-        }
-        else
-        {
-            sb.AppendLine("持有药水: 无");
-        }
-        sb.AppendLine("存活敌人(已按从左到右编号):");
-        foreach (EnemyCombatSnapshot e in snap.Enemies)
-        {
-            string atk = e.SafeHits.Count > 0
-                ? string.Join("+", e.SafeHits.Select(h => h.Repeats > 1 ? $"{h.SingleDamage}x{h.Repeats}" : $"{h.SingleDamage}"))
-                : "非攻击";
-            sb.AppendLine($"- {e.Name}: HP {e.Hp}/{e.MaxHp} 甲{e.Block} 意图:{atk} (易伤{e.Vulnerable} 虚弱{e.Weak} 毒{e.Poison} 厄运{e.Doom})");
-        }
-        sb.AppendLine("当前手牌:");
-        foreach (CardSnapshot c in snap.Hand)
-        {
-            string cost = c.CostsX ? "X费" : $"{c.Cost}费";
-            sb.AppendLine($"- {c.Title}({cost}): {c.DescriptionText}");
-        }
-        // Include Discard/Draw pile context when hand has pile-control cards (Headbutt/Seek/Discard/Exhaust/Scry)
-        if (localSol.SafeControlSuggestions.Count > 0 || snap.DiscardPile.Count > 0)
-        {
-            if (snap.DiscardPile.Count > 0)
-            {
-                var discSummary = snap.DiscardPile.GroupBy(c => c.Title).Select(g => g.Count() > 1 ? $"{g.Key}×{g.Count()}" : g.Key);
-                sb.AppendLine($"弃牌堆({snap.DiscardPile.Count}): {string.Join("、", discSummary.Take(12))}");
-            }
-            if (snap.DrawPile.Count > 0)
-            {
-                var drawSummary = snap.DrawPile.GroupBy(c => c.Title).Select(g => g.Count() > 1 ? $"{g.Key}×{g.Count()}" : g.Key);
-                sb.AppendLine($"抽牌堆({snap.DrawPile.Count}): {string.Join("、", drawSummary.Take(12))}");
-            }
-        }
-        if (localSol.RecommendedPlans.Count > 0)
-        {
-            sb.AppendLine("本地精确数值求解参考:");
-            foreach (TurnPlanOption p in localSol.RecommendedPlans)
-            {
-                string steps = string.Join("->", p.Steps.Select(s => string.IsNullOrEmpty(s.TargetEnemyName) ? s.CardTitle : $"{s.CardTitle}({s.TargetEnemyName})"));
-                sb.AppendLine($"- [{p.Tag}] 掉{p.ExpectedHpLost} 伤{p.TotalDamageDealt}: {steps}");
-            }
-        }
-        sb.AppendLine("请给出本回合极简战术、控牌与药水决策(<=130字)：");
-        sb.AppendLine("第一行：牌序与具体目标(群怪写清如[左2]，头槌/弃牌/烧牌/检索写清选哪张牌)");
-        sb.AppendLine("第二行：药水决策(写清该交哪瓶还是留着，无药水则省略)");
-        sb.AppendLine("第三行：1句核心战术考量，禁止客套。");
-        return sb.ToString();
+        // Unified with CombatAiSession v3.5.0 Wire Format (single-shot fallback)
+        var tempSession = new CombatAiSession();
+        var (_, userMsg) = tempSession.BuildMessages(snap, localSol, currentActionCount: 0);
+        return userMsg;
     }
 
     public async Task<string> TestConnectionAsync(CancellationToken ct)

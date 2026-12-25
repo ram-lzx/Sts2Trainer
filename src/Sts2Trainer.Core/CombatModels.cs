@@ -81,6 +81,20 @@ public sealed record PowerInfoSnapshot(
     bool IsDebuff,
     string DescriptionText = "");
 
+public sealed record OrbSnapshot(
+    string Id,
+    string Title,
+    int PassiveVal = 0,
+    int EvokeVal = 0);
+
+public sealed record MapLookaheadSnapshot(
+    string ActBossName,
+    int StepsToNearestElite = -1,
+    int StepsToNearestRest = -1,
+    int StepsToNearestShop = -1,
+    bool ImmediateNextCanBeElite = false,
+    bool ImmediateNextCanBeRest = false);
+
 public sealed record EnemyCombatSnapshot(
     int Index,
     string Id,
@@ -97,10 +111,13 @@ public sealed record EnemyCombatSnapshot(
     int SlipperyStacks = 0,
     int Strength = 0,
     IReadOnlyList<AttackHitGroup>? AttackHits = null,
-    IReadOnlyList<PowerInfoSnapshot>? AllPowers = null)
+    IReadOnlyList<PowerInfoSnapshot>? AllPowers = null,
+    string IntentSummary = "",
+    IReadOnlyList<string>? RecentIntentHistory = null)
 {
     public IReadOnlyList<AttackHitGroup> SafeHits => AttackHits ?? Array.Empty<AttackHitGroup>();
     public IReadOnlyList<PowerInfoSnapshot> SafePowers => AllPowers ?? Array.Empty<PowerInfoSnapshot>();
+    public IReadOnlyList<string> SafeIntentHistory => RecentIntentHistory ?? Array.Empty<string>();
 
     public int TotalRawAttackDamage
     {
@@ -162,7 +179,13 @@ public sealed record CardSnapshot(
     int TriggerOnCardPlayDamage = 0,
     bool DoublesNextAttack = false,
     bool DoublesNextSkill = false,
-    bool DoublesNextPower = false)
+    bool DoublesNextPower = false,
+    // v3.5: Periodic timing precision, per-turn stars, turn-ending mechanics (e.g. Void Form), immediate Intangible/Buffer
+    bool IsStartOfTurnPeriodic = false,
+    int PerTurnStars = 0,
+    bool EndsTurn = false,
+    int GainsIntangible = 0,
+    int GainsBuffer = 0)
 {
     public bool LeavesCycleAfterFirstPlay =>
         Category == CardCategory.Power || Dynamics.HasFlag(CardDynamics.Exhaust);
@@ -210,7 +233,10 @@ public sealed record PotionSnapshot(
     int Dexterity = 0,
     int Vulnerable = 0,
     int Weak = 0,
-    bool GrantsIntangibleOrBuffer = false);
+    bool GrantsIntangibleOrBuffer = false,
+    string Rarity = "Common",
+    int StrengthDown = 0,
+    int DamageReductionPercent = 0);
 
 public sealed record CombatSnapshot(
     string EncounterId,
@@ -237,11 +263,18 @@ public sealed record CombatSnapshot(
     string CharacterTitle = "",
     IReadOnlyList<RelicSnapshot>? Relics = null,
     IReadOnlyList<PowerInfoSnapshot>? AllPlayerPowers = null,
-    int PostCombatHeal = 0)
+    int PostCombatHeal = 0,
+    int MaxPotionSlots = 3,
+    int OstyHp = 0,
+    int OstyMaxHp = 0,
+    IReadOnlyList<OrbSnapshot>? Orbs = null,
+    int OrbCapacity = 0,
+    MapLookaheadSnapshot? MapLookahead = null)
 {
     public IReadOnlyList<PotionSnapshot> SafePotions => Potions ?? Array.Empty<PotionSnapshot>();
     public IReadOnlyList<RelicSnapshot> SafeRelics => Relics ?? Array.Empty<RelicSnapshot>();
     public IReadOnlyList<PowerInfoSnapshot> SafePlayerPowers => AllPlayerPowers ?? Array.Empty<PowerInfoSnapshot>();
+    public IReadOnlyList<OrbSnapshot> SafeOrbs => Orbs ?? Array.Empty<OrbSnapshot>();
 }
 
 public sealed record DefenseOutcome(
@@ -252,7 +285,9 @@ public sealed record DefenseOutcome(
     int PlatingBonus,
     int FrostBonus,
     int BuffersConsumed,
-    int Overblock);
+    int Overblock,
+    int OstyHpAbsorbed = 0,
+    int DeathExplosionDamage = 0);
 
 public sealed record PlannedCardAction(
     string CardTitle,

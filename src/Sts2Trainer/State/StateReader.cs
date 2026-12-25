@@ -9,6 +9,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Powers;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
+using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Orbs;
 using MegaCrit.Sts2.Core.Models.Powers;
@@ -105,7 +106,7 @@ public static class StateReader
         }
 
         string cleanDesc = CardTextSemanticParser.StripFormatting(rawDesc);
-        ParsedTextSemantics textSem = CardTextSemanticParser.Parse(cleanDesc);
+        ParsedTextSemantics textSem = CardTextSemanticParser.Parse(rawDesc);
 
         CardRoles roles = textSem.ExtraRoles;
         CardDynamics dynamics = ExtractDynamics(card) | textSem.ExtraDynamics;
@@ -121,6 +122,8 @@ public static class StateReader
         int gainsStr = 0;
         int gainsDex = 0;
         int gainsPlating = textSem.EstimatedPlating;
+        int gainsIntangible = textSem.EstimatedIntangible;
+        int gainsBuffer = textSem.EstimatedBuffer;
         int gainsEnergy = 0;
         int gainsStars = 0;
         int selfHpLoss = 0;
@@ -257,6 +260,22 @@ public static class StateReader
                         }
                         break;
 
+                    case PowerVar<IntangiblePower>:
+                        if (val > 0)
+                        {
+                            roles |= CardRoles.Block | CardRoles.BuffScaling;
+                            gainsIntangible = Math.Max(gainsIntangible, val);
+                        }
+                        break;
+
+                    case PowerVar<BufferPower>:
+                        if (val > 0)
+                        {
+                            roles |= CardRoles.Block | CardRoles.BuffScaling;
+                            gainsBuffer = Math.Max(gainsBuffer, val);
+                        }
+                        break;
+
                     default:
                         Type dvType = dv.GetType();
                         if (dvType.IsGenericType && dvType.GetGenericTypeDefinition() == typeof(PowerVar<>))
@@ -284,11 +303,25 @@ public static class StateReader
             selfHpLoss = 0;
         }
 
-        // If Power card only grants block on future turns (e.g. "每回合开始获得7格挡"), do not count it as immediate this-turn block.
-        if (card.Type == CardType.Power && textSem.PerTurnBlock > 0 &&
-            (cleanDesc.Contains("每回合开始") || cleanDesc.ToLowerInvariant().Contains("start of your turn")))
+        // v3.5 P0 Fix: Start-of-turn periodic Powers (e.g. Crimson Mantle "在你的回合开始时，失去1点生命，获得7点格挡")
+        // MUST NOT count periodic block/energy/stars as immediate this-turn gains,
+        // while preserving genuine immediate gains BEFORE the periodic clause (e.g. NEUROSURGE immediate +3 energy)!
+        int perTurnEnergy = textSem.PerTurnEnergy;
+        int perTurnStars = textSem.PerTurnStars;
+        if (card.Type == CardType.Power && textSem.IsStartOfTurnPeriodic)
         {
-            baseBlock = 0;
+            if (textSem.PerTurnBlock > 0)
+            {
+                baseBlock = 0;
+            }
+            if (textSem.PerTurnEnergy > 0 && gainsEnergy > 0)
+            {
+                gainsEnergy = Math.Max(0, gainsEnergy - textSem.PerTurnEnergy);
+            }
+            if (textSem.PerTurnStars > 0 && gainsStars > 0)
+            {
+                gainsStars = Math.Max(0, gainsStars - textSem.PerTurnStars);
+            }
         }
 
         // Compute engine-accurate upgrade deltas for unupgraded hand cards (supports Armaments / Armaments+ sequencing!)
@@ -424,7 +457,7 @@ public static class StateReader
             PerTurnDamage: textSem.PerTurnDamage,
             PerTurnStrength: textSem.PerTurnStrength,
             PerTurnDraw: textSem.PerTurnDraw,
-            PerTurnEnergy: textSem.PerTurnEnergy,
+            PerTurnEnergy: perTurnEnergy,
             TriggerOnExhaustDraw: textSem.TriggerOnExhaustDraw,
             TriggerOnExhaustBlock: textSem.TriggerOnExhaustBlock,
             TriggerOnAttackBlock: textSem.TriggerOnAttackBlock,
@@ -432,7 +465,12 @@ public static class StateReader
             TriggerOnCardPlayDamage: textSem.TriggerOnCardPlayDamage,
             DoublesNextAttack: textSem.DoublesNextAttack,
             DoublesNextSkill: textSem.DoublesNextSkill,
-            DoublesNextPower: textSem.DoublesNextPower);
+            DoublesNextPower: textSem.DoublesNextPower,
+            IsStartOfTurnPeriodic: textSem.IsStartOfTurnPeriodic,
+            PerTurnStars: perTurnStars,
+            EndsTurn: textSem.EndsTurn,
+            GainsIntangible: gainsIntangible,
+            GainsBuffer: gainsBuffer);
     }
 
     private static CardDynamics ExtractDynamics(CardModel card)
@@ -491,7 +529,9 @@ public static class StateReader
         return null;
     }
 
-    public static CombatSnapshot? TryReadCombat(CombatState? combatState)
+    public static CombatSnapshot? TryReadCombat(
+        CombatState? combatState,
+        IReadOnlyDictionary<int, IReadOnlyList<string>>? enemyIntentHistory = null)
     {
         if (combatState == null) return null;
 
@@ -548,6 +588,7 @@ public static class StateReader
             }
 
             var hitGroups = new List<AttackHitGroup>();
+            var intentTags = new List<string>();
             IReadOnlyList<AbstractIntent>? intents = enemy.Monster!.NextMove?.Intents;
             if (intents != null)
             {
@@ -559,8 +600,24 @@ public static class StateReader
                         int repeats = Math.Max(1, attackIntent.Repeats);
                         try { single = attackIntent.GetSingleDamage(allyTargets, enemy); } catch { single = 0; }
                         hitGroups.Add(new AttackHitGroup(single, repeats));
+                        intentTags.Add(repeats > 1 ? $"{single}×{repeats}" : $"{single}");
+                    }
+                    else
+                    {
+                        string tag = SummarizeNonAttackIntent(intent);
+                        if (!string.IsNullOrEmpty(tag) && !intentTags.Contains(tag))
+                        {
+                            intentTags.Add(tag);
+                        }
                     }
                 }
+            }
+
+            string intentSummary = intentTags.Count > 0 ? string.Join("+", intentTags) : "未知";
+            IReadOnlyList<string>? hist = null;
+            if (enemyIntentHistory != null && enemyIntentHistory.TryGetValue(item.OrigIdx, out IReadOnlyList<string>? h))
+            {
+                hist = h;
             }
 
             int hardenedRemaining = -1;
@@ -586,11 +643,14 @@ public static class StateReader
                 SlipperyStacks: SafePowerAmount<SlipperyPower>(enemy),
                 Strength: SafePowerAmount<StrengthPower>(enemy),
                 AttackHits: hitGroups,
-                AllPowers: ReadAllPowers(enemy)));
+                AllPowers: ReadAllPowers(enemy),
+                IntentSummary: intentSummary,
+                RecentIntentHistory: hist));
         }
 
-        int floor = combatState.RunState is RunState rs ? rs.TotalFloor : 0;
-        int actIndex = combatState.RunState is RunState rsAct ? rsAct.CurrentActIndex : 0;
+        RunState? rs = combatState.RunState as RunState;
+        int floor = rs?.TotalFloor ?? 0;
+        int actIndex = rs?.CurrentActIndex ?? 0;
         string encounterId = combatState.Encounter?.Id.Entry ?? "unknown_encounter";
         string encounterTitle = encounterId;
         try
@@ -617,6 +677,23 @@ public static class StateReader
 
         IReadOnlyList<RelicSnapshot> relics = ReadRelics(player);
         int postCombatHeal = EstimatePostCombatHeal(relics);
+        int maxPotionSlots = 3;
+        try { maxPotionSlots = Math.Max(1, player.MaxPotionCount); } catch { maxPotionSlots = 3; }
+
+        int ostyHp = 0;
+        int ostyMaxHp = 0;
+        try
+        {
+            if (player.IsOstyAlive && player.Osty != null)
+            {
+                ostyHp = Math.Max(0, player.Osty.CurrentHp);
+                ostyMaxHp = Math.Max(ostyHp, player.Osty.MaxHp);
+            }
+        }
+        catch { }
+
+        IReadOnlyList<OrbSnapshot> orbs = ReadOrbs(pcs, out int orbCapacity);
+        MapLookaheadSnapshot? mapLookahead = ReadMapLookahead(rs);
 
         return new CombatSnapshot(
             EncounterId: encounterId,
@@ -643,7 +720,119 @@ public static class StateReader
             CharacterTitle: charTitle,
             Relics: relics,
             AllPlayerPowers: ReadAllPowers(playerCreature),
-            PostCombatHeal: postCombatHeal);
+            PostCombatHeal: postCombatHeal,
+            MaxPotionSlots: maxPotionSlots,
+            OstyHp: ostyHp,
+            OstyMaxHp: ostyMaxHp,
+            Orbs: orbs,
+            OrbCapacity: orbCapacity,
+            MapLookahead: mapLookahead);
+    }
+
+    private static string SummarizeNonAttackIntent(AbstractIntent intent) => intent switch
+    {
+        DefendIntent => "防",
+        BuffIntent => "增",
+        DebuffIntent => "减",
+        CardDebuffIntent => "塞牌",
+        StatusIntent => "塞牌",
+        SleepIntent => "眠",
+        StunIntent => "晕",
+        SummonIntent => "召",
+        HealIntent => "回血",
+        EscapeIntent => "逃跑",
+        DeathBlowIntent => "必杀",
+        _ => ""
+    };
+
+    public static IReadOnlyList<OrbSnapshot> ReadOrbs(PlayerCombatState pcs, out int capacity)
+    {
+        capacity = 0;
+        var list = new List<OrbSnapshot>();
+        try
+        {
+            capacity = Math.Max(0, pcs.OrbQueue.Capacity);
+            foreach (OrbModel orb in pcs.OrbQueue.Orbs)
+            {
+                string title;
+                try { title = orb.Title.GetFormattedText(); } catch { title = orb.Id.Entry; }
+                int passive = 0, evoke = 0;
+                try { passive = (int)Math.Floor(orb.PassiveVal); } catch { }
+                try { evoke = (int)Math.Floor(orb.EvokeVal); } catch { }
+                list.Add(new OrbSnapshot(orb.Id.Entry, title, passive, evoke));
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    public static MapLookaheadSnapshot? ReadMapLookahead(RunState? rs)
+    {
+        if (rs == null) return null;
+        string bossName = ReadBossDisplayName(rs);
+        int nearestElite = -1;
+        int nearestRest = -1;
+        int nearestShop = -1;
+        bool immediateElite = false;
+        bool immediateRest = false;
+
+        try
+        {
+            MapPoint? cur = rs.CurrentMapPoint;
+            if (cur != null && cur.Children.Count > 0)
+            {
+                var visited = new HashSet<MapPoint>();
+                var queue = new Queue<(MapPoint Pt, int Depth)>();
+                foreach (MapPoint child in cur.Children)
+                {
+                    if (visited.Add(child))
+                    {
+                        queue.Enqueue((child, 1));
+                    }
+                }
+
+                while (queue.Count > 0)
+                {
+                    var (pt, depth) = queue.Dequeue();
+                    if (depth > 3) continue;
+
+                    if (pt.PointType == MapPointType.Elite)
+                    {
+                        if (nearestElite < 0 || depth < nearestElite) nearestElite = depth;
+                        if (depth == 1) immediateElite = true;
+                    }
+                    else if (pt.PointType == MapPointType.RestSite)
+                    {
+                        if (nearestRest < 0 || depth < nearestRest) nearestRest = depth;
+                        if (depth == 1) immediateRest = true;
+                    }
+                    else if (pt.PointType == MapPointType.Shop)
+                    {
+                        if (nearestShop < 0 || depth < nearestShop) nearestShop = depth;
+                    }
+
+                    if (depth < 3)
+                    {
+                        foreach (MapPoint next in pt.Children)
+                        {
+                            if (visited.Add(next))
+                            {
+                                queue.Enqueue((next, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return new MapLookaheadSnapshot(
+            ActBossName: bossName,
+            StepsToNearestElite: nearestElite,
+            StepsToNearestRest: nearestRest,
+            StepsToNearestShop: nearestShop,
+            ImmediateNextCanBeElite: immediateElite,
+            ImmediateNextCanBeRest: immediateRest);
     }
 
     public static string ReadBossDisplayName(RunState? rs)
@@ -703,8 +892,9 @@ public static class StateReader
         foreach (RelicSnapshot r in relics)
         {
             string id = r.Id.ToUpperInvariant();
-            if (id.Contains("BURNING_BLOOD")) { heal += 6; continue; }
-            if (id.Contains("BLACK_BLOOD")) { heal += 12; continue; }
+            if (id.StartsWith("FAKE_", StringComparison.Ordinal)) continue;
+            if (id == "BURNING_BLOOD" || id.Contains("BURNING_BLOOD")) { heal += 6; continue; }
+            if (id == "BLACK_BLOOD" || id.Contains("BLACK_BLOOD")) { heal += 12; continue; }
             string d = r.DescriptionText;
             if (d.Contains("战斗结束") && (d.Contains("回复") || d.Contains("恢复")))
             {
@@ -758,8 +948,12 @@ public static class StateReader
                 try { desc = CardTextSemanticParser.StripFormatting(p.DynamicDescription.GetFormattedText()); } catch { desc = string.Empty; }
 
                 int dmg = 0, blk = 0, heal = 0, draw = 0, energy = 0, str = 0, dex = 0, vuln = 0, weak = 0;
+                int strDown = 0, dmgRedPct = 0;
                 bool isAoE = p.TargetType == TargetType.AllEnemies || desc.Contains("所有敌人") || desc.ToLowerInvariant().Contains("all enemies");
                 bool intangOrBuf = desc.Contains("无实体") || desc.Contains("缓冲") || desc.ToLowerInvariant().Contains("intangible") || desc.ToLowerInvariant().Contains("buffer");
+                bool isEnemyStrengthDebuff = p.TargetType is TargetType.AllEnemies or TargetType.AnyEnemy ||
+                                             p.Id.Entry.Contains("SHACKLING", StringComparison.OrdinalIgnoreCase) ||
+                                             desc.Contains("失去") || desc.Contains("loses", StringComparison.OrdinalIgnoreCase);
 
                 try
                 {
@@ -773,14 +967,35 @@ public static class StateReader
                             case HealVar: heal = Math.Max(heal, v); break;
                             case CardsVar: draw = Math.Max(draw, v); break;
                             case EnergyVar: energy = Math.Max(energy, v); break;
-                            case PowerVar<StrengthPower>: str = Math.Max(str, v); break;
+                            case PowerVar<StrengthPower>:
+                                if (isEnemyStrengthDebuff || v < 0)
+                                    strDown = Math.Max(strDown, Math.Abs(v));
+                                else
+                                    str = Math.Max(str, v);
+                                break;
                             case PowerVar<DexterityPower>: dex = Math.Max(dex, v); break;
                             case PowerVar<VulnerablePower>: vuln = Math.Max(vuln, v); break;
                             case PowerVar<WeakPower>: weak = Math.Max(weak, v); break;
+                            default:
+                                if (string.Equals(dv.Name, "DamageDecrease", StringComparison.OrdinalIgnoreCase) && v > 0)
+                                {
+                                    dmgRedPct = Math.Max(dmgRedPct, v);
+                                }
+                                break;
                         }
                     }
                 }
                 catch { }
+
+                if (strDown == 0 && isEnemyStrengthDebuff)
+                {
+                    int parsedDown = CardTextSemanticParser.Parse(desc).EstimatedStrengthDown;
+                    if (parsedDown > 0) strDown = parsedDown;
+                }
+                if (dmgRedPct == 0 && p.Id.Entry.Contains("BEETLE_JUICE", StringComparison.OrdinalIgnoreCase))
+                {
+                    dmgRedPct = 30;
+                }
 
                 bool activeUsable = p.Usage is PotionUsage.CombatOnly or PotionUsage.AnyTime;
                 bool isAuto = p.Usage == PotionUsage.Automatic;
@@ -801,7 +1016,10 @@ public static class StateReader
                     Dexterity: dex,
                     Vulnerable: vuln,
                     Weak: weak,
-                    GrantsIntangibleOrBuffer: intangOrBuf));
+                    GrantsIntangibleOrBuffer: intangOrBuf,
+                    Rarity: p.Rarity.ToString(),
+                    StrengthDown: strDown,
+                    DamageReductionPercent: dmgRedPct));
             }
         }
         catch { }

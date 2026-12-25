@@ -1,25 +1,23 @@
-Sts2Trainer v3.4 — 《杀戮尖塔2》模块化战术教练插件（零依赖 · 原生字体 · 可拖动缩放 · 撤销一步 · 长上下文 AI）
+Sts2Trainer v3.5 — 《杀戮尖塔2》模块化战术教练插件（零依赖 · 原生字体 · 9类怪物机制 · 药水EV · 撤销一步 · 长上下文AI）
 
-三大独立模块，随时在游戏内「设置 → Modding」或任意界面按 [F10] / 点击面板「设置」自由开关，实时生效：
+三大独立模块，随时在游戏内按 [ESC] 暂停菜单 / 游戏「设置」/「Modding」界面点击「Sts2Trainer 模块设置」或按 [F6]/[F10] 自由开关，实时生效：
 
-【1. 局内模块：精确攻防 + 跨回合能力折现 + 非交换牌序 + 撤销一步 + 战斗重演】
-- 严谨攻防结算：直接调用游戏 Hook.ModifyDamage / ModifyBlock，完整计入覆甲、冰球被动、瓦解、无实体、缓冲、滑溜、硬化外壳、毒伤与厄运斩杀。
-- 跨回合能力折现（DCF）与非交换牌序：动态估算剩余战斗回合数，对每回合换甲/成长型能力牌（如绯红披风，自动计入燃烧之血等战后回血抵扣）做跨回合折现评估；状态机完整建模手牌升级前置（如武装+先打升手牌）、触发型能力前置与下一张牌倍增。
-- 群怪位置编号 + 药水/控牌指导：同名群怪按屏幕从左到右自动编号（如 `花园鳗[左2·19血]`）；结合药水栏与抽弃牌堆给出药水时机与头槌/武装/检索/弃牌(优先狡诈)/消耗/预见具体目标牌。
-- 确定性「撤销一步」与「重演本战」：单人战斗标题栏点击「撤销一步」（或按 F7）即可通过引擎确定性事件回放精确撤回上一步出牌/用药/结束回合（支持连续多步撤销与二次选牌还原）；点击「重演本战」（或 F9）可从头重开并保留历次掉血对比（联机模式自动禁用）。
+【1. 局内模块：9类怪物战术 + 4级药水EV + 遗物/牌库预判 + 撤销一步】
+- 精确攻防与角色专有机制：接入 Hook.ModifyDamage / ModifyBlock，完整结算覆甲、冰球、瓦解、无实体、缓冲、滑溜、硬壳、毒（无视甲）与厄运（敌回合末处决，不再提前免伤）、亡灵契约师 Osty 承伤及亡语爆伤。
+- 9 大怪物机制自动识别：基于 Power 自动识别沉睡唤醒（乐嘉/熟睡甲虫优先启动不轻蹭）、满防/破甲眩晕（盛碗虫/地道虫）、首击产甲（花园幽灵鳗先大后小）、棘刺反伤（先甲后攻）、漏血污染与技能惩罚、高成长竞速、千足虫 Reattach（禁提前单杀改均压血）、实验体多阶段与瀑布巨兽亡语、敌方无实体。
+- 4 级药水价值经济学（EV）：按稀有度分级（S/A/B/C），结合房间级别、药水栏是否满格、当前血线、Act 阶段与白兽雕像/添水等遗物动态计算省血阈值，精准支持镣铐药水/甲虫汁多段救命与最小必要药水推荐。
+- 遗物计数与牌库全局预判：模拟奥利哈钢（过滤假遗物）、钢笔尖、双节棍、手里剑/苦无/折扇、怀表、孙子兵法、天鹅绒项圈；0 费过牌优先于甩费；五大角色核心启动能力牌按牌库协同与长战风险动态估值；支持武装+升级手牌、触发器前置与虚空形态强制排最后。
+- 确定性「撤销一步」（F7）与「重演本战」（F9）：支持连续多步撤销与二次选牌还原（联机自动禁用）。
 
-【2. 抓牌模块：双源全语义协同选牌 + 能力牌折现】
-- 联合引擎 DynamicVars / Keywords / TargetType 与完整牌面文本双解析，计入持久能力牌每回合净收益与战后回血遗物协同。
-- 直接对全部候选卡 +「跳过」给出推荐排序，每张仅 1 行核心理由。
+【2. 抓牌模块：双源全语义协同选牌 + 周期能力折现】
+- 联合引擎 DynamicVars / Keywords / TargetType 与完整牌面文本双解析，计入持久能力牌每回合净收益与战后回血遗物协同；全部候选卡 +「跳过」1 行理由排序。
 
 【3. 局外模块：地图路线 + 事件决策 + 火堆决策】
-- 路线分析：打开地图对 ActMap 有向无环图做动态规划，随血量、金币与 Act 节奏对比各列分支并排序。
-- 事件决策：进入事件房并跟踪多阶段状态变化，评估收益与致死/诅咒风险。
-- 火堆决策：结合血量与可升级卡牌，对比休息回血 / 锻造 Top 3 敲卡 / 挖掘举重等遗物选项。
+- 地图 DAG 动态规划分支对比；事件多阶段风险评估；火堆休息 vs 锻造 Top 3 敲卡 vs 遗物选项。
 
-【可选功能：单场战斗多轮长上下文流式 AI 教练】
-- 默认关闭（零联网、隐藏「问AI」按钮）。按 F10 勾选启用后，支持任意 OpenAI 兼容接口 / DeepSeek / 本地代理。
-- 局内单场战斗采用「长上下文连续会话」：第 1 回合发送完整牌组、全量遗物真实效果与敌我自定义状态描述，后续回合只发增量并保持前缀不变以命中服务端 KV-Cache；撤销/重演自动同步回滚上下文；局外抓牌/事件/路线/火堆同步附带遗物效果与 Boss 中文名。
+【可选功能：单场战斗多轮长上下文 Wire Format 流式 AI 教练】
+- 默认关闭（零联网、隐藏「问AI」按钮）。按 F6/F10 启用后支持任意 OpenAI 兼容接口 / DeepSeek / 本地代理。
+- 局内 R1 静态档案永久复用 Prefix KV-Cache（压缩基础牌 + 全量遗物效果 + 路径前瞻），R2+ 极简增量剔除冗余重复与 0 值，实时注入「⚠机制警示」「⚡遗物临界计数」「药水满栏/EV」「抽牌预测」「敌人近期意图史」「Osty/充能球」与「稳健/竞速双前沿」去锚定；撤销/滑窗绝不丢失新卡与新药水说明。
 
 【原生交互体验】
 - 复用游戏官方字体；鼠标可点展开/收起；按住标题栏自由拖动位置；按住右下角「◢」自由缩放大小；自动记住布局。
@@ -27,8 +25,7 @@ Sts2Trainer v3.4 — 《杀戮尖塔2》模块化战术教练插件（零依赖 
 ---
 
 [English Summary]
-Sts2Trainer v3.4 is a zero-dependency, modular Slay the Spire 2 tactical coaching mod with native fonts, draggable & resizable windows, and live per-module toggles (F10 or Settings -> Modding):
-1. [Combat] Exact Power-aware defense + multi-turn DCF Power valuation + non-commutative sequencing (Armaments+ upgrades, trigger powers, doublers) + left-to-right multi-enemy numbering + potion & deck-control advisor + deterministic Undo 1 Step (F7) & Combat Replay (F9).
-2. [Draft] Dual-source semantic parser + periodic Power DCF & synergy ranker with dynamic Skip baseline.
-3. [Overworld] DAG Map Route planner + Event decision ranker + Rest Site (Campfire) advisor.
-4. [Optional Multi-Turn Streaming AI Coach] Disabled by default; per-combat long-context session with R1 full deck/relic/power dossier + R2+ KV-cached deltas and Undo rollback.
+Sts2Trainer v3.5 is a zero-dependency, modular Slay the Spire 2 tactical coach (native fonts, draggable/resizable UI, ESC/F6/F10 always-reachable settings):
+1. [Combat] 9-class monster tactics classifier (Sleep, Imbalanced/Burrowed stun, Skittish/HardenedShell/Slippery, Thorns, PainfulStabs/Enrage, Race, Reattach, Adaptable/DeathExplosion, Intangible) + exact Osty/Poison/Doom/Power defense + 4-tier Potion EV model + Relic counter & Draw-pile lookahead + DCF & deck-synergy Power valuation + deterministic Undo (F7) & Combat Replay (F9).
+2. [Draft & Overworld] Dual-source synergy & DCF draft ranker, DAG Map Route planner, Event & Rest Site advisors.
+3. [Optional Multi-Turn AI Coach] Disabled by default; high-density KV-cached Wire Format with real-time monster alerts, relic counter warnings, draw-pile forecast, enemy intent history, and dual Pareto reference.

@@ -148,8 +148,10 @@ public sealed class CombatHudOverlay : IDisposable
         // 1. Exact defense line
         var extras = new List<string>();
         if (d.DisintegrationDamage > 0) extras.Add($"含瓦解{d.DisintegrationDamage}");
+        if (d.DeathExplosionDamage > 0) extras.Add($"含亡语{d.DeathExplosionDamage}");
         if (d.PlatingBonus > 0) extras.Add($"覆甲+{d.PlatingBonus}");
         if (d.FrostBonus > 0) extras.Add($"冰球+{d.FrostBonus}");
+        if (d.OstyHpAbsorbed > 0) extras.Add($"Osty承伤{d.OstyHpAbsorbed}");
         if (d.BuffersConsumed > 0) extras.Add($"缓冲抵{d.BuffersConsumed}次");
         string extraSuffix = extras.Count > 0 ? $" [{string.Join(" · ", extras)}]" : "";
 

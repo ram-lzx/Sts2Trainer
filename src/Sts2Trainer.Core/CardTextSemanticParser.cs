@@ -28,7 +28,13 @@ public sealed record ParsedTextSemantics(
     int TriggerOnCardPlayDamage = 0,
     bool DoublesNextAttack = false,
     bool DoublesNextSkill = false,
-    bool DoublesNextPower = false);
+    bool DoublesNextPower = false,
+    // v3.5: Periodic timing precision, per-turn stars, turn-ending mechanics, immediate Intangible/Buffer
+    bool IsStartOfTurnPeriodic = false,
+    int PerTurnStars = 0,
+    bool EndsTurn = false,
+    int EstimatedIntangible = 0,
+    int EstimatedBuffer = 0);
 
 /// <summary>
 /// Parses stripped localization card text (Chinese + English) to catch mechanics that
@@ -64,6 +70,30 @@ public static partial class CardTextSemanticParser
     [GeneratedRegex(@"获得\s*(\d+)\s*点?能量|gain\s*(\d+)\s*energy", RegexOptions.IgnoreCase)]
     private static partial Regex EnergyGainAmountRegex();
 
+    [GeneratedRegex(@"获得\s*(\d+)\s*(?:点|颗|个)?星辰|gain\s*(\d+)\s*stars?", RegexOptions.IgnoreCase)]
+    private static partial Regex StarsGainAmountRegex();
+
+    [GeneratedRegex(@"在你的回合开始|每回合开始|每个回合开始|你的回合开始|at the start of your turn", RegexOptions.IgnoreCase)]
+    private static partial Regex StartOfTurnPeriodicRegex();
+
+    [GeneratedRegex(@"在你的回合开始|每回合开始|每个回合开始|你的回合开始|在你的回合结束|每回合结束|每个回合结束|你的回合结束|每个回合|at the start of your turn|at the end of your turn|each turn", RegexOptions.IgnoreCase)]
+    private static partial Regex PeriodicClauseStartRegex();
+
+    [GeneratedRegex(@"结束你的回合|end your turn", RegexOptions.IgnoreCase)]
+    private static partial Regex EndsTurnRegex();
+
+    [GeneratedRegex(@"energy_icon|\[e\]", RegexOptions.IgnoreCase)]
+    private static partial Regex EnergyIconRegex();
+
+    [GeneratedRegex(@"star_icon", RegexOptions.IgnoreCase)]
+    private static partial Regex StarIconRegex();
+
+    [GeneratedRegex(@"获得\s*(\d+)\s*层?无实体|gain\s*(\d+)\s*intangible", RegexOptions.IgnoreCase)]
+    private static partial Regex IntangibleAmountRegex();
+
+    [GeneratedRegex(@"获得\s*(\d+)\s*层?缓冲|gain\s*(\d+)\s*buffer", RegexOptions.IgnoreCase)]
+    private static partial Regex BufferAmountRegex();
+
     private static int ExtractNum(Match m)
     {
         if (!m.Success) return 0;
@@ -90,6 +120,10 @@ public static partial class CardTextSemanticParser
 
     public static ParsedTextSemantics Parse(string? rawDescription)
     {
+        string rawSafe = rawDescription ?? string.Empty;
+        int rawEnergyIcons = EnergyIconRegex().Matches(rawSafe).Count;
+        int rawStarIcons = StarIconRegex().Matches(rawSafe).Count;
+
         string text = StripFormatting(rawDescription);
         if (string.IsNullOrEmpty(text))
         {
@@ -162,7 +196,19 @@ public static partial class CardTextSemanticParser
             plating = 2;
         }
 
-        if (text.Contains("缓冲") || text.Contains("无实体") || lower.Contains("buffer") || lower.Contains("intangible"))
+        int estimatedIntangible = ExtractNum(IntangibleAmountRegex().Match(text));
+        if (estimatedIntangible == 0 && (text.Contains("无实体") || lower.Contains("intangible")))
+        {
+            estimatedIntangible = 1;
+        }
+
+        int estimatedBuffer = ExtractNum(BufferAmountRegex().Match(text));
+        if (estimatedBuffer == 0 && (text.Contains("缓冲") || lower.Contains("buffer")))
+        {
+            estimatedBuffer = 1;
+        }
+
+        if (estimatedIntangible > 0 || estimatedBuffer > 0)
         {
             roles |= CardRoles.Block | CardRoles.BuffScaling;
         }
@@ -190,7 +236,9 @@ public static partial class CardTextSemanticParser
         }
 
         // Energy / Stars / Forge / Osty
-        if ((text.Contains("获得") && (text.Contains("能量") || text.Contains("星辰"))) || (lower.Contains("gain") && (lower.Contains("energy") || lower.Contains("star"))))
+        if (rawEnergyIcons > 0 || rawStarIcons > 0 ||
+            (text.Contains("获得") && (text.Contains("能量") || text.Contains("星辰"))) ||
+            (lower.Contains("gain") && (lower.Contains("energy") || lower.Contains("star"))))
         {
             roles |= CardRoles.EnergyOrStars;
         }
@@ -230,35 +278,56 @@ public static partial class CardTextSemanticParser
             roles |= CardRoles.BuffScaling;
         }
 
-        // --- v3.4: Periodic / Per-turn Power effects (Crimson Mantle, Metallicize, Combust, Demon Form, Brutality, Berserk) ---
+        // --- v3.4 / v3.5: Periodic / Per-turn Power effects (Crimson Mantle, Metallicize, Combust, Demon Form, Brutality, Berserk) ---
         int perTurnBlock = 0;
         int perTurnSelfHpLoss = 0;
         int perTurnDamage = 0;
         int perTurnStrength = 0;
         int perTurnDraw = 0;
         int perTurnEnergy = 0;
+        int perTurnStars = 0;
 
-        bool isPeriodic =
-            text.Contains("每回合开始") || text.Contains("每回合结束") || text.Contains("你的回合开始") || text.Contains("你的回合结束") ||
-            text.Contains("每个回合") || lower.Contains("at the start of your turn") || lower.Contains("at the end of your turn") ||
-            lower.Contains("each turn");
+        bool isStartOfTurnPeriodic = StartOfTurnPeriodicRegex().IsMatch(text);
+        bool endsTurn = EndsTurnRegex().IsMatch(text);
 
-        if (isPeriodic)
+        // Extract periodic effects ONLY from the substring starting at the periodic trigger clause!
+        // Prevents immediate pre-clause effects (e.g. NEUROSURGE "获得3能量。在你的回合开始时，失去3生命")
+        // from being falsely swallowed into PerTurnEnergy / PerTurnBlock!
+        Match periodicMatch = PeriodicClauseStartRegex().Match(text);
+        if (periodicMatch.Success)
         {
             roles |= CardRoles.BuffScaling;
-            perTurnBlock = ExtractNum(BlockAmountRegex().Match(text));
-            perTurnSelfHpLoss = ExtractNum(HpLossAmountRegex().Match(text));
-            perTurnDamage = ExtractNum(DamageAmountRegex().Match(text));
-            perTurnStrength = ExtractNum(StrengthGainAmountRegex().Match(text));
-            perTurnDraw = ExtractNum(DrawAmountRegex().Match(text));
-            if (perTurnDraw == 0 && (text.Contains("多抽1张") || text.Contains("多抽 1 张") || lower.Contains("draw 1 additional") || lower.Contains("draw a card")))
+            string periodicTail = text.Substring(periodicMatch.Index);
+            string periodicTailLower = periodicTail.ToLowerInvariant();
+
+            Match rawPeriodicMatch = PeriodicClauseStartRegex().Match(rawSafe);
+            string rawPeriodicTail = rawPeriodicMatch.Success ? rawSafe.Substring(rawPeriodicMatch.Index) : string.Empty;
+            int periodicEnergyIcons = EnergyIconRegex().Matches(rawPeriodicTail).Count;
+            int periodicStarIcons = StarIconRegex().Matches(rawPeriodicTail).Count;
+
+            perTurnBlock = ExtractNum(BlockAmountRegex().Match(periodicTail));
+            perTurnSelfHpLoss = ExtractNum(HpLossAmountRegex().Match(periodicTail));
+            perTurnDamage = ExtractNum(DamageAmountRegex().Match(periodicTail));
+            perTurnStrength = ExtractNum(StrengthGainAmountRegex().Match(periodicTail));
+            perTurnDraw = ExtractNum(DrawAmountRegex().Match(periodicTail));
+            if (perTurnDraw == 0 && (periodicTail.Contains("多抽1张") || periodicTail.Contains("多抽 1 张") || periodicTailLower.Contains("draw 1 additional") || periodicTailLower.Contains("draw a card")))
             {
                 perTurnDraw = 1;
             }
-            perTurnEnergy = ExtractNum(EnergyGainAmountRegex().Match(text));
-            if (perTurnEnergy == 0 && (text.Contains("[E]") || text.Contains("额外能量") || lower.Contains("gain [e]")))
+            perTurnEnergy = ExtractNum(EnergyGainAmountRegex().Match(periodicTail));
+            if (perTurnEnergy == 0 && periodicEnergyIcons > 0)
+            {
+                perTurnEnergy = periodicEnergyIcons;
+            }
+            else if (perTurnEnergy == 0 && (periodicTail.Contains("[E]") || periodicTail.Contains("额外能量") || periodicTailLower.Contains("gain [e]")))
             {
                 perTurnEnergy = 1;
+            }
+
+            perTurnStars = ExtractNum(StarsGainAmountRegex().Match(periodicTail));
+            if (perTurnStars == 0 && periodicStarIcons > 0)
+            {
+                perTurnStars = periodicStarIcons;
             }
         }
 
@@ -331,6 +400,11 @@ public static partial class CardTextSemanticParser
             TriggerOnCardPlayDamage: triggerCardPlayDamage,
             DoublesNextAttack: doublesNextAttack,
             DoublesNextSkill: doublesNextSkill,
-            DoublesNextPower: doublesNextPower);
+            DoublesNextPower: doublesNextPower,
+            IsStartOfTurnPeriodic: isStartOfTurnPeriodic,
+            PerTurnStars: perTurnStars,
+            EndsTurn: endsTurn,
+            EstimatedIntangible: estimatedIntangible,
+            EstimatedBuffer: estimatedBuffer);
     }
 }
