@@ -2,7 +2,7 @@
   "title": "Sts2Trainer - 模块化战术教练 (局内牌序 / 协同抓牌 / 路线事件 / 可选AI)",
   "description": "Modular Slay the Spire 2 tactical coach: Exact Power-aware Pareto turn solver, dual-source synergy draft ranker, DAG map route & event advisor, draggable/resizable native-font UI, and optional streaming AI.",
   "visibility": "public",
-  "changeNote": "v3.5.0: 9-class monster tactics (Lagavulin sleep, Bowlbug/Tunneler stun, Thorns, Skittish, Reattach, Adaptable/death-explosion, Intangible), 4-tier Potion EV model, Relic counter & Draw-pile lookahead, Osty tanking, high-density KV-cached AI wire format, and ESC/F6 settings entry.",
+  "changeNote": "v3.5.1: Fix floating HUD title bar wrapping/button stretch bug — enforce single-line ellipsis title bar and move action buttons into a dedicated auto-wrapping compact HFlowContainer toolbar.",
   "tags": [],
   "dependencies": [],
   "contentDescriptors": []

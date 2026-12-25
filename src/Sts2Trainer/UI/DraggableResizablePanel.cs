@@ -12,9 +12,9 @@ namespace Sts2Trainer.UI;
 /// </summary>
 public sealed class DraggableResizablePanel : IDisposable
 {
-    private const float CollapsedHeight = 38f;
-    private const float MinWidth = 300f;
-    private const float MinHeight = 140f;
+    private const float CollapsedHeight = 40f;
+    private const float MinWidth = 320f;
+    private const float MinHeight = 160f;
     private const float MaxWidth = 960f;
     private const float MaxHeight = 760f;
 
@@ -22,6 +22,8 @@ public sealed class DraggableResizablePanel : IDisposable
     private readonly CanvasLayer _layer;
     private readonly PanelContainer _window;
     private readonly HBoxContainer _titleBar;
+    private readonly HFlowContainer _actionBar;
+    private readonly ColorRect _headerDivider;
     private readonly Label _titleLabel;
     private readonly Button _toggleButton;
     private readonly Control _bodyWrapper;
@@ -109,24 +111,54 @@ public sealed class DraggableResizablePanel : IDisposable
         outerVBox.AddThemeConstantOverride("separation", 6);
         _window.AddChild(outerVBox);
 
-        // Title bar (drag handle + action buttons)
+        // Row 1: Single-line title bar (drag handle + collapse toggle ONLY — never wraps or crushes buttons)
         _titleBar = new HBoxContainer
         {
+            CustomMinimumSize = new Vector2(0f, 26f),
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            SizeFlagsVertical = Control.SizeFlags.ShrinkBegin,
             MouseFilter = Control.MouseFilterEnum.Stop,
             MouseDefaultCursorShape = Control.CursorShape.Move
         };
-        _titleBar.AddThemeConstantOverride("separation", 6);
+        _titleBar.AddThemeConstantOverride("separation", 8);
         _titleBar.Connect(Control.SignalName.GuiInput, Callable.From<InputEvent>(OnTitleBarGuiInput));
         outerVBox.AddChild(_titleBar);
 
-        _titleLabel = CreateStyledLabel(title, 15, new Color(0.96f, 0.86f, 0.60f), bold: true);
+        _titleLabel = CreateStyledLabel(title, 14, new Color(0.96f, 0.86f, 0.60f), bold: true);
+        _titleLabel.AutowrapMode = TextServer.AutowrapMode.Off;
+        _titleLabel.ClipText = true;
+        _titleLabel.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
         _titleLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _titleLabel.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
         _titleLabel.MouseFilter = Control.MouseFilterEnum.Ignore;
         _titleBar.AddChild(_titleLabel);
 
-        _toggleButton = CreateStyledButton("", 13);
+        _toggleButton = CreateStyledButton("", 12);
+        _toggleButton.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        _toggleButton.CustomMinimumSize = new Vector2(46f, 24f);
         _toggleButton.Connect(BaseButton.SignalName.Pressed, Callable.From(ToggleExpanded));
         _titleBar.AddChild(_toggleButton);
+
+        // Row 2: Dedicated compact flow toolbar for action buttons (auto-wraps cleanly, never stretches vertically)
+        _actionBar = new HFlowContainer
+        {
+            Visible = false,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            SizeFlagsVertical = Control.SizeFlags.ShrinkBegin,
+            MouseFilter = Control.MouseFilterEnum.Pass
+        };
+        _actionBar.AddThemeConstantOverride("h_separation", 6);
+        _actionBar.AddThemeConstantOverride("v_separation", 4);
+        outerVBox.AddChild(_actionBar);
+
+        _headerDivider = new ColorRect
+        {
+            Color = new Color(accentBorderColor.R, accentBorderColor.G, accentBorderColor.B, 0.30f),
+            CustomMinimumSize = new Vector2(0f, 1f),
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            MouseFilter = Control.MouseFilterEnum.Ignore
+        };
+        outerVBox.AddChild(_headerDivider);
 
         // Expandable body (ScrollContainer + bottom-right resize grip)
         _bodyWrapper = new VBoxContainer
@@ -181,11 +213,12 @@ public sealed class DraggableResizablePanel : IDisposable
 
     public Button AddTitleBarButton(string text, Action onClick)
     {
-        Button btn = CreateStyledButton(text, 13);
+        Button btn = CreateStyledButton(text, 12);
+        btn.SizeFlagsVertical = Control.SizeFlags.ShrinkCenter;
+        btn.CustomMinimumSize = new Vector2(0f, 24f);
         btn.Connect(BaseButton.SignalName.Pressed, Callable.From(onClick));
-        // Insert right before the collapse toggle button
-        _titleBar.AddChild(btn);
-        _titleBar.MoveChild(btn, Math.Max(0, _titleBar.GetChildCount() - 2));
+        _actionBar.AddChild(btn);
+        _actionBar.Visible = _isExpanded && _actionBar.GetChildCount() > 0;
         return btn;
     }
 
@@ -226,6 +259,7 @@ public sealed class DraggableResizablePanel : IDisposable
         {
             Text = text,
             FocusMode = Control.FocusModeEnum.None,
+            SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
             MouseDefaultCursorShape = Control.CursorShape.PointingHand
         };
         ApplyGameFont(btn, FontType.Bold, "font");
@@ -234,20 +268,20 @@ public sealed class DraggableResizablePanel : IDisposable
 
         var normal = new StyleBoxFlat
         {
-            BgColor = new Color(0.18f, 0.17f, 0.22f, 0.95f),
-            BorderColor = new Color(0.68f, 0.58f, 0.36f, 0.85f),
+            BgColor = new Color(0.17f, 0.165f, 0.22f, 0.94f),
+            BorderColor = new Color(0.66f, 0.56f, 0.36f, 0.82f),
             BorderWidthLeft = 1,
             BorderWidthRight = 1,
             BorderWidthTop = 1,
             BorderWidthBottom = 1,
-            CornerRadiusTopLeft = 4,
-            CornerRadiusTopRight = 4,
-            CornerRadiusBottomLeft = 4,
-            CornerRadiusBottomRight = 4,
-            ContentMarginLeft = 8,
-            ContentMarginRight = 8,
-            ContentMarginTop = 2,
-            ContentMarginBottom = 2
+            CornerRadiusTopLeft = 5,
+            CornerRadiusTopRight = 5,
+            CornerRadiusBottomLeft = 5,
+            CornerRadiusBottomRight = 5,
+            ContentMarginLeft = 9,
+            ContentMarginRight = 9,
+            ContentMarginTop = 3,
+            ContentMarginBottom = 3
         };
         var hover = (StyleBoxFlat)normal.Duplicate();
         hover.BgColor = new Color(0.28f, 0.25f, 0.32f, 1.0f);
@@ -327,6 +361,8 @@ public sealed class DraggableResizablePanel : IDisposable
         if (!IsValid) return;
 
         _bodyWrapper.Visible = _isExpanded;
+        _actionBar.Visible = _isExpanded && _actionBar.GetChildCount() > 0;
+        _headerDivider.Visible = _isExpanded;
         _toggleButton.Text = _isExpanded ? "收起" : "展开";
 
         if (_isExpanded)
@@ -336,7 +372,7 @@ public sealed class DraggableResizablePanel : IDisposable
         }
         else
         {
-            float collapsedW = Math.Clamp(_expandedSize.X, MinWidth, 420f);
+            float collapsedW = Math.Clamp(_expandedSize.X, MinWidth, 380f);
             _window.CustomMinimumSize = new Vector2(collapsedW, CollapsedHeight);
             _window.Size = new Vector2(collapsedW, CollapsedHeight);
         }

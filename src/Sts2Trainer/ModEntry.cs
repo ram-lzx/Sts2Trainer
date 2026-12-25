@@ -25,7 +25,7 @@ public static class ModEntry
             var harmony = new Harmony(HarmonyId);
             harmony.PatchAll(Assembly.GetExecutingAssembly());
             TrainerCoordinator.Instance.Initialize();
-            Log.Info("[Sts2Trainer] v3.5.0 Initialized (9-Class Monster Tactics, 4-Tier Potion EV, Relic & Draw-Pile Lookahead, Osty/Orb Combat Sim, Wire-Format Multi-Turn AI, Deterministic Undo [F7], Always-Reachable Settings [ESC/F6/F10]).");
+            Log.Info("[Sts2Trainer] v3.5.1 Initialized (9-Class Monster Tactics, 4-Tier Potion EV, Relic & Draw-Pile Lookahead, Osty/Orb Combat Sim, Wire-Format Multi-Turn AI, Deterministic Undo [F7], Always-Reachable Settings [ESC/F6/F10]).");
         }
         catch (Exception ex)
         {
