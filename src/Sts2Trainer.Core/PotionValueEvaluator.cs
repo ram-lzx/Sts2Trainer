@@ -126,8 +126,9 @@ public static class PotionValueEvaluator
 
         double mRoom = snap.RoomTypeTag switch
         {
-            "Boss" => 0.45,
-            "Elite" => 0.72,
+            // Act 3 Boss is the FINAL fight of a standard StS2 run — zero reason to hoard potions past death/victory!
+            "Boss" => snap.ActIndex >= 2 ? 0.14 : 0.36,
+            "Elite" => 0.68,
             _ => 1.15
         };
 
@@ -275,6 +276,19 @@ public static class PotionValueEvaluator
                     results.Add(new PotionDecision(p, tier, 0.0, threshold, false, "非满栏可留"));
                 }
                 continue;
+            }
+
+            // Special Case 1.5: Foul Potion deals 12 UNBLOCKABLE/UNPOWERED DAMAGE TO EVERYONE INCLUDING THE PLAYER,
+            // and can be thrown at the Shop Merchant for +100 Gold outside combat!
+            if (id.Contains("FOUL_POTION"))
+            {
+                int foulDmg = Math.Max(12, p.Damage);
+                bool killsSelf = snap.PlayerHp <= bestHpLost + foulDmg + 4;
+                if (killsSelf || (snap.ActIndex < 2 && !alreadyFullLethal))
+                {
+                    results.Add(new PotionDecision(p, tier, 0.0, threshold, false, "污浊药水会自伤12点，留到商店砸商人换100金更赚"));
+                    continue;
+                }
             }
 
             int savedByStrDown = EstimateStrengthDownHpSaved(snap, p, barkMult, bestHpLost);

@@ -185,6 +185,10 @@ public static class TurnPlanSolver
         public int ActiveOnAttackBlock;
         public int ActiveOnCardPlayBlock;
         public int ActiveOnCardPlayDamage;
+        public int ActiveRuptureStacks;
+        public bool CardExhaustedInSim;
+        public int HandAttackCostReduction;
+        public int BloodEnergyGained;
         public bool DoubleNextAttack;
         public bool DoubleNextSkill;
         public bool DoubleNextPower;
@@ -374,15 +378,22 @@ public static class TurnPlanSolver
         double racePressure = EnemyTacticsClassifier.ComputeRacePressure(snapshot.Enemies, snapshot.SafePlayerPowers);
 
         double hpRatio = snapshot.PlayerMaxHp > 0 ? (double)snapshot.PlayerHp / snapshot.PlayerMaxHp : 1.0;
-        int freeHealBuffer = (snapshot.PostCombatHeal > 0 && hpRatio > 0.40 && snapshot.PlayerHp > 20)
-            ? Math.Min(snapshot.PostCombatHeal, 8)
+        // PostCombatHeal (e.g. Burning Blood +6) triggers ONCE per combat, NOT every turn!
+        // Only discount recoverable chip damage when the fight is nearly over (<= 2.2 turns) and NOT a Boss fight.
+        int freeHealBuffer = (snapshot.PostCombatHeal > 0 &&
+                              snapshot.RoomTypeTag != "Boss" &&
+                              estimatedRemainingTurns <= 2.2 &&
+                              hpRatio >= 0.55 &&
+                              snapshot.PlayerHp > 24)
+            ? Math.Min(snapshot.PostCombatHeal, 6)
             : 0;
 
-        // Dynamic combat-state defense weights
-        double hpUrgency = hpRatio < 0.30 ? 1.55 : hpRatio < 0.50 ? 1.25 : hpRatio > 0.80 ? 0.90 : 1.0;
-        double raceDiscount = Math.Max(0.72, 1.0 - racePressure * 0.25);
-        double defHpWeight = 4.2 * hpUrgency * raceDiscount;
-        double aggHpWeight = 1.35 * (hpRatio < 0.30 ? 1.35 : 1.0) * raceDiscount;
+        // Dynamic combat-state defense weights + t+1 draw-pile block-drought lookahead
+        double hpUrgency = hpRatio < 0.30 ? 1.60 : hpRatio < 0.50 ? 1.28 : hpRatio > 0.80 ? 0.92 : 1.0;
+        double nextTurnDroughtMult = (drawLookahead.NextTurnBlockDeficit && estimatedRemainingTurns >= 2.0) ? 1.16 : 1.0;
+        double raceDiscount = Math.Max(0.74, 1.0 - racePressure * 0.24);
+        double defHpWeight = 4.35 * hpUrgency * nextTurnDroughtMult * raceDiscount;
+        double aggHpWeight = 1.45 * (hpRatio < 0.35 ? 1.35 : 1.0) * raceDiscount;
 
         int reattachCount = enemyProfiles.Count(p => p.Has(EnemyTraitFlags.Reattach));
         int sandpitStacks = 0;
@@ -474,8 +485,18 @@ public static class TurnPlanSolver
                     }
 
                     CardSnapshot card = playableHand[i];
+                    // HARD SELF-SUICIDE GUARD: Self-HP loss (Offering / Hemokinesis / Bloodletting / Brand) resolves BEFORE
+                    // the card's attack/draw resolves — playing it when SelfHpLost >= PlayerHp is instant self-death!
+                    int cardImmediateSelfHp = (card.Category == CardCategory.Power && card.PerTurnSelfHpLoss > 0)
+                        ? 0
+                        : Math.Max(0, card.SelfHpLoss);
+                    if (cardImmediateSelfHp > 0 && node.SelfHpLost + cardImmediateSelfHp >= snapshot.PlayerHp)
+                    {
+                        continue;
+                    }
+
                     bool newlyUpgraded = !card.IsUpgraded && (node.UpgradedMask & (1UL << i)) != 0;
-                    if (!CanAfford(card, node.Energy, node.Stars, newlyUpgraded, node.RemainingFreeAttacks, node.RemainingFreeCards))
+                    if (!CanAfford(card, node.Energy, node.Stars, newlyUpgraded, node.RemainingFreeAttacks, node.RemainingFreeCards, node.HandAttackCostReduction))
                     {
                         continue;
                     }
@@ -856,6 +877,7 @@ public static class TurnPlanSolver
         bool newlyUpgraded,
         int remainingFreeAttacks,
         int remainingFreeCards,
+        int handAttackCostReduction,
         out bool consumesFreeAttack,
         out bool consumesFreeCard)
     {
@@ -877,7 +899,8 @@ public static class TurnPlanSolver
         }
 
         int normalCost = card.BaseCost >= 0 ? card.BaseCost : card.Cost;
-        return Math.Max(0, normalCost + (newlyUpgraded ? card.UpgradeCostDelta : 0));
+        int atkDiscount = card.Category == CardCategory.Attack ? Math.Max(0, handAttackCostReduction) : 0;
+        return Math.Max(0, normalCost + (newlyUpgraded ? card.UpgradeCostDelta : 0) - atkDiscount);
     }
 
     private static bool CanAfford(
@@ -886,10 +909,11 @@ public static class TurnPlanSolver
         int stars,
         bool newlyUpgraded = false,
         int remainingFreeAttacks = 0,
-        int remainingFreeCards = 0)
+        int remainingFreeCards = 0,
+        int handAttackCostReduction = 0)
     {
         int eCost = ResolveEffectiveEnergyCost(
-            card, newlyUpgraded, remainingFreeAttacks, remainingFreeCards, out _, out _);
+            card, newlyUpgraded, remainingFreeAttacks, remainingFreeCards, handAttackCostReduction, out _, out _);
         int sCost = Math.Max(0, card.StarCost);
         return energy >= eCost && stars >= sCost;
     }
@@ -926,6 +950,25 @@ public static class TurnPlanSolver
             };
         }
 
+        bool rootExhaustDraw = false;
+        int rootExhaustBlock = 0;
+        int rootOnAttackBlock = 0;
+        int rootOnCardPlayBlock = 0;
+        int rootOnCardPlayDamage = 0;
+        int rootRupture = 0;
+
+        foreach (PowerInfoSnapshot p in s.SafePlayerPowers)
+        {
+            if (p.Amount <= 0) continue;
+            string pid = EnemyTacticsClassifier.NormalizePowerId(p.Id);
+            if (pid.Contains("FEEL_NO_PAIN")) rootExhaustBlock += p.Amount;
+            else if (pid.Contains("DARK_EMBRACE")) rootExhaustDraw = true;
+            else if (pid == "RAGE") rootOnAttackBlock += p.Amount;
+            else if (pid.Contains("AFTER_IMAGE")) rootOnCardPlayBlock += p.Amount;
+            else if (pid.Contains("THOUSAND_CUTS")) rootOnCardPlayDamage += p.Amount;
+            else if (pid.Contains("RUPTURE")) rootRupture += p.Amount;
+        }
+
         return new SimNode
         {
             PlayedMask = 0,
@@ -940,6 +983,12 @@ public static class TurnPlanSolver
             RemainingBuffer = Math.Max(0, s.PlayerPowers.Buffer),
             RemainingOstyHp = Math.Max(0, s.OstyHp),
             OstyDamageTakenInTurn = 0,
+            ActiveExhaustDraw = rootExhaustDraw,
+            ActiveExhaustBlock = rootExhaustBlock,
+            ActiveOnAttackBlock = rootOnAttackBlock,
+            ActiveOnCardPlayBlock = rootOnCardPlayBlock,
+            ActiveOnCardPlayDamage = rootOnCardPlayDamage,
+            ActiveRuptureStacks = rootRupture,
             Relics = RelicSimState.FromSnapshot(s),
             Enemies = simEnemies
         };
@@ -963,6 +1012,7 @@ public static class TurnPlanSolver
             newlyUpgraded,
             parent.RemainingFreeAttacks,
             parent.RemainingFreeCards,
+            parent.HandAttackCostReduction,
             out bool consumesFreeAttack,
             out bool consumesFreeCard);
         int spentEnergy = card.CostsX ? parent.Energy : effectiveCost;
@@ -1055,16 +1105,65 @@ public static class TurnPlanSolver
         int immediateCardBlock = (card.Category == CardCategory.Power && card.IsStartOfTurnPeriodic && card.PerTurnBlock > 0)
             ? 0
             : card.EffectiveBlock;
+        if (card.DoublesBlockIfExhaustedThisTurn && (card.ConditionAlreadyMet || parent.CardExhaustedInSim))
+        {
+            immediateCardBlock *= 2;
+        }
+
         int immediateGainsStr = (card.Category == CardCategory.Power && card.IsStartOfTurnPeriodic && card.PerTurnStrength > 0)
             ? Math.Max(0, card.GainsStrength - card.PerTurnStrength)
             : card.GainsStrength;
+        if (immediateSelfHpLoss > 0 && parent.ActiveRuptureStacks > 0)
+        {
+            immediateGainsStr += parent.ActiveRuptureStacks;
+        }
+
+        int immediateGainsEnergy = Math.Max(0, card.GainsEnergy);
+        bool wastedConditionalEnergyCard = false;
+        if (card.RequiresExhaustThisTurnForEnergy && !(card.ConditionAlreadyMet || parent.CardExhaustedInSim))
+        {
+            immediateGainsEnergy = 0;
+            wastedConditionalEnergyCard = true;
+        }
+
+        // Count how many cards this play exhausts (self + selected/bulk hand exhaust)
+        int unplayedRemainingInHand = ctx.UnplayableHand.Count;
+        int unplayedNonAttacksInHand = ctx.UnplayableHand.Count(c => c.Category != CardCategory.Attack);
+        for (int j = 0; j < playableHand.Count; j++)
+        {
+            if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
+            unplayedRemainingInHand++;
+            if (playableHand[j].Category != CardCategory.Attack) unplayedNonAttacksInHand++;
+        }
+
+        // Restlessness ("心神不宁"): ONLY draws & gains energy when it is the ONLY card remaining in hand!
+        bool wastedOnlyCardInHand = false;
+        int effectiveDrawAmount = card.DrawAmount;
+        if (card.RequiresOnlyCardInHand && unplayedRemainingInHand > 0)
+        {
+            immediateGainsEnergy = 0;
+            effectiveDrawAmount = 0;
+            wastedOnlyCardInHand = true;
+        }
+
+        int cardsExhaustedByPlay = (card.Dynamics.HasFlag(CardDynamics.Exhaust) ? 1 : 0)
+            + (card.RandomAutoPlayTopDeckAndExhaust ? 1 : 0)
+            + (card.ExhaustsAllOtherHandCards ? unplayedRemainingInHand : 0)
+            + (card.ExhaustsNonAttackHandCards ? unplayedNonAttacksInHand : 0)
+            + (card.ExhaustsSelectedHandCards > 0 ? Math.Min(card.ExhaustsSelectedHandCards, unplayedRemainingInHand) : 0);
+
+        if (card.ExhaustsNonAttackHandCards && unplayedNonAttacksInHand > 0)
+        {
+            // Second Wind gives its base block PER exhausted non-attack card in hand (instead of once)
+            immediateCardBlock = immediateCardBlock * unplayedNonAttacksInHand;
+        }
 
         var child = new SimNode
         {
             PlayedMask = parent.PlayedMask | (1UL << handIdx),
             UpgradedMask = parent.UpgradedMask,
-            TurnEnded = card.EndsTurn,
-            Energy = Math.Max(0, parent.Energy - spentEnergy) + Math.Max(0, card.GainsEnergy) * playCount + relicBonusEnergy,
+            TurnEnded = card.EndsTurn || card.ExhaustsAllOtherHandCards, // Fiend Fire / Stoke consumes remaining hand!
+            Energy = Math.Max(0, parent.Energy - spentEnergy) + immediateGainsEnergy * playCount + relicBonusEnergy,
             Stars = Math.Max(0, parent.Stars - Math.Max(0, card.StarCost)) + Math.Max(0, card.GainsStars) * playCount,
             RemainingFreeAttacks = Math.Max(0, parent.RemainingFreeAttacks - (consumesFreeAttack ? 1 : 0)),
             RemainingFreeCards = Math.Max(0, parent.RemainingFreeCards - (consumesFreeCard ? 1 : 0)),
@@ -1085,6 +1184,10 @@ public static class TurnPlanSolver
             ActiveOnAttackBlock = parent.ActiveOnAttackBlock,
             ActiveOnCardPlayBlock = parent.ActiveOnCardPlayBlock,
             ActiveOnCardPlayDamage = parent.ActiveOnCardPlayDamage,
+            ActiveRuptureStacks = parent.ActiveRuptureStacks + (card.Id.Equals("RUPTURE", StringComparison.OrdinalIgnoreCase) ? (card.IsUpgraded ? 2 : 1) : 0),
+            CardExhaustedInSim = parent.CardExhaustedInSim || cardsExhaustedByPlay > 0,
+            HandAttackCostReduction = parent.HandAttackCostReduction + card.ReducesHandAttackCostBy * playCount,
+            BloodEnergyGained = parent.BloodEnergyGained + ((immediateSelfHpLoss > 0 && immediateGainsEnergy > 0) ? immediateGainsEnergy * playCount : 0),
             DoubleNextAttack = nextDoubleAtk || card.DoublesNextAttack,
             DoubleNextSkill = nextDoubleSkill || card.DoublesNextSkill,
             DoubleNextPower = nextDoublePower || card.DoublesNextPower,
@@ -1122,16 +1225,33 @@ public static class TurnPlanSolver
         {
             child.Block += parent.ActiveOnAttackBlock * playCount;
         }
-        if (card.Dynamics.HasFlag(CardDynamics.Exhaust))
+        if (cardsExhaustedByPlay > 0)
         {
             if (parent.ActiveExhaustBlock > 0 && !playerPowers.NoBlock)
             {
-                child.Block += parent.ActiveExhaustBlock;
+                child.Block += parent.ActiveExhaustBlock * cardsExhaustedByPlay;
             }
             if (parent.ActiveExhaustDraw)
             {
-                child.ScalingValue += 3.5;
+                child.ScalingValue += 3.5 * Math.Min(3, cardsExhaustedByPlay);
             }
+        }
+
+        if (wastedConditionalEnergyCard || wastedOnlyCardInHand)
+        {
+            // Never waste Forgotten Ritual without prior exhaust, or Restlessness while other cards remain in hand (it has Retain!)
+            child.TacticalBonus -= 34.0;
+        }
+
+        // Price random top-deck burn risk (HAVOC): avoid blindly torching unplayed Powers or core cards in long/Boss fights!
+        if (card.RandomAutoPlayTopDeckAndExhaust)
+        {
+            double havocRisk = 11.0;
+            if (ctx.DrawLookahead.UnplayedPowersInDraw.Count > 0) havocRisk += 8.0;
+            if (root.RoomTypeTag == "Boss" && ctx.EstimatedRemainingTurns >= 3.5) havocRisk += 6.0;
+            if (parent.ActiveExhaustBlock > 0) havocRisk -= 5.0;
+            if (parent.ActiveExhaustDraw) havocRisk -= 4.0;
+            child.TacticalBonus -= Math.Max(2.0, havocRisk);
         }
         if (parent.ActiveOnCardPlayDamage > 0)
         {
@@ -1296,9 +1416,9 @@ public static class TurnPlanSolver
 
         // Draw card info-value coupled with remaining energy + draw-pile 0-cost ratio!
         // Forces 0-cost draw (e.g. Battle Trance) BEFORE spending energy on other cards.
-        if (card.Roles.HasFlag(CardRoles.Draw) && !card.EndsTurn)
+        if (card.Roles.HasFlag(CardRoles.Draw) && !card.EndsTurn && effectiveDrawAmount > 0)
         {
-            int drawAmt = Math.Max(1, card.DrawAmount);
+            int drawAmt = Math.Max(1, effectiveDrawAmount);
             double infoVal = drawAmt * (1.2 + Math.Min(4, child.Energy) * 2.4 + ctx.DrawLookahead.ZeroCostRatio * 3.0);
             child.ScalingValue += infoVal * playCount;
         }
@@ -1345,7 +1465,17 @@ public static class TurnPlanSolver
 
                 for (int p = 0; p < playCount && enemy.Hp > 0; p++)
                 {
-                    int hitsThisPlay = Math.Max(1, card.Hits) * xMultiplier;
+                    int rawCardHits = Math.Max(1, card.Hits);
+                    if (card.ExtraHitRequiresVulnerable && !enemy.IsVulnerable)
+                    {
+                        rawCardHits = 1;
+                    }
+                    else if (card.ExtraHitRequiresSelfHpLoss && !(card.ConditionAlreadyMet || parent.SelfHpLost > 0))
+                    {
+                        rawCardHits = 1;
+                    }
+
+                    int hitsThisPlay = rawCardHits * xMultiplier;
                     double multThisPlay = (p == 0) ? penNibMultPlay0 : penNibMultPlay1;
                     int dealt = CombatDamageCalculator.SimulateAttackOnEnemyExtended(
                         basePreviewDamage: effectiveBaseDmg,
@@ -1447,6 +1577,16 @@ public static class TurnPlanSolver
             if (card.AppliesStrengthDown > 0 && !enemy.IsDeadBeforeAttack)
             {
                 enemy.AddedStrengthDown += card.AppliesStrengthDown * playCount;
+            }
+            if (card.EnemyStrengthGain > 0 && !enemy.IsDeadBeforeAttack)
+            {
+                enemy.AddedStrengthUp += card.EnemyStrengthGain * playCount;
+                if (!enemy.IsTrulyDeadByEndOfTurn)
+                {
+                    int enemyMultiHits = Math.Max(1, enemy.Source.SafeHits.Sum(h => Math.Max(1, h.Repeats)));
+                    double futureRisk = card.EnemyStrengthGain * 7.5 * enemyMultiHits * Math.Min(3.0, Math.Max(1.0, ctx.EstimatedRemainingTurns - 1.0));
+                    child.TacticalBonus -= futureRisk * playCount;
+                }
             }
             if (card.AppliesPoison > 0 && !enemy.IsDeadBeforeAttack)
             {
@@ -1608,15 +1748,39 @@ public static class TurnPlanSolver
             }
             else
             {
-                // Standard multi-enemy: convex focus-fire potential sum((dmgRatio)^2) encourages killing one fast
-                double focusPotential = 0.0;
-                foreach (EnemySimState e in node.Enemies)
+                // Check CrabRagePower (Kaiser Crab claws: killing one claw gives the survivor +6 Strength & +99 Block!)
+                var crabRageClaws = node.Enemies
+                    .Where(e => e.Source.SafePowers.Any(p => p.Id.Contains("CRAB_RAGE", StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+
+                if (crabRageClaws.Count >= 2)
                 {
-                    if (e.InitialHp <= 0) continue;
-                    double ratio = Math.Clamp((double)(e.InitialHp - Math.Max(0, e.Hp)) / e.InitialHp, 0.0, 1.0);
-                    focusPotential += ratio * ratio;
+                    int deadClaws = crabRageClaws.Count(e => e.IsTrulyDeadByEndOfTurn);
+                    var survivingClaw = crabRageClaws.FirstOrDefault(e => !e.IsTrulyDeadByEndOfTurn);
+                    if (deadClaws == 1 && survivingClaw != null && survivingClaw.Hp > 45)
+                    {
+                        // Penalize triggering +6 Str / +99 Block CrabRage while the other claw still has high HP!
+                        bonus -= 45.0;
+                    }
+                    else if (deadClaws == 0)
+                    {
+                        double avgHp = crabRageClaws.Average(e => (double)e.Hp);
+                        double spread = crabRageClaws.Average(e => Math.Abs(e.Hp - avgHp));
+                        bonus -= spread * 0.30;
+                    }
                 }
-                bonus += focusPotential * 6.5;
+                else
+                {
+                    // Standard multi-enemy: convex focus-fire potential sum((dmgRatio)^2) encourages killing one fast
+                    double focusPotential = 0.0;
+                    foreach (EnemySimState e in node.Enemies)
+                    {
+                        if (e.InitialHp <= 0) continue;
+                        double ratio = Math.Clamp((double)(e.InitialHp - Math.Max(0, e.Hp)) / e.InitialHp, 0.0, 1.0);
+                        focusPotential += ratio * ratio;
+                    }
+                    bonus += focusPotential * 6.5;
+                }
             }
         }
 
@@ -1633,7 +1797,14 @@ public static class TurnPlanSolver
             }
         }
 
-        // 6. Unplayed end-of-turn Status/Curse non-HP debuff penalties (Doubt / Shame / Debt)
+        // 6. Self-HP Blood-Energy waste guard: NEVER pay HP for Offering/Bloodletting and leave that energy unspent!
+        if (!node.AllTrulyDead && node.BloodEnergyGained > 0 && node.Energy > 0)
+        {
+            int wastedBloodEnergy = Math.Min(node.Energy, node.BloodEnergyGained);
+            bonus -= wastedBloodEnergy * 12.0;
+        }
+
+        // 7. Unplayed end-of-turn Status/Curse non-HP debuff penalties (Doubt / Shame / Debt)
         if (!node.AllDeadBeforeAttack)
         {
             ComputeUnplayedHandPenalties(ctx, node.PlayedMask, out _, out _, out int debuffPen);
@@ -1693,14 +1864,13 @@ public static class TurnPlanSolver
             return new List<TurnPlanOption>();
         }
 
-        // 1. True full lethal always takes absolute priority (exclude ADAPTABLE fake-death and partial Reattach!).
-        var fullLethals = nonEmpty.Where(n => n.AllTrulyDead).ToList();
-        if (fullLethals.Count > 0)
+        // 1. True full lethal always takes absolute priority, PROVIDED it does not kill the player (e.g. Thorns/Self-HP/Explosion)!
+        var safeLethals = nonEmpty
+            .Where(n => n.AllTrulyDead && n.EvaluateDefense(ctx).ExactHpLost < ctx.Snapshot.PlayerHp)
+            .ToList();
+        if (safeLethals.Count > 0)
         {
-            // Must not die to Thorns/Explosion/Doom-enemy-attack on the lethal turn!
-            var safeLethals = fullLethals.Where(n => n.EvaluateDefense(ctx).ExactHpLost < ctx.Snapshot.PlayerHp).ToList();
-            var pool = safeLethals.Count > 0 ? safeLethals : fullLethals;
-            SimNode bestLethal = pool
+            SimNode bestLethal = safeLethals
                 .OrderBy(n => n.EvaluateDefense(ctx).ExactHpLost)
                 .ThenBy(n => n.Steps.Count)
                 .First();

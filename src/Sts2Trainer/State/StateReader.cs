@@ -147,20 +147,72 @@ public static class StateReader
 
         bool isAllEnemies = card.TargetType == TargetType.AllEnemies || textSem.IsAoE;
         bool requiresEnemyTarget = card.TargetType == TargetType.AnyEnemy;
+        string cardIdUpper = card.Id.Entry.ToUpperInvariant();
+        string rarityStr = "Common";
+        try { rarityStr = card.Rarity.ToString(); } catch { }
+
+        int enemyStrengthGain = 0;
+        int calcBaseFallback = 0;
+        int calcExtraFallback = 0;
 
         try
         {
+            Creature? sampleEnemy = combatState?.HittableEnemies.FirstOrDefault(e => e.IsAlive)
+                                    ?? combatState?.Enemies.FirstOrDefault(e => e.IsAlive);
+
             foreach (DynamicVar dv in card.DynamicVars.Values)
             {
                 int val = (int)Math.Floor(dv.BaseValue);
                 switch (dv)
                 {
+                    case CalculationBaseVar:
+                        calcBaseFallback = Math.Max(calcBaseFallback, val);
+                        break;
+
+                    case ExtraDamageVar:
+                    case CalculationExtraVar:
+                        calcExtraFallback = Math.Max(calcExtraFallback, val);
+                        break;
+
+                    case CalculatedDamageVar calcDmg:
+                        roles |= CardRoles.FrontloadDamage;
+                        if (isAllEnemies) roles |= CardRoles.AoE;
+                        if (combatState != null && player != null)
+                        {
+                            try
+                            {
+                                int liveCalc = (int)Math.Floor(calcDmg.Calculate(sampleEnemy));
+                                baseDamage = Math.Max(baseDamage, liveCalc);
+                            }
+                            catch { baseDamage = Math.Max(baseDamage, val); }
+                        }
+                        else
+                        {
+                            baseDamage = Math.Max(baseDamage, val);
+                        }
+                        break;
+
                     case DamageVar:
-                    case CalculatedDamageVar:
                     case OstyDamageVar:
                         roles |= CardRoles.FrontloadDamage;
                         if (isAllEnemies) roles |= CardRoles.AoE;
                         baseDamage = Math.Max(baseDamage, val);
+                        break;
+
+                    case CalculatedHitCountVar calcHits:
+                        if (combatState != null && player != null)
+                        {
+                            try
+                            {
+                                int liveHits = (int)Math.Floor(calcHits.Calculate(sampleEnemy));
+                                if (liveHits > 1) hits = Math.Max(hits, liveHits);
+                            }
+                            catch { }
+                        }
+                        else if (cardIdUpper == "FIEND_FIRE")
+                        {
+                            hits = Math.Max(hits, 4); // Realistic average hand size (5 cards - Fiend Fire = 4 hits)
+                        }
                         break;
 
                     case HitCountVar:
@@ -168,14 +220,31 @@ public static class StateReader
                         if (val > 1) hits = Math.Max(hits, val);
                         break;
 
+                    case CalculatedBlockVar calcBlk:
+                        roles |= CardRoles.Block;
+                        if (combatState != null && player != null)
+                        {
+                            try
+                            {
+                                int liveBlk = (int)Math.Floor(calcBlk.Calculate(player.Creature));
+                                baseBlock = Math.Max(baseBlock, liveBlk);
+                            }
+                            catch { baseBlock = Math.Max(baseBlock, val); }
+                        }
+                        else
+                        {
+                            baseBlock = Math.Max(baseBlock, val);
+                        }
+                        break;
+
                     case BlockVar:
-                    case CalculatedBlockVar:
                         roles |= CardRoles.Block;
                         baseBlock = Math.Max(baseBlock, val);
                         break;
 
                     case CardsVar:
-                        if (val > 0)
+                        // CardsVar on Powers (e.g. VICIOUS) or condition counters (e.g. PACTS_END) is NOT immediate draw!
+                        if (val > 0 && card.Type != CardType.Power && cardIdUpper != "PACTS_END")
                         {
                             roles |= CardRoles.Draw;
                             drawAmount = Math.Max(drawAmount, val);
@@ -185,8 +254,12 @@ public static class StateReader
                     case EnergyVar:
                         if (val > 0)
                         {
-                            roles |= CardRoles.EnergyOrStars;
-                            gainsEnergy = Math.Max(gainsEnergy, val);
+                            // Exclude non-immediate energy vars (EXPECT_A_FIGHT reduces attack cost; DRUM_OF_BATTLE triggers on exhaust; PYRE is per-turn Power)
+                            if (cardIdUpper is not ("EXPECT_A_FIGHT" or "DRUM_OF_BATTLE" or "PYRE"))
+                            {
+                                roles |= CardRoles.EnergyOrStars;
+                                gainsEnergy = Math.Max(gainsEnergy, val);
+                            }
                         }
                         break;
 
@@ -235,15 +308,19 @@ public static class StateReader
                         break;
 
                     case PowerVar<StrengthPower>:
-                        if (val > 0 && card.TargetType == TargetType.Self)
-                        {
-                            roles |= CardRoles.BuffScaling;
-                            gainsStr = Math.Max(gainsStr, val);
-                        }
-                        else if (val < 0 || card.TargetType is TargetType.AnyEnemy or TargetType.AllEnemies)
+                        // Fix polarity: cards like FIGHT_ME & SETUP_STRIKE target AnyEnemy for attack damage
+                        // while granting positive Strength to SELF! Only treat as StrengthDown when val < 0 or
+                        // text explicitly states the enemy loses Strength without self-gain.
+                        if (val < 0 || (card.TargetType is TargetType.AnyEnemy or TargetType.AllEnemies &&
+                                        textSem.EstimatedStrengthDown > 0 && !cleanDesc.Contains("获得")))
                         {
                             roles |= CardRoles.StrengthDown;
                             appliesStrDown = Math.Max(appliesStrDown, Math.Abs(val));
+                        }
+                        else if (val > 0 && cardIdUpper != "RUPTURE")
+                        {
+                            roles |= CardRoles.BuffScaling;
+                            gainsStr = Math.Max(gainsStr, val);
                         }
                         break;
 
@@ -280,19 +357,100 @@ public static class StateReader
                         break;
 
                     default:
-                        Type dvType = dv.GetType();
-                        if (dvType.IsGenericType && dvType.GetGenericTypeDefinition() == typeof(PowerVar<>))
+                        if (string.Equals(dv.Name, "EnemyStrength", StringComparison.OrdinalIgnoreCase) && val > 0)
                         {
-                            Type powerTypeArg = dvType.GetGenericArguments()[0];
-                            PowerType pType = ResolvePowerType(powerTypeArg);
-                            if (pType == PowerType.Debuff) roles |= CardRoles.OtherDebuff;
-                            else if (pType == PowerType.Buff) roles |= CardRoles.BuffScaling;
+                            enemyStrengthGain = Math.Max(enemyStrengthGain, val);
+                        }
+                        else if (string.Equals(dv.Name, "StrengthLoss", StringComparison.OrdinalIgnoreCase) && val > 0)
+                        {
+                            roles |= CardRoles.StrengthDown;
+                            appliesStrDown = Math.Max(appliesStrDown, val);
+                        }
+                        else if (cardIdUpper == "UPPERCUT" && string.Equals(dv.Name, "Power", StringComparison.OrdinalIgnoreCase) && val > 0)
+                        {
+                            roles |= CardRoles.Vulnerable | CardRoles.Weak;
+                            appliesVuln = Math.Max(appliesVuln, val);
+                            appliesWeak = Math.Max(appliesWeak, val);
+                        }
+                        else
+                        {
+                            Type dvType = dv.GetType();
+                            if (dvType.IsGenericType && dvType.GetGenericTypeDefinition() == typeof(PowerVar<>))
+                            {
+                                Type powerTypeArg = dvType.GetGenericArguments()[0];
+                                PowerType pType = ResolvePowerType(powerTypeArg);
+                                if (pType == PowerType.Debuff) roles |= CardRoles.OtherDebuff;
+                                else if (pType == PowerType.Buff) roles |= CardRoles.BuffScaling;
+                            }
                         }
                         break;
                 }
             }
         }
         catch { }
+
+        // Out-of-combat base damage estimation for CalculatedDamageVar cards (Draft / Shop)
+        if (combatState == null && baseDamage == 0 && calcBaseFallback > 0)
+        {
+            baseDamage = calcBaseFallback + (cardIdUpper == "PERFECTED_STRIKE" ? calcExtraFallback * 5 : calcExtraFallback);
+        }
+
+        // Clean up false text-regex role flags on special cards
+        if (cardIdUpper == "PACTS_END" || card.Type == CardType.Power)
+        {
+            drawAmount = 0;
+            roles &= ~CardRoles.Draw;
+        }
+        if (cardIdUpper == "FIGHT_ME")
+        {
+            appliesStrDown = 0;
+            roles &= ~CardRoles.StrengthDown;
+        }
+        if (cardIdUpper == "PYRE")
+        {
+            gainsEnergy = 0;
+        }
+        if (cardIdUpper == "DRUM_OF_BATTLE")
+        {
+            gainsEnergy = 0;
+            roles &= ~CardRoles.EnergyOrStars;
+        }
+
+        bool conditionAlreadyMet = false;
+        if (combatState != null)
+        {
+            try { conditionAlreadyMet = card.ShouldGlowGold; } catch { conditionAlreadyMet = false; }
+        }
+
+        bool reqExhaustForEnergy = cardIdUpper == "FORGOTTEN_RITUAL";
+        bool doublesBlkOnExhaust = cardIdUpper == "EVIL_EYE";
+        bool extraHitReqVuln = cardIdUpper == "DISMANTLE";
+        bool extraHitReqHpLoss = cardIdUpper == "SPITE";
+        int reducesHandAtkCost = cardIdUpper == "EXPECT_A_FIGHT" ? 1 : 0;
+        bool exhaustsAllHand = cardIdUpper is "FIEND_FIRE" or "STOKE";
+        bool exhaustsNonAtkHand = cardIdUpper == "SECOND_WIND";
+        int exhaustsSelectedHand = cardIdUpper is "BURNING_PACT" or "BRAND" ? 1
+            : (cardIdUpper == "TRUE_GRIT" ? 1 : 0);
+        bool randomTopDeckExhaust = cardIdUpper == "HAVOC";
+        bool reqOnlyCardInHand = cardIdUpper == "RESTLESSNESS";
+
+        // Enforce live conditional semantics in combat
+        if (combatState != null)
+        {
+            if (cardIdUpper == "PACTS_END" && !conditionAlreadyMet)
+            {
+                baseDamage = 0;
+            }
+            if (reqExhaustForEnergy && !conditionAlreadyMet)
+            {
+                // TurnPlanSolver will unlock +3 Energy dynamically if an earlier step in the turn exhausts a card!
+                // Keep GainsEnergy = 3 on the snapshot, gated by RequiresExhaustThisTurnForEnergy & ConditionAlreadyMet.
+            }
+            if (extraHitReqHpLoss && !conditionAlreadyMet)
+            {
+                // TurnPlanSolver will add the bonus hit only if SelfHpLost > 0 earlier in the turn or ConditionAlreadyMet!
+            }
+        }
 
         if (card.Type == CardType.Attack && !roles.HasFlag(CardRoles.FrontloadDamage))
         {
@@ -309,7 +467,7 @@ public static class StateReader
         // v3.5/v3.6 P0 Fix: Start-of-turn periodic Powers (e.g. Crimson Mantle +7 Block, Demon Form +3 Strength)
         // MUST NOT count periodic block/strength/dexterity/energy/stars as immediate this-turn gains,
         // while preserving genuine immediate gains BEFORE the periodic clause (e.g. NEUROSURGE immediate +3 energy)!
-        int perTurnEnergy = textSem.PerTurnEnergy;
+        int perTurnEnergy = cardIdUpper == "PYRE" ? Math.Max(1, textSem.PerTurnEnergy) : textSem.PerTurnEnergy;
         int perTurnStars = textSem.PerTurnStars;
         if (card.Type == CardType.Power && textSem.IsStartOfTurnPeriodic)
         {
@@ -503,7 +661,20 @@ public static class StateReader
             MustPlayFirst: mustPlayFirst,
             MaxCardsPerTurnWhileInHand: maxCardsCapWhileInHand,
             AdvancesSandpit: advancesSandpit,
-            EndOfTurnDebuffPenalty: eotDebuffPenalty);
+            EndOfTurnDebuffPenalty: eotDebuffPenalty,
+            Rarity: rarityStr,
+            EnemyStrengthGain: enemyStrengthGain,
+            RequiresExhaustThisTurnForEnergy: reqExhaustForEnergy,
+            DoublesBlockIfExhaustedThisTurn: doublesBlkOnExhaust,
+            ExtraHitRequiresVulnerable: extraHitReqVuln,
+            ExtraHitRequiresSelfHpLoss: extraHitReqHpLoss,
+            ReducesHandAttackCostBy: reducesHandAtkCost,
+            ExhaustsAllOtherHandCards: exhaustsAllHand,
+            ExhaustsNonAttackHandCards: exhaustsNonAtkHand,
+            ExhaustsSelectedHandCards: exhaustsSelectedHand,
+            RandomAutoPlayTopDeckAndExhaust: randomTopDeckExhaust,
+            ConditionAlreadyMet: conditionAlreadyMet,
+            RequiresOnlyCardInHand: reqOnlyCardInHand);
     }
 
     private static void ExtractStatusCurseEndOfTurnMechanics(
@@ -1130,9 +1301,10 @@ public static class StateReader
         int strDown = 0, dmgRedPct = 0;
         bool isAoE = p.TargetType == TargetType.AllEnemies || desc.Contains("所有敌人") || desc.ToLowerInvariant().Contains("all enemies");
         bool intangOrBuf = desc.Contains("无实体") || desc.Contains("缓冲") || desc.ToLowerInvariant().Contains("intangible") || desc.ToLowerInvariant().Contains("buffer");
+        // Fix FLEX_POTION polarity bug: Self-targeted temporary buff potions say "回合结束时失去5点力量",
+        // which MUST NOT be treated as enemy StrengthDown!
         bool isEnemyStrengthDebuff = p.TargetType is TargetType.AllEnemies or TargetType.AnyEnemy ||
-                                     p.Id.Entry.Contains("SHACKLING", StringComparison.OrdinalIgnoreCase) ||
-                                     desc.Contains("失去") || desc.Contains("loses", StringComparison.OrdinalIgnoreCase);
+                                     p.Id.Entry.Contains("SHACKLING", StringComparison.OrdinalIgnoreCase);
 
         try
         {

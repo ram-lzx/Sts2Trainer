@@ -107,16 +107,21 @@ public static class ShopAnalyzer
                 case ShopItemKind.Relic:
                     if (item.Cost <= gold)
                     {
-                        string id = item.Id.ToUpperInvariant();
-                        // Avoid fake / trap relics; prefer solid permanent relics
-                        if (id.StartsWith("FAKE_", StringComparison.Ordinal))
+                        int relicVal = RelicEvaluator.ScoreRelic(
+                            item.Id,
+                            item.Title,
+                            item.DescriptionText,
+                            currentDeck,
+                            actIndex,
+                            playerHp,
+                            playerMaxHp,
+                            postCombatHeal);
+
+                        // Only buy relics that genuinely fit the deck (e.g. rejects Chemical X with 0 X-cost cards!)
+                        if (relicVal >= 72)
                         {
-                            score = 0;
-                        }
-                        else
-                        {
-                            score = item.Cost <= 180 ? 84 : 78;
-                            reason = "永久遗物战力提升，全流程复利";
+                            score = relicVal - (item.Cost >= 230 ? 5 : 0);
+                            reason = $"高契合永久遗物(评估{relicVal})，全流程复利";
                         }
                     }
                     break;

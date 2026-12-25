@@ -26,6 +26,7 @@ using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Events;
 using MegaCrit.Sts2.Core.Nodes.Events.Custom;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.Relics;
 using MegaCrit.Sts2.Core.Nodes.RestSite;
 using MegaCrit.Sts2.Core.Nodes.Rewards;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
@@ -37,12 +38,15 @@ using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
+using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Settings;
+using MegaCrit.Sts2.Core.Timeline;
+using MegaCrit.Sts2.Core.Timeline.Epochs;
 using Sts2Trainer.Core;
 using Sts2Trainer.Core.Overworld;
 using Sts2Trainer.State;
@@ -61,8 +65,18 @@ public static class BenchmarkHooks
     private static readonly HashSet<ulong> AttemptedRewardButtonIds = new();
 
     // -------------------------------------------------------------------------
-    // 1. Headless Bootstrapping (skip intro logo, skip popups, launch AutoSlayer)
+    // 1. Headless Bootstrapping & Multi-Worker Save Isolation (--workers N)
     // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(PlatformUtil), nameof(PlatformUtil.GetLocalPlayerId))]
+    [HarmonyPostfix]
+    public static void AfterGetLocalPlayerId(ref ulong __result)
+    {
+        if (BenchmarkConfig.IsEnabled && BenchmarkConfig.WorkerPlayerId > 0)
+        {
+            __result = BenchmarkConfig.WorkerPlayerId;
+        }
+    }
 
     [HarmonyPatch(typeof(NGame), nameof(NGame.IsReleaseGame))]
     [HarmonyPrefix]
@@ -134,8 +148,26 @@ public static class BenchmarkHooks
     }
 
     // -------------------------------------------------------------------------
-    // 2. Deterministic Character Selection (replaces ModeScreen.SelectRandomCharacterAsync)
+    // 2. Deterministic Character & Ascension Selection + Neow Blessing Unlock
     // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(AutoSlayUnlocks), nameof(AutoSlayUnlocks.Apply))]
+    [HarmonyPostfix]
+    public static void AfterAutoSlayUnlocksApply(ProgressState progress)
+    {
+        if (!BenchmarkConfig.IsEnabled) return;
+        try
+        {
+            if (BenchmarkConfig.UnlockNeow)
+            {
+                progress.ObtainEpochOverride(EpochModel.GetId<NeowEpoch>(), EpochState.Revealed);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[Sts2Trainer.Bench] NeowEpoch unlock note: {ex.Message}");
+        }
+    }
 
     [HarmonyPatch("MegaCrit.Sts2.Core.AutoSlay.Launchers.ModeScreen", "SelectRandomCharacterAsync")]
     [HarmonyPrefix]
@@ -163,9 +195,36 @@ public static class BenchmarkHooks
             b.Character.Id.Entry.Contains(targetChar, StringComparison.OrdinalIgnoreCase));
 
         chosen ??= unlocked.First();
-        AutoSlayLog.Action($"[Bench] Selecting configured character: {chosen.Character.Id} (requested={targetChar})");
+
+        // Ensure target Ascension is unlocked on CharacterStats BEFORE selecting character & setting NAscensionPanel
+        int targetAsc = BenchmarkConfig.AscensionLevel;
+        if (targetAsc > 0)
+        {
+            try
+            {
+                var stats = SaveManager.Instance.Progress.GetOrCreateCharacterStats(chosen.Character.Id);
+                if (stats.MaxAscension < targetAsc)
+                {
+                    stats.MaxAscension = Math.Max(15, targetAsc);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[Sts2Trainer.Bench] Failed raising CharacterStats.MaxAscension: {ex.Message}");
+            }
+        }
+
+        AutoSlayLog.Action($"[Bench] Selecting configured character: {chosen.Character.Id} (requested={targetChar}, ascension={targetAsc})");
         chosen.Select();
         await Task.Delay(50, ct);
+
+        NAscensionPanel? ascPanel = screen.GetNodeOrNull<NAscensionPanel>("%AscensionPanel");
+        if (ascPanel != null)
+        {
+            ascPanel.SetMaxAscension(Math.Max(15, targetAsc));
+            ascPanel.SetAscensionLevel(targetAsc);
+            await Task.Delay(30, ct);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -463,6 +522,7 @@ public static class BenchmarkHooks
                 .OrderBy(c => c.col)
                 .ToList();
 
+            IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
             RouteAnalysisSummary summary = RouteAnalyzer.Analyze(
                 allNodes: nodes,
                 nextCandidates: nextCoords,
@@ -470,7 +530,9 @@ public static class BenchmarkHooks
                 currentRow: currentRow,
                 playerHp: player.Creature.CurrentHp,
                 playerMaxHp: player.Creature.MaxHp,
-                gold: player.Gold);
+                gold: player.Gold,
+                currentDeck: deck,
+                relicCount: player.Relics.Count);
 
             RouteBranchRecommendation? best = summary.Branches.FirstOrDefault();
             if (best != null)
@@ -926,14 +988,22 @@ public static class BenchmarkHooks
         for (int i = 0; i < buttons.Count; i++)
         {
             var opt = buttons[i].Option;
+            string? relicId = opt.Relic?.Id.Entry;
+            string? rawRelicDesc = opt.Relic != null
+                ? SafeLoc(() => opt.Relic.DynamicDescription.GetFormattedText(), "")
+                : null;
             snapshots.Add(new EventOptionSnapshot(
                 i,
                 SafeLoc(() => opt.Title.GetFormattedText(), $"选项{i + 1}"),
                 SafeLoc(() => opt.Description.GetFormattedText(), ""),
                 opt.IsLocked,
-                opt.IsProceed));
+                opt.IsProceed,
+                relicId,
+                rawRelicDesc));
         }
 
+        IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
+        int postCombatHeal = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player));
         string evTitle = SafeLoc(() => buttons[0].Event.Title.GetFormattedText(), buttons[0].Event.Id.Entry);
         EventAnalysisSummary analysis = EventAnalyzer.Analyze(
             eventTitle: evTitle,
@@ -942,7 +1012,9 @@ public static class BenchmarkHooks
             playerMaxHp: player.Creature.MaxHp,
             gold: player.Gold,
             deckSize: player.Deck.Cards.Count,
-            actIndex: rs.CurrentActIndex);
+            actIndex: rs.CurrentActIndex,
+            currentDeck: deck,
+            postCombatHeal: postCombatHeal);
 
         EventOptionEvaluation? top = analysis.RankedOptions.FirstOrDefault();
         if (top != null && top.OptionIndex >= 0 && top.OptionIndex < buttons.Count)
@@ -975,6 +1047,23 @@ public static class BenchmarkHooks
     {
         await WaitHelper.Until(() => NMerchantRoom.Instance?.Visible ?? false, ct, null, "Merchant room not found");
         NMerchantRoom room = NMerchantRoom.Instance!;
+
+        // StS2 mechanic: Throwing FoulPotion(s) at the Merchant BEFORE opening inventory awards +100 Gold per potion!
+        Player? prePlayer = StateReader.GetLocalPlayer();
+        if (prePlayer != null)
+        {
+            List<PotionModel> foulPotions = prePlayer.Potions
+                .Where(p => p.Id.Entry.Contains("FOUL_POTION", StringComparison.OrdinalIgnoreCase) && p.PassesCustomUsabilityCheck)
+                .ToList();
+            foreach (PotionModel fp in foulPotions)
+            {
+                AutoSlayLog.Action("[Bench] Throwing FOUL_POTION at Merchant for +100 Gold!");
+                fp.EnqueueManualUse(null);
+                BenchmarkConfig.PotionsUsed++;
+                await Task.Delay(250, ct);
+            }
+        }
+
         room.OpenInventory();
         await Task.Delay(250, ct);
 
@@ -1004,7 +1093,8 @@ public static class BenchmarkHooks
                 else if (entry is MerchantRelicEntry re && re.Model != null)
                 {
                     string title = SafeLoc(() => re.Model.Title.GetFormattedText(), re.Model.Id.Entry);
-                    candidates.Add(new ShopItemCandidate(i, ShopItemKind.Relic, re.Model.Id.Entry, title, entry.Cost, entry.EnoughGold));
+                    string rawRelicDesc = SafeLoc(() => re.Model.DynamicDescription.GetFormattedText(), "");
+                    candidates.Add(new ShopItemCandidate(i, ShopItemKind.Relic, re.Model.Id.Entry, title, entry.Cost, entry.EnoughGold, DescriptionText: rawRelicDesc));
                 }
                 else if (entry is MerchantCardEntry ce && ce.CreationResult?.Card != null)
                 {
@@ -1061,6 +1151,65 @@ public static class BenchmarkHooks
         }
 
         await UiHelper.Click(room.ProceedButton);
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Choose-A-Relic Screen Selection (RelicEvaluator, never random-skipping!)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(ChooseARelicScreenHandler), nameof(ChooseARelicScreenHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeChooseARelicHandle(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = HandleSmartChooseARelicAsync(ct);
+        return false;
+    }
+
+    private static async Task HandleSmartChooseARelicAsync(CancellationToken ct)
+    {
+        AutoSlayLog.EnterScreen("NChooseARelicSelection");
+        NChooseARelicSelection screen = AutoSlayer.GetCurrentScreen<NChooseARelicSelection>();
+        await Task.Delay(150, ct);
+
+        List<NRelicBasicHolder> holders = UiHelper.FindAll<NRelicBasicHolder>(screen)
+            .Where(h => h.Relic?.Model != null)
+            .ToList();
+
+        if (holders.Count == 0)
+        {
+            List<NClickableControl> fallback = UiHelper.FindAll<NClickableControl>(screen);
+            if (fallback.Count > 0) await UiHelper.Click(fallback[0]);
+            AutoSlayLog.ExitScreen("NChooseARelicSelection");
+            return;
+        }
+
+        Player? player = StateReader.GetLocalPlayer();
+        RunState? rs = player?.RunState as RunState;
+        IReadOnlyList<CardSnapshot> deck = player != null ? StateReader.ReadPile(player.Deck) : Array.Empty<CardSnapshot>();
+        int heal = player != null ? StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player)) : 0;
+
+        var best = holders
+            .Select(h =>
+            {
+                RelicModel rm = h.Relic.Model;
+                string rawDesc = SafeLoc(() => rm.DynamicDescription.GetFormattedText(), "");
+                string title = SafeLoc(() => rm.Title.GetFormattedText(), rm.Id.Entry);
+                int score = RelicEvaluator.ScoreRelic(
+                    rm.Id.Entry, title, rawDesc, deck,
+                    rs?.CurrentActIndex ?? 0,
+                    player?.Creature.CurrentHp ?? 80,
+                    player?.Creature.MaxHp ?? 80,
+                    heal);
+                return (Holder: h, Model: rm, Score: score);
+            })
+            .OrderByDescending(x => x.Score)
+            .First();
+
+        AutoSlayLog.Action($"[Bench] RelicEvaluator picked {best.Model.Id.Entry} (score={best.Score})");
+        await UiHelper.Click(best.Holder);
+        await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "ChooseARelic screen did not close");
+        AutoSlayLog.ExitScreen("NChooseARelicSelection");
     }
 
     // -------------------------------------------------------------------------

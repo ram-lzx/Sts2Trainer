@@ -137,12 +137,19 @@ public static class EventDecisionHooks
             EventOption opt = rawOptions[i];
             string title = SafeLoc(() => opt.Title.GetFormattedText(), $"选项 {i + 1}");
             string desc = SafeLoc(() => opt.Description.GetFormattedText(), string.Empty);
-            options.Add(new EventOptionSnapshot(i, title, desc, opt.IsLocked, opt.IsProceed));
+            string? relicId = opt.Relic?.Id.Entry;
+            string? rawRelicDesc = opt.Relic != null
+                ? SafeLoc(() => opt.Relic.DynamicDescription.GetFormattedText(), string.Empty)
+                : null;
+            options.Add(new EventOptionSnapshot(i, title, desc, opt.IsLocked, opt.IsProceed, relicId, rawRelicDesc));
         }
 
         string evTitle = SafeLoc(() => model.Title.GetFormattedText(), model.Id.Entry);
         _lastOptions = options;
         _lastEventTitle = evTitle;
+
+        IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
+        int postCombatHeal = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player));
 
         EventAnalysisSummary summary = EventAnalyzer.Analyze(
             eventTitle: evTitle,
@@ -151,7 +158,9 @@ public static class EventDecisionHooks
             playerMaxHp: player.Creature.MaxHp,
             gold: player.Gold,
             deckSize: player.Deck.Cards.Count,
-            actIndex: rs.CurrentActIndex);
+            actIndex: rs.CurrentActIndex,
+            currentDeck: deck,
+            postCombatHeal: postCombatHeal);
 
         if (summary.RankedOptions.Count == 0)
         {

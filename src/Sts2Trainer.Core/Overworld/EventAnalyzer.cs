@@ -10,7 +10,9 @@ public sealed record EventOptionSnapshot(
     string Title,
     string Description,
     bool IsLocked,
-    bool IsProceed);
+    bool IsProceed,
+    string? RelicId = null,
+    string? RawRelicDescription = null);
 
 public sealed record EventOptionEvaluation(
     int Rank,
@@ -46,6 +48,12 @@ public static partial class EventAnalyzer
     [GeneratedRegex(@"(?:失去|花费)\s*(\d+)\s*金币|lose\s*(\d+)\s*gold", RegexOptions.IgnoreCase)]
     private static partial Regex GoldCostRegex();
 
+    [GeneratedRegex(@"(?:失去|受到)\s*(\d+)\s*%\s*(?:的)?(?:最大)?生命|lose\s*(\d+)\s*%\s*(?:of\s+your\s+)?(?:max\s+)?hp", RegexOptions.IgnoreCase)]
+    private static partial Regex HpPctCostRegex();
+
+    [GeneratedRegex(@"(?:回复|恢复)\s*(\d+)\s*%\s*(?:的)?(?:最大)?生命|heal\s*(\d+)\s*%\s*(?:of\s+your\s+)?(?:max\s+)?hp", RegexOptions.IgnoreCase)]
+    private static partial Regex HealPctRegex();
+
     public static EventAnalysisSummary Analyze(
         string eventTitle,
         IReadOnlyList<EventOptionSnapshot> options,
@@ -53,9 +61,12 @@ public static partial class EventAnalyzer
         int playerMaxHp,
         int gold,
         int deckSize,
-        int actIndex)
+        int actIndex,
+        IReadOnlyList<CardSnapshot>? currentDeck = null,
+        int postCombatHeal = 0)
     {
         double hpRatio = playerMaxHp > 0 ? Math.Clamp((double)playerHp / playerMaxHp, 0.0, 1.0) : 1.0;
+        IReadOnlyList<CardSnapshot> safeDeck = currentDeck ?? Array.Empty<CardSnapshot>();
         var results = new List<(EventOptionSnapshot Opt, double Score, string RiskTag, string Reason)>();
 
         foreach (EventOptionSnapshot opt in options)
@@ -75,24 +86,53 @@ public static partial class EventAnalyzer
             var negatives = new List<(double W, string Text)>();
             bool highRisk = false;
 
+            // 0. Direct Relic Evaluation (Ancient Blessings like Neow / Tezcatara / Pael / Nonupeipe & Relic Events!)
+            bool evaluatedExplicitRelic = false;
+            if (!string.IsNullOrWhiteSpace(opt.RelicId))
+            {
+                int relicScore = RelicEvaluator.ScoreRelic(
+                    opt.RelicId,
+                    cleanTitle,
+                    opt.RawRelicDescription ?? opt.Description,
+                    safeDeck,
+                    actIndex,
+                    playerHp,
+                    playerMaxHp,
+                    postCombatHeal);
+                // Center around 50 baseline so a 92-score Energy relic becomes ~86 while an 18-score brick becomes ~24
+                double delta = (relicScore - 50) * 0.85;
+                score += delta;
+                evaluatedExplicitRelic = true;
+                string cleanRelicDesc = CardTextSemanticParser.StripFormatting(opt.RawRelicDescription ?? "");
+                string shortEffect = cleanRelicDesc.Length > 34 ? cleanRelicDesc[..34] + "…" : cleanRelicDesc;
+                if (delta >= 0)
+                {
+                    positives.Add((Math.Max(5.0, delta), $"赐福遗物评分{relicScore}{(string.IsNullOrEmpty(shortEffect) ? "" : $": {shortEffect}")}"));
+                }
+                else
+                {
+                    negatives.Add((Math.Abs(delta), $"遗物与当前牌组不契合(评分{relicScore})"));
+                }
+            }
+
             // 1. Positive rewards
             if (full.Contains("移除") || lower.Contains("remove a card") || lower.Contains("remove "))
             {
-                double b = deckSize >= 15 ? 18.0 : 14.0;
+                double b = deckSize >= 15 ? 19.0 : 14.0;
                 score += b;
                 positives.Add((b, "删牌精简牌库(高保值)"));
             }
 
             if (full.Contains("升级") || lower.Contains("upgrade"))
             {
-                double b = actIndex == 0 ? 16.0 : 13.0;
+                double b = full.Contains("所有") || lower.Contains("all ") ? 24.0 : (actIndex == 0 ? 16.0 : 13.0);
                 score += b;
                 positives.Add((b, "升级卡牌稳定提战力"));
             }
 
-            if (full.Contains("遗物") || lower.Contains("relic"))
+            if (!evaluatedExplicitRelic && (full.Contains("遗物") || lower.Contains("relic")))
             {
-                double b = 18.0;
+                double b = full.Contains("稀有") || lower.Contains("rare") ? 22.0 : 18.0;
                 score += b;
                 positives.Add((b, "获取遗物长期收益高"));
             }
@@ -122,9 +162,10 @@ public static partial class EventAnalyzer
             }
 
             Match healMatch = HealRegex().Match(full);
-            if (healMatch.Success || full.Contains("回满") || lower.Contains("heal to full"))
+            Match healPctMatch = HealPctRegex().Match(full);
+            if (healMatch.Success || healPctMatch.Success || full.Contains("回满") || lower.Contains("heal to full"))
             {
-                double b = hpRatio < 0.50 ? 22.0 : (hpRatio < 0.75 ? 11.0 : 2.0);
+                double b = hpRatio < 0.50 ? 23.0 : (hpRatio < 0.75 ? 11.0 : 1.5);
                 score += b;
                 positives.Add((b, hpRatio < 0.55 ? "当前血线偏低，回血收益极高" : "血量健康，回血收益有限"));
             }
@@ -139,20 +180,32 @@ public static partial class EventAnalyzer
             }
 
             // 2. Costs & Risks
+            int explicitHpCost = 0;
             Match hpCost = HpCostRegex().Match(full);
+            Match hpPctCost = HpPctCostRegex().Match(full);
             if (hpCost.Success)
             {
-                int dmg = ParseFirstGroup(hpCost);
+                explicitHpCost = ParseFirstGroup(hpCost);
+            }
+            else if (hpPctCost.Success && playerMaxHp > 0)
+            {
+                int pctVal = ParseFirstGroup(hpPctCost);
+                explicitHpCost = (int)Math.Ceiling(playerMaxHp * (pctVal / 100.0));
+            }
+
+            if (explicitHpCost > 0)
+            {
+                int dmg = explicitHpCost;
                 if (dmg >= playerHp)
                 {
-                    score -= 60.0;
+                    score -= 70.0;
                     highRisk = true;
-                    negatives.Add((60.0, $"扣血 {dmg} 直接致死！"));
+                    negatives.Add((70.0, $"扣血 {dmg} 直接致死！"));
                 }
                 else
                 {
                     double pct = playerMaxHp > 0 ? (double)dmg / playerMaxHp : 0.2;
-                    double penalty = hpRatio < 0.45 ? pct * 85.0 : pct * 42.0;
+                    double penalty = hpRatio < 0.45 ? pct * 90.0 : pct * 44.0;
                     score -= penalty;
                     if (hpRatio < 0.45 || pct >= 0.25) highRisk = true;
                     negatives.Add((penalty, $"付出 {dmg} 血代价"));

@@ -1435,4 +1435,102 @@ public class CoreTests
 
         Assert.Null(pick);
     }
+
+    [Fact]
+    public void V37_DraftSynergyRanker_RejectsHavocAndFightMeTrapSpiral()
+    {
+        var deck = Enumerable.Range(0, 5)
+            .Select(_ => new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6))
+            .Concat(Enumerable.Range(0, 4).Select(_ => new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5)))
+            .Append(new CardSnapshot("TRUE_GRIT", "坚毅", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 7, ExhaustsSelectedHandCards: 1))
+            .ToList();
+
+        var hav = new CardSnapshot("HAVOC", "破灭", CardCategory.Skill, 1, false, 0, false, CardRoles.None, CardDynamics.Exhaust, RandomAutoPlayTopDeckAndExhaust: true);
+        var fightMe = new CardSnapshot("FIGHT_ME", "来打我啊", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage | CardRoles.BuffScaling, BaseDamage: 5, Hits: 2, GainsStrength: 3, EnemyStrengthGain: 1);
+        var ritual = new CardSnapshot("FORGOTTEN_RITUAL", "遗忘仪式", CardCategory.Skill, 1, false, 0, false, CardRoles.EnergyOrStars, GainsEnergy: 3, RequiresExhaustThisTurnForEnergy: true);
+
+        DraftRecommendationSummary res = DraftSynergyRanker.EvaluateAll(
+            deck, new[] { hav, fightMe, ritual }, actIndex: 0, playerHp: 75, playerMaxHp: 80, postCombatHeal: 6);
+
+        Assert.True(res.RankedOptions[0].IsSkip, $"Expected SKIP to beat Havoc/FightMe/ForgottenRitual traps, got {res.RankedOptions[0].CardId} ({res.RankedOptions[0].Score})");
+    }
+
+    [Fact]
+    public void V37_TurnPlanSolver_SequencesExhaustBeforeForgottenRitualAndReadsActiveFeelNoPain()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "BOSS", "测试Boss", Hp: 120, MaxHp: 120, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(18, 1) });
+
+        var exhaustSkill = new CardSnapshot("TREMBLE", "战栗", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Vulnerable, CardDynamics.Exhaust, RequiresEnemyTarget: true, AppliesVulnerable: 3);
+        var ritual = new CardSnapshot("FORGOTTEN_RITUAL", "遗忘仪式", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.EnergyOrStars, GainsEnergy: 3, RequiresExhaustThisTurnForEnergy: true, ConditionAlreadyMet: false);
+        var heavyHit = new CardSnapshot("BLUDGEON", "重锤", CardCategory.Attack, 3, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 32);
+
+        // Energy = 2: only way to afford 3-cost Bludgeon is Tremble (1E, exhausts!) -> Forgotten Ritual (1E -> +3E!) -> Bludgeon (3E)!
+        // Plus active Feel No Pain (4) should grant +4 Block when Tremble exhausts!
+        var snap = new CombatSnapshot(
+            EncounterId: "TEST", ActIndex: 1, Floor: 25, RoundNumber: 2, TurnNumber: 2,
+            PlayerHp: 60, PlayerMaxHp: 80, PlayerBlock: 0, Energy: 2, MaxEnergy: 3, Stars: 0, BaseDrawPerTurn: 5,
+            PlayerPowers: new PlayerDefensePowers(),
+            Enemies: new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { ritual, heavyHit, exhaustSkill },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            AllPlayerPowers: new[] { new PowerInfoSnapshot("FEEL_NO_PAIN_POWER", "无痛", 4, false) });
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        TurnPlanOption top = sol.RecommendedPlans.First();
+
+        Assert.Equal(3, top.Steps.Count);
+        Assert.Equal("TREMBLE", top.Steps[0].CardId);
+        Assert.Equal("FORGOTTEN_RITUAL", top.Steps[1].CardId);
+        Assert.Equal("BLUDGEON", top.Steps[2].CardId);
+        Assert.Equal(14, top.ExpectedHpLost); // 18 incoming - 4 Feel No Pain block = 14
+    }
+
+    [Fact]
+    public void V37_ShopAnalyzer_RejectsChemicalXWithoutXCostCardsAndBuysWithWhirlwind()
+    {
+        var noXDeck = new List<CardSnapshot>
+        {
+            new("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6)
+        };
+        var chemX = new List<ShopItemCandidate>
+        {
+            new(0, ShopItemKind.Relic, "CHEMICAL_X", "化学物X", Cost: 180, IsAffordable: true, DescriptionText: "所有耗能为X的牌效果+2。")
+        };
+
+        Assert.Null(ShopAnalyzer.PickNextPurchase(chemX, noXDeck, gold: 250, actIndex: 1, playerHp: 70, playerMaxHp: 80, currentPotionCount: 0, maxPotionSlots: 3));
+
+        var withWhirlwind = new List<CardSnapshot>(noXDeck)
+        {
+            new("WHIRLWIND", "旋风斩", CardCategory.Attack, -1, CostsX: true, 0, false, CardRoles.FrontloadDamage | CardRoles.AoE, BaseDamage: 8)
+        };
+        Assert.NotNull(ShopAnalyzer.PickNextPurchase(chemX, withWhirlwind, gold: 250, actIndex: 1, playerHp: 70, playerMaxHp: 80, currentPotionCount: 0, maxPotionSlots: 3));
+    }
+
+    [Fact]
+    public void V37_RouteAnalyzer_DodgesEarlyEliteWithUnpreparedStarterDeck()
+    {
+        var starterDeck = Enumerable.Range(0, 5)
+            .Select(_ => new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6))
+            .Concat(Enumerable.Range(0, 4).Select(_ => new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5)))
+            .Append(new CardSnapshot("BASH", "痛击", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage | CardRoles.Vulnerable, BaseDamage: 8, AppliesVulnerable: 2))
+            .ToList();
+
+        var nodes = new List<MapNodeSnapshot>
+        {
+            new(1, 0, RouteNodeKind.Elite, Array.Empty<(int, int)>()),
+            new(2, 0, RouteNodeKind.Monster, Array.Empty<(int, int)>())
+        };
+
+        RouteAnalysisSummary summary = RouteAnalyzer.Analyze(
+            nodes, new[] { (1, 0), (2, 0) }, actIndex: 0, currentRow: -1,
+            playerHp: 80, playerMaxHp: 80, gold: 99, currentDeck: starterDeck, relicCount: 1);
+
+        Assert.Equal(RouteNodeKind.Monster, summary.Branches[0].NextKind);
+    }
 }

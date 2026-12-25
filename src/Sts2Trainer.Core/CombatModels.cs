@@ -196,7 +196,21 @@ public sealed record CardSnapshot(
     bool MustPlayFirst = false,
     int MaxCardsPerTurnWhileInHand = 0,
     bool AdvancesSandpit = false,
-    int EndOfTurnDebuffPenalty = 0)
+    int EndOfTurnDebuffPenalty = 0,
+    // v3.7: Exact StS2 conditional, polarity, hand-cost & exhaust/random-play mechanics
+    string Rarity = "Common",
+    int EnemyStrengthGain = 0,
+    bool RequiresExhaustThisTurnForEnergy = false,
+    bool DoublesBlockIfExhaustedThisTurn = false,
+    bool ExtraHitRequiresVulnerable = false,
+    bool ExtraHitRequiresSelfHpLoss = false,
+    int ReducesHandAttackCostBy = 0,
+    bool ExhaustsAllOtherHandCards = false,
+    bool ExhaustsNonAttackHandCards = false,
+    int ExhaustsSelectedHandCards = 0,
+    bool RandomAutoPlayTopDeckAndExhaust = false,
+    bool ConditionAlreadyMet = false,
+    bool RequiresOnlyCardInHand = false)
 {
     public bool LeavesCycleAfterFirstPlay =>
         Category == CardCategory.Power || Dynamics.HasFlag(CardDynamics.Exhaust);

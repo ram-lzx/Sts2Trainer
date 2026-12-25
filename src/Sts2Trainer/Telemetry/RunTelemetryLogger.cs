@@ -39,6 +39,11 @@ public sealed class RunTelemetryLogger
 
     public void StartNewRun(string character, int ascension, string gameMode)
     {
+        if (Benchmark.BenchmarkConfig.IsEnabled)
+        {
+            return;
+        }
+
         lock (_sync)
         {
             try

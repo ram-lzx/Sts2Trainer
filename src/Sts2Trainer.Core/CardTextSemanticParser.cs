@@ -218,8 +218,12 @@ public static partial class CardTextSemanticParser
             roles |= CardRoles.BuffScaling;
         }
 
-        // Exhaust synergy (Dark Embrace, Feel No Pain, Stoke, Fiend Fire, etc.)
-        if (text.Contains("每当你消耗") || text.Contains("消耗所有手牌") || text.Contains("消耗你的所有手牌") || text.Contains("消耗手牌") || text.Contains("消耗一张") || text.Contains("消耗 1 张") || lower.Contains("whenever you exhaust") || lower.Contains("exhaust your hand") || lower.Contains("exhaust a card"))
+        // Exhaust synergy PAYOFFS & mass-exhaust engines ONLY (Dark Embrace, Feel No Pain, Fiend Fire, Second Wind, Stoke, Charon's Ashes).
+        // Do NOT tag single-card exhaust consumers ("消耗一张牌" / "有牌被消耗" / "并将其消耗") as ExhaustSynergy anchors!
+        if (text.Contains("每当你消耗") || text.Contains("消耗所有手牌") || text.Contains("消耗你的所有手牌") ||
+            text.Contains("消耗所有非攻击") || text.Contains("手牌中的所有非攻击") ||
+            lower.Contains("whenever you exhaust") || lower.Contains("exhaust your hand") ||
+            lower.Contains("exhaust all non-attack"))
         {
             roles |= CardRoles.ExhaustSynergy;
         }
@@ -258,7 +262,9 @@ public static partial class CardTextSemanticParser
             roles |= CardRoles.Block;
         }
 
-        if (text.Contains("消耗") || lower.Contains("exhaust"))
+        // Match standalone Exhaust keyword clause only (e.g. "消耗。" / "Exhaust."), NOT "消耗一张牌" or "若本回合有牌被消耗"!
+        if (Regex.IsMatch(text, @"(?:^|[。\.！!\n]\s*)消耗(?:[。\.！!]|\s*$)") ||
+            Regex.IsMatch(lower, @"(?:^|[\.!\n]\s*)exhaust(?:[\.!]|\s*$)"))
         {
             dynamics |= CardDynamics.Exhaust;
         }

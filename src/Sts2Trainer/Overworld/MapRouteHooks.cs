@@ -107,6 +107,7 @@ public static class MapRouteHooks
                 .ToList();
         }
 
+        IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
         RouteAnalysisSummary summary = RouteAnalyzer.Analyze(
             allNodes: nodes,
             nextCandidates: nextCandidates,
@@ -114,7 +115,9 @@ public static class MapRouteHooks
             currentRow: currentRow,
             playerHp: player.Creature.CurrentHp,
             playerMaxHp: player.Creature.MaxHp,
-            gold: player.Gold);
+            gold: player.Gold,
+            currentDeck: deck,
+            relicCount: player.Relics.Count);
         _lastSummary = summary;
 
         if (_overlay == null || !_overlay.IsValid)

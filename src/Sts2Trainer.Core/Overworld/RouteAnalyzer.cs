@@ -76,18 +76,25 @@ public static class RouteAnalyzer
         int currentRow,
         int playerHp,
         int playerMaxHp,
-        int gold)
+        int gold,
+        IReadOnlyList<CardSnapshot>? currentDeck = null,
+        int relicCount = 0)
     {
         int actNumber = Math.Max(1, actIndex + 1);
         double hpRatio = playerMaxHp > 0 ? Math.Clamp((double)playerHp / playerMaxHp, 0.0, 1.0) : 1.0;
+        double eliteReadiness = currentDeck != null && currentDeck.Count > 0
+            ? EstimateDeckEliteReadiness(currentDeck, actNumber, relicCount)
+            : 1.0;
 
-        string style = hpRatio < 0.45
+        string style = hpRatio < 0.48
             ? "残血避险（优先篝火/避开密集精英）"
-            : gold >= 220
-                ? "高金发育（优先经过商店 + 合理打精英）"
-                : hpRatio >= 0.72
-                    ? "高血贪发育（优先多精英 + 篝火升级）"
-                    : "稳健推进（平衡精英、篝火与事件）";
+            : eliteReadiness < 0.78
+                ? "战力未成型（先走小怪/篝火/商店补牌，暂避强精英）"
+                : gold >= 220
+                    ? "高金发育（优先经过商店 + 合理打精英）"
+                    : hpRatio >= 0.72
+                        ? "高血强牌贪发育（优先多精英 + 篝火升级）"
+                        : "稳健推进（平衡精英、篝火与事件）";
 
         if (nextCandidates.Count == 0 || allNodes.Count == 0)
         {
@@ -96,14 +103,29 @@ public static class RouteAnalyzer
 
         var nodeByKey = allNodes.ToDictionary(n => n.Key, n => n);
 
-        // Per-node contextual value weights based on current HP, Gold, and Act
-        double wElite = hpRatio >= 0.68 ? 16.0 : (hpRatio >= 0.48 ? 9.0 : -8.0);
-        double wRest = hpRatio < 0.50 ? 18.0 : 12.0; // Rests are great for both healing and smithing
-        double wShop = gold >= 220 ? 13.0 : (gold >= 130 ? 7.5 : 2.5);
-        double wUnknown = actNumber >= 2 ? 7.0 : 6.0;
-        double wMonster = actNumber == 1 ? 6.5 : 4.0; // Act 1 needs early card rewards
-        double wTreasure = 9.0;
-        double wAncient = 12.0;
+        // Per-node contextual value weights gated by BOTH HP ratio AND actual Deck Elite Readiness!
+        double wElite;
+        if (hpRatio < 0.48 || eliteReadiness < 0.65)
+        {
+            wElite = -10.0;
+        }
+        else if (eliteReadiness < 0.82)
+        {
+            wElite = hpRatio >= 0.78 ? 3.5 : -4.0;
+        }
+        else
+        {
+            wElite = hpRatio >= 0.68
+                ? 13.0 + Math.Min(6.0, (eliteReadiness - 0.82) * 12.0)
+                : 7.5;
+        }
+
+        double wRest = hpRatio < 0.52 ? 19.0 : 12.5;
+        double wShop = gold >= 220 ? 14.5 : (gold >= 140 ? 8.5 : 2.0);
+        double wUnknown = actNumber >= 2 ? 7.5 : (eliteReadiness < 0.75 ? 4.5 : 6.0);
+        double wMonster = actNumber == 1 ? (eliteReadiness < 0.85 ? 8.5 : 6.5) : 4.2;
+        double wTreasure = 10.0;
+        double wAncient = 13.0;
 
         var bestMemo = new Dictionary<string, PathProfile>();
         var bestNextKey = new Dictionary<string, string>();
@@ -144,11 +166,17 @@ public static class RouteAnalyzer
             foreach ((int cc, int cr) in node.Children)
             {
                 string ck = $"{cc},{cr}";
-                if (!nodeByKey.ContainsKey(ck)) continue;
+                if (!nodeByKey.TryGetValue(ck, out MapNodeSnapshot? childNode)) continue;
                 PathProfile cp = SolveBest(ck);
-                if (!hasChild || cp.Score > bestChild.Score)
+                // Penalize back-to-back consecutive Elites without an intervening Rest/Shop buffer unless deck is over-geared
+                double consecutiveElitePen = (node.Kind == RouteNodeKind.Elite && childNode.Kind == RouteNodeKind.Elite &&
+                                              (hpRatio < 0.85 || eliteReadiness < 1.15))
+                    ? 8.5
+                    : 0.0;
+                double effectiveChildScore = cp.Score - consecutiveElitePen;
+                if (!hasChild || effectiveChildScore > bestChild.Score)
                 {
-                    bestChild = cp;
+                    bestChild = cp with { Score = effectiveChildScore };
                     chosenChildKey = ck;
                     hasChild = true;
                 }
@@ -299,5 +327,90 @@ public static class RouteAnalyzer
         }
 
         return string.Join("；", parts);
+    }
+
+    /// <summary>
+    /// Quantifies whether the player's actual deck + relics are strong enough to farm Elites in the current Act
+    /// without suffering catastrophic HP loss (e.g. 47 HP loss to Act 1 Elite with un-synergistic cards).
+    /// Returns ~0.45 for starter 10-card deck in Act 1; >= 0.85 once real frontload/AoE/defense/scaling meet Act bar.
+    /// </summary>
+    public static double EstimateDeckEliteReadiness(IReadOnlyList<CardSnapshot> deck, int actNumber, int relicCount)
+    {
+        double power = Math.Max(0, relicCount - 1) * 2.2;
+        int realAttacks = 0;
+        int realBlocks = 0;
+        int aoeCards = 0;
+        int scalingPowers = 0;
+
+        foreach (CardSnapshot c in deck)
+        {
+            if (c.Category == CardCategory.Curse)
+            {
+                power -= 4.0;
+                continue;
+            }
+
+            string id = c.Id.ToUpperInvariant();
+            bool isBasicStrike = id.StartsWith("STRIKE_", StringComparison.Ordinal);
+            bool isBasicDefend = id.StartsWith("DEFEND_", StringComparison.Ordinal);
+            if (isBasicStrike || isBasicDefend)
+            {
+                if (c.IsUpgraded) power += 1.5;
+                continue;
+            }
+
+            if (c.RandomAutoPlayTopDeckAndExhaust || id == "FIGHT_ME")
+            {
+                power -= 1.5;
+                continue;
+            }
+
+            int hits = Math.Max(1, c.Hits) * (c.CostsX ? 2 : 1);
+            int dmg = c.BaseDamage * hits;
+
+            if (dmg >= 8 || c.Roles.HasFlag(CardRoles.FrontloadDamage))
+            {
+                realAttacks++;
+                power += 3.2 + Math.Min(4.5, dmg / 6.0);
+            }
+            if (c.Roles.HasFlag(CardRoles.AoE))
+            {
+                aoeCards++;
+                power += 4.0;
+            }
+            if (c.EffectiveBlock >= 7 || c.AppliesWeak > 0 || c.AppliesStrengthDown > 0 || c.GainsIntangible > 0)
+            {
+                realBlocks++;
+                power += 3.0 + Math.Min(4.0, c.EffectiveBlock / 6.0);
+            }
+            if (c.DrawAmount > 0)
+            {
+                power += 2.6 + c.DrawAmount * 0.8;
+            }
+            if (c.Category == CardCategory.Power || c.PerTurnBlock > 0 || c.PerTurnStrength > 0 || c.GainsStrength >= 2)
+            {
+                scalingPowers++;
+                power += 4.5;
+            }
+            if (c.IsUpgraded)
+            {
+                power += 2.0;
+            }
+        }
+
+        // Structural gate penalties: Act 2 Elites punish 0-AoE or 0-defense decks severely; Act 1 Elites punish 0 real attacks
+        if (actNumber == 1 && realAttacks < 2) power -= 6.0;
+        if (actNumber >= 2 && aoeCards == 0 && realAttacks < 5) power -= 7.0;
+        if (actNumber >= 2 && realBlocks < 2) power -= 7.0;
+        if (actNumber >= 3 && scalingPowers == 0) power -= 9.0;
+
+        double targetBar = actNumber switch
+        {
+            1 => 14.0,
+            2 => 36.0,
+            _ => 56.0
+        };
+
+        return Math.Clamp(power / targetBar, 0.35, 1.50);
     }
 }

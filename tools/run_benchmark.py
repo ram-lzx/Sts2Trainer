@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Headless Seeded Benchmark Runner for Sts2Trainer (Option B: Real Engine + Zero Cheats).
+Headless Seeded Benchmark Runner for Sts2Trainer (Option B: Real Engine + Zero Cheats + N-Way Parallel).
 
 Runs real Slay the Spire 2 full runs via:
   SlayTheSpire2.exe --headless --force-steam=off
@@ -8,21 +8,26 @@ with STS2TRAINER_BENCH_* environment variables so Sts2Trainer's BenchmarkHooks t
 Mega Crit's AutoSlayer, strip all cheat buffs, and play every combat/draft/map/event/rest/shop
 decision strictly with Sts2Trainer.Core's local C# algorithms (NO external LLM calls).
 
-Safety guarantees:
-1. Uses --force-steam=off so the user's Steam Cloud saves (%APPDATA%\\SlayTheSpire2\\steam) are NEVER touched.
-2. Backs up %APPDATA%\\SlayTheSpire2\\default before running and restores it unconditionally in finally{}.
-3. Kills any hung child process cleanly after --timeout seconds.
+Multi-Worker Parallel Isolation (--workers 5):
+- Each concurrent worker slot (1..N) receives a unique STS2TRAINER_BENCH_WORKER_UID (9001..9000+N).
+- BenchmarkHooks patches PlatformUtil.GetLocalPlayerId() to redirect each worker's saves/prefs/progress
+  into its own isolated %APPDATA%\\SlayTheSpire2\\default\\900{i}\\ directory, with per-seed output files.
+- Steam Cloud saves (%APPDATA%\\SlayTheSpire2\\steam) are NEVER touched, and %APPDATA%\\SlayTheSpire2\\default
+  is backed up and restored unconditionally in finally{}.
 """
 
 import argparse
 import collections
+import concurrent.futures
 import datetime
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -53,20 +58,9 @@ def restore_default_profile(appdata_sts2: Path, backup_root: Path | None) -> Non
         print(f"[WARN] Failed restoring default save profile: {exc}", file=sys.stderr)
 
 
-def prepare_benchmark_default_settings(appdata_sts2: Path) -> None:
-    """
-    Configure default/1/settings.save so headless runs:
-    - skip EA disclaimer and intro logo
-    - enable mods with ONLY local Sts2Trainer loaded (no third-party Workshop mods interfering)
-    """
-    settings_path = appdata_sts2 / "default" / "1" / "settings.save"
+def write_isolated_settings(settings_path: Path, template_data: dict) -> None:
     settings_path.parent.mkdir(parents=True, exist_ok=True)
-    data = {}
-    if settings_path.exists():
-        try:
-            data = json.loads(settings_path.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+    data = dict(template_data)
     data["language"] = data.get("language", "zhs")
     data["seen_ea_disclaimer"] = True
     data["skip_intro_logo"] = True
@@ -84,28 +78,59 @@ def prepare_benchmark_default_settings(appdata_sts2: Path) -> None:
     settings_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def prepare_benchmark_worker_profiles(appdata_sts2: Path, workers: int) -> list[int]:
+    """
+    Configure default/1/settings.save (read-only bootstrap before mod init) AND
+    isolated per-worker directories default/9001..default/{9000+workers} so N parallel
+    SlayTheSpire2.exe instances never contend on current_run.save / progress.save / prefs.save.
+    """
+    base_settings = appdata_sts2 / "default" / "1" / "settings.save"
+    template = {}
+    if base_settings.exists():
+        try:
+            template = json.loads(base_settings.read_text(encoding="utf-8"))
+        except Exception:
+            template = {}
+
+    write_isolated_settings(base_settings, template)
+
+    worker_uids: list[int] = []
+    for slot in range(1, max(1, workers) + 1):
+        uid = 9000 + slot
+        worker_dir = appdata_sts2 / "default" / str(uid)
+        if worker_dir.exists():
+            shutil.rmtree(worker_dir, ignore_errors=True)
+        write_isolated_settings(worker_dir / "settings.save", template)
+        worker_uids.append(uid)
+    return worker_uids
+
+
 def run_single_seed(
+    idx: int,
     game_exe: Path,
     seed: str,
     character: str,
-    out_jsonl: Path,
+    ascension: int,
+    no_neow: bool,
+    worker_uid: int,
     log_dir: Path,
     timeout_sec: int,
     time_scale: float,
     max_turns: int,
 ) -> dict:
-    run_log = log_dir / f"seed_{seed}_{character}.log"
-    stdout_log = log_dir / f"seed_{seed}_{character}_stdout.log"
-
-    # Count existing lines in out_jsonl so we can detect the exact line written by this run
-    prev_lines = 0
-    if out_jsonl.exists():
-        prev_lines = sum(1 for _ in out_jsonl.open("r", encoding="utf-8"))
+    run_log = log_dir / f"seed_{seed}_{character}_A{ascension}.log"
+    stdout_log = log_dir / f"seed_{seed}_{character}_A{ascension}_stdout.log"
+    seed_out_jsonl = log_dir / f"_part_{idx:03d}_{seed}.jsonl"
+    if seed_out_jsonl.exists():
+        seed_out_jsonl.unlink()
 
     env = os.environ.copy()
     env["STS2TRAINER_BENCH_SEED"] = seed
     env["STS2TRAINER_BENCH_CHAR"] = character
-    env["STS2TRAINER_BENCH_OUT"] = str(out_jsonl)
+    env["STS2TRAINER_BENCH_ASCENSION"] = str(ascension)
+    env["STS2TRAINER_BENCH_WORKER_UID"] = str(worker_uid)
+    env["STS2TRAINER_BENCH_NO_NEOW"] = "1" if no_neow else "0"
+    env["STS2TRAINER_BENCH_OUT"] = str(seed_out_jsonl)
     env["STS2TRAINER_BENCH_LOG"] = str(run_log)
     env["STS2TRAINER_BENCH_TIMESCALE"] = str(time_scale)
     env["STS2TRAINER_BENCH_MAX_TURNS"] = str(max_turns)
@@ -140,20 +165,24 @@ def run_single_seed(
 
     elapsed = round(time.time() - t0, 2)
 
-    # Read new JSONL record if mod wrote one
     new_record = None
-    if out_jsonl.exists():
-        lines = [ln.strip() for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if len(lines) > prev_lines:
+    if seed_out_jsonl.exists():
+        lines = [ln.strip() for ln in seed_out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if lines:
             try:
                 new_record = json.loads(lines[-1])
             except json.JSONDecodeError:
                 new_record = None
+        try:
+            seed_out_jsonl.unlink()
+        except OSError:
+            pass
 
     if new_record is None:
         new_record = {
             "seed": seed,
             "character": character,
+            "ascension": ascension,
             "victory": False,
             "outcome": "timeout" if timed_out else "crash_or_no_result",
             "act_reached": 0,
@@ -174,15 +203,14 @@ def run_single_seed(
             "duration_sec": elapsed,
             "error": f"timeout={timed_out}, exit_code={return_code}",
         }
-        with out_jsonl.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(new_record, ensure_ascii=False) + "\n")
 
     new_record["wall_sec"] = elapsed
     new_record["exit_code"] = return_code
+    new_record["worker_uid"] = worker_uid
     return new_record
 
 
-def print_summary(results: list[dict], out_jsonl: Path) -> None:
+def print_summary(results: list[dict], out_jsonl: Path, batch_wall_sec: float, workers: int) -> None:
     total = len(results)
     if total == 0:
         print("No benchmark runs completed.")
@@ -199,17 +227,19 @@ def print_summary(results: list[dict], out_jsonl: Path) -> None:
     avg_wall = sum(r.get("wall_sec", r.get("duration_sec", 0)) for r in results) / total
 
     print("\n================ Sts2Trainer Headless Seeded Benchmark Summary ================")
-    print(f"Runs: {total} | Wins: {wins} ({wins/total*100:.1f}%) | Defeats: {defeats} | Errors/Timeouts: {errors}")
+    print(f"Runs: {total} (Workers={workers}) | Wins: {wins} ({wins/total*100:.1f}%) | Defeats: {defeats} | Errors/Timeouts: {errors}")
     print(f"Reached Act 2+: {act2_plus}/{total} ({act2_plus/total*100:.1f}%) | Reached Act 3+: {act3_plus}/{total} ({act3_plus/total*100:.1f}%)")
-    print(f"Avg Floor: {avg_floor:.1f} | Avg Combats Won: {avg_combats:.1f} | Avg Combat HP Lost: {avg_hp_lost:.1f} | Avg Wall Time: {avg_wall:.1f}s")
+    print(f"Avg Floor: {avg_floor:.1f} | Avg Combats Won: {avg_combats:.1f} | Avg Combat HP Lost: {avg_hp_lost:.1f}")
+    print(f"Avg Per-Seed Time: {avg_wall:.1f}s | Total Batch Wall Time: {batch_wall_sec:.1f}s")
     print("-------------------------------------------------------------------------------")
-    print(f"{'Seed':<10} {'Char':<11} {'Outcome':<10} {'Act':<4} {'Flr':<4} {'WinC':<5} {'HP-':<5} {'Pot':<4} {'Time':<6} {'Killer'}")
+    print(f"{'Seed':<11} {'Char':<10} {'Asc':<4} {'Outcome':<9} {'Act':<4} {'Flr':<4} {'WinC':<5} {'HP-':<5} {'Pot':<4} {'Time':<6} {'Killer'}")
     for r in results:
         killer = r.get("killer_encounter_title") or r.get("killer_encounter_id") or r.get("error") or "-"
         print(
-            f"{str(r.get('seed')):<10} "
-            f"{str(r.get('character')):<11} "
-            f"{str(r.get('outcome')):<10} "
+            f"{str(r.get('seed')):<11} "
+            f"{str(r.get('character')):<10} "
+            f"{int(r.get('ascension', 0)):<4} "
+            f"{str(r.get('outcome')):<9} "
             f"{int(r.get('act_reached', 0)):<4} "
             f"{int(r.get('floor_reached', 0)):<4} "
             f"{int(r.get('combats_won', 0)):<5} "
@@ -234,14 +264,17 @@ def print_summary(results: list[dict], out_jsonl: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run real headless seeded Sts2Trainer benchmarks (zero cheats).")
+    parser = argparse.ArgumentParser(description="Run real headless seeded Sts2Trainer benchmarks (zero cheats, N-way parallel).")
     parser.add_argument("--game-exe", default=DEFAULT_GAME_EXE, help="Path to SlayTheSpire2.exe")
     parser.add_argument("--character", default="IRONCLAD", help="Character ID (IRONCLAD, SILENT, DEFECT, NECROBINDER, REGENT)")
+    parser.add_argument("--ascension", type=int, default=0, help="Ascension level (0..15)")
+    parser.add_argument("--workers", type=int, default=5, help="Number of parallel headless game workers (default: 5)")
+    parser.add_argument("--no-neow", action="store_true", help="Do not reveal NeowEpoch (simulate first tutorial run)")
     parser.add_argument("--seeds", nargs="*", help="Explicit seed list (e.g. --seeds BENCH1 BENCH2 BENCH3)")
     parser.add_argument("--count", type=int, default=5, help="Number of sequential seeds if --seeds not provided")
     parser.add_argument("--seed-prefix", default="STS2BENCH", help="Prefix for generated seeds")
     parser.add_argument("--start-index", type=int, default=1, help="Start index for generated seeds")
-    parser.add_argument("--timeout", type=int, default=240, help="Per-seed wall-clock timeout in seconds")
+    parser.add_argument("--timeout", type=int, default=260, help="Per-seed wall-clock timeout in seconds")
     parser.add_argument("--timescale", type=float, default=4.0, help="Godot Engine.TimeScale multiplier")
     parser.add_argument("--max-turns", type=int, default=60, help="Max turns per combat before aborting")
     parser.add_argument("--out-dir", default="benchmark_runs", help="Directory for logs and JSONL results")
@@ -253,47 +286,80 @@ def main() -> int:
         return 2
 
     seeds = args.seeds if args.seeds else [f"{args.seed_prefix}{i}" for i in range(args.start_index, args.start_index + args.count)]
+    workers = max(1, min(args.workers, len(seeds)))
 
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = Path(args.out_dir).resolve() / f"{ts}_{args.character.lower()}"
+    run_dir = Path(args.out_dir).resolve() / f"{ts}_{args.character.lower()}_a{args.ascension}"
     run_dir.mkdir(parents=True, exist_ok=True)
     out_jsonl = run_dir / "results.jsonl"
 
     appdata_sts2 = Path(os.environ.get("APPDATA", "")) / "SlayTheSpire2"
     backup_root = backup_default_profile(appdata_sts2) if appdata_sts2.exists() else None
-    if appdata_sts2.exists():
-        prepare_benchmark_default_settings(appdata_sts2)
-    print(f"[Bench] Steam saves untouched (--force-steam=off). Backed up default profile: {backup_root is not None}")
-    print(f"[Bench] Running {len(seeds)} seed(s) for {args.character} -> {run_dir}")
+    worker_uids = prepare_benchmark_worker_profiles(appdata_sts2, workers) if appdata_sts2.exists() else [9001 + i for i in range(workers)]
 
-    results: list[dict] = []
-    try:
-        for idx, seed in enumerate(seeds, 1):
-            print(f"[{idx}/{len(seeds)}] Launching headless seed={seed} char={args.character} ...", flush=True)
+    uid_pool: queue.Queue[int] = queue.Queue()
+    for uid in worker_uids:
+        uid_pool.put(uid)
+
+    print(f"[Bench] Steam saves untouched (--force-steam=off). Backed up default profile: {backup_root is not None}")
+    print(f"[Bench] Running {len(seeds)} seed(s) with {workers} parallel worker(s) for {args.character} (A{args.ascension}) -> {run_dir}", flush=True)
+
+    print_lock = threading.Lock()
+    ordered_results: list[dict | None] = [None] * len(seeds)
+    completed_count = 0
+    batch_t0 = time.time()
+
+    def worker_task(idx: int, seed: str) -> tuple[int, dict]:
+        nonlocal completed_count
+        uid = uid_pool.get()
+        try:
+            with print_lock:
+                print(f"[START {idx+1}/{len(seeds)}] seed={seed} char={args.character} A{args.ascension} (worker={uid})", flush=True)
             rec = run_single_seed(
+                idx=idx,
                 game_exe=game_exe,
                 seed=seed,
                 character=args.character.upper(),
-                out_jsonl=out_jsonl,
+                ascension=args.ascension,
+                no_neow=args.no_neow,
+                worker_uid=uid,
                 log_dir=run_dir,
                 timeout_sec=args.timeout,
                 time_scale=args.timescale,
                 max_turns=args.max_turns,
             )
-            results.append(rec)
-            status = "WIN" if rec.get("victory") else rec.get("outcome", "?")
-            print(
-                f"    -> {status} | Act {rec.get('act_reached')} Floor {rec.get('floor_reached')} | "
-                f"CombatsWon={rec.get('combats_won')} HP-={rec.get('total_hp_lost')} | "
-                f"Killer={rec.get('killer_encounter_title') or rec.get('killer_encounter_id') or '-'} ({rec.get('wall_sec')}s)",
-                flush=True,
-            )
+            with print_lock:
+                completed_count += 1
+                status = "WIN" if rec.get("victory") else rec.get("outcome", "?")
+                print(
+                    f"[DONE  {completed_count}/{len(seeds)}] seed={seed} -> {status} | "
+                    f"Act {rec.get('act_reached')} Floor {rec.get('floor_reached')} | "
+                    f"CombatsWon={rec.get('combats_won')} HP-={rec.get('total_hp_lost')} | "
+                    f"Killer={rec.get('killer_encounter_title') or rec.get('killer_encounter_id') or '-'} ({rec.get('wall_sec')}s)",
+                    flush=True,
+                )
+            return idx, rec
+        finally:
+            uid_pool.put(uid)
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(worker_task, i, s) for i, s in enumerate(seeds)]
+            for fut in concurrent.futures.as_completed(futures):
+                idx, rec = fut.result()
+                ordered_results[idx] = rec
+
+        final_results = [r for r in ordered_results if r is not None]
+        with out_jsonl.open("w", encoding="utf-8") as f:
+            for r in final_results:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
     finally:
         if appdata_sts2.exists():
             restore_default_profile(appdata_sts2, backup_root)
             print("[Bench] Restored default profile cleanly.")
 
-    print_summary(results, out_jsonl)
+    batch_wall = round(time.time() - batch_t0, 2)
+    print_summary([r for r in ordered_results if r is not None], out_jsonl, batch_wall, workers)
     return 0
 
 

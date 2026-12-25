@@ -1,0 +1,193 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace Sts2Trainer.Core.Overworld;
+
+/// <summary>
+/// Context-aware Relic evaluator for Shop purchases, Boss/Ancient blessings, and Choose-A-Relic events.
+/// Evaluates permanent value, deck-specific synergy requirements (e.g. Chemical X requires X-cost cards),
+/// and downside risk (e.g. Velvet Choker in spam decks, Coffee Dripper at low HP/no sustain).
+/// </summary>
+public static class RelicEvaluator
+{
+    public static int ScoreRelic(
+        string relicId,
+        string title,
+        string rawOrCleanDescription,
+        IReadOnlyList<CardSnapshot> deck,
+        int actIndex,
+        int playerHp,
+        int playerMaxHp,
+        int postCombatHeal = 0)
+    {
+        string id = (relicId ?? string.Empty).ToUpperInvariant();
+        if (id.StartsWith("FAKE_", StringComparison.Ordinal))
+        {
+            return 0;
+        }
+
+        string desc = CardTextSemanticParser.StripFormatting(rawOrCleanDescription);
+        string lower = desc.ToLowerInvariant();
+        double hpRatio = playerMaxHp > 0 ? (double)playerHp / playerMaxHp : 1.0;
+
+        int xCostCards = deck.Count(c => c.CostsX);
+        int zeroCostCards = deck.Count(c => !c.CostsX && c.Cost == 0 && c.Category is not (CardCategory.Status or CardCategory.Curse));
+        int highCostCards = deck.Count(c => !c.CostsX && c.Cost >= 2);
+        int basicCards = deck.Count(c =>
+            c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase));
+        int attacks = deck.Count(c => c.Category == CardCategory.Attack);
+        int skills = deck.Count(c => c.Category == CardCategory.Skill);
+        int exhaustCards = deck.Count(c => c.Dynamics.HasFlag(CardDynamics.Exhaust) || c.ExhaustsSelectedHandCards > 0 || c.ExhaustsAllOtherHandCards);
+        int curses = deck.Count(c => c.Category == CardCategory.Curse);
+
+        // 1. Strict anti-brick & trap synergy checks (never waste gold on a dead or suicidal relic!)
+        if (id.Contains("BRIMSTONE") || (desc.Contains("所有敌人") && desc.Contains("也获得") && desc.Contains("力量")))
+        {
+            // Brimstone gives ALL ENEMIES +1 Strength EVERY TURN (fatal against multi-hit Bosses like Queen / Amalgam unless deck has hyper-burst)
+            int multiHitBursts = deck.Count(c => c.CostsX || c.Hits >= 3 || c.ExhaustsAllOtherHandCards);
+            return (multiHitBursts >= 2 && zeroCostCards >= 2) ? 76 : 32;
+        }
+
+        if (id.Contains("CHEMICAL_X") || desc.Contains("耗能为X") || lower.Contains("x-cost") || lower.Contains("cost x"))
+        {
+            if (xCostCards == 0) return 18;
+            return xCostCards >= 2 ? 93 : 84;
+        }
+
+        if (id.Contains("CHARONS_ASHES") || (desc.Contains("每当你消耗") && desc.Contains("伤害")))
+        {
+            return exhaustCards >= 3 ? 89 : (exhaustCards >= 1 ? 77 : 58);
+        }
+
+        if (id.Contains("DEAD_BRANCH"))
+        {
+            return exhaustCards >= 2 ? 98 : 88;
+        }
+
+        if (id.Contains("SNECKO_EYE") || desc.Contains("混乱"))
+        {
+            if (zeroCostCards >= 4 && highCostCards <= 2) return 42;
+            return highCostCards >= 4 ? 93 : 78;
+        }
+
+        if (id.Contains("RUNIC_PYRAMID") || (desc.Contains("不再丢弃") && desc.Contains("手牌")))
+        {
+            return 95;
+        }
+
+        if (id.Contains("PANDORAS_BOX") || (desc.Contains("变化所有") && desc.Contains("打击")))
+        {
+            return basicCards >= 6 ? 92 : (basicCards >= 4 ? 82 : 62);
+        }
+
+        if (id.Contains("ASTROLABE") || (desc.Contains("变化") && desc.Contains("3张") && desc.Contains("升级")))
+        {
+            return basicCards >= 3 ? 88 : 74;
+        }
+
+        double score = 72.0;
+
+        // 2. Per-turn Energy Boss/Ancient Relics (+1 [E] every turn)
+        bool grantsPerTurnEnergy =
+            (rawOrCleanDescription != null && (rawOrCleanDescription.Contains("energy_icon") || rawOrCleanDescription.Contains("[E]")) &&
+             (desc.Contains("回合开始") || desc.Contains("每个回合") || desc.Contains("每回合") || lower.Contains("start of each turn") || lower.Contains("each turn"))) ||
+            (desc.Contains("回合开始") && desc.Contains("获得") && desc.Contains("能量"));
+
+        if (grantsPerTurnEnergy)
+        {
+            score = 92.0;
+
+            // Price specific Boss/Ancient downsides honestly
+            if (id.Contains("BUSTED_CROWN") || desc.Contains("卡牌奖励") && (desc.Contains("少") || desc.Contains("减少")))
+            {
+                score -= actIndex == 0 ? 28.0 : 12.0; // Terrible end of Act 1 before deck is built
+            }
+            if (id.Contains("VELVET_CHOKER") || (desc.Contains("不能打出超过") && desc.Contains("6")))
+            {
+                if (zeroCostCards >= 3) score -= 32.0;
+                else score -= 8.0;
+            }
+            if (id.Contains("COFFEE_DRIPPER") || desc.Contains("无法在休息处休息") || lower.Contains("cannot rest"))
+            {
+                if (hpRatio < 0.50 && postCombatHeal < 6) score -= 28.0;
+                else if (postCombatHeal >= 6) score -= 4.0;
+                else score -= 12.0;
+            }
+            if (id.Contains("FUSION_HAMMER") || desc.Contains("无法在休息处锻造") || lower.Contains("cannot smith"))
+            {
+                score -= actIndex == 0 ? 14.0 : 6.0;
+            }
+            if (id.Contains("SOZU") || desc.Contains("无法获得药水") || lower.Contains("no longer obtain potions"))
+            {
+                score -= 11.0;
+            }
+            if (id.Contains("ECTOPLASM") || desc.Contains("无法获得金币") || lower.Contains("no longer gain gold"))
+            {
+                score -= 14.0;
+            }
+            if (id.Contains("PHILOSOPHERS_STONE") || (desc.Contains("所有敌人") && desc.Contains("力量")))
+            {
+                score -= 7.0;
+            }
+            if (id.Contains("CURSED_KEY") || (desc.Contains("宝箱") && desc.Contains("诅咒")))
+            {
+                score -= 6.0;
+            }
+            if (id.Contains("RUNIC_DOME") || desc.Contains("无法看到敌人的意图"))
+            {
+                score -= 35.0; // Extremely bad for exact-intent solver!
+            }
+        }
+        else
+        {
+            // 3. High-impact Combat / Scaling / Sustain / Draw Relics
+            if (id.Contains("PRESERVED_INSECT") || id.Contains("BAG_OF_PREPARATION") || id.Contains("GAMBLING_CHIP") ||
+                id.Contains("ANCHOR") || id.Contains("HORN_CLEAT") || id.Contains("CAPTAINS_WHEEL") ||
+                id.Contains("PAPER_PHROG") || id.Contains("PAPER_KRANE") || id.Contains("TOXIC_EGG") ||
+                id.Contains("MOLTEN_EGG") || id.Contains("FROZEN_EGG") || id.Contains("INCENSE_BURNER") ||
+                id.Contains("FOSSILIZED_HELIX") || id.Contains("TORII") || id.Contains("TUNGSTEN_ROD") ||
+                id.Contains("MEAT_ON_THE_BONE") || id.Contains("ICE_CREAM") || id.Contains("POCKETWATCH") ||
+                id.Contains("MUMMIFIED_HAND"))
+            {
+                score = 90.0;
+            }
+            else if (id.Contains("SHURIKEN") || id.Contains("KUNAI") || id.Contains("ORNAMENTAL_FAN"))
+            {
+                score = attacks >= 5 ? 88.0 : 75.0;
+            }
+            else if (id.Contains("LETTER_OPENER"))
+            {
+                score = skills >= 5 ? 83.0 : 68.0;
+            }
+            else if (id.Contains("ORICHALCUM") || id.Contains("THREAD_AND_NEEDLE") || id.Contains("ODDLY_SMOOTH_STONE") ||
+                     id.Contains("VAJRA") || id.Contains("LANTERN") || id.Contains("HAPPY_FLOWER") ||
+                     id.Contains("PEN_NIB") || id.Contains("NUNCHAKU") || id.Contains("RED_MASK") ||
+                     id.Contains("BAG_OF_MARBLES") || id.Contains("BLOOD_VIAL") || id.Contains("ETERNAL_FEATHER") ||
+                     id.Contains("ROYAL_PILLOW") || id.Contains("PANTAGRAPH") || id.Contains("WUPPY"))
+            {
+                score = 84.0;
+            }
+            else
+            {
+                // Semantic fallback on relic description
+                if (desc.Contains("抽") && desc.Contains("牌")) score += 8.0;
+                if (desc.Contains("格挡") || desc.Contains("覆甲") || desc.Contains("缓冲") || desc.Contains("无实体")) score += 7.0;
+                if (desc.Contains("力量") || desc.Contains("敏捷") || desc.Contains("易伤") || desc.Contains("虚弱")) score += 7.0;
+                if (desc.Contains("回复") || desc.Contains("恢复") || desc.Contains("最大生命"))
+                {
+                    score += hpRatio < 0.60 ? 9.0 : 4.0;
+                }
+                if (desc.Contains("升级")) score += 7.0;
+                if (desc.Contains("移除") || (desc.Contains("变化") && basicCards >= 3)) score += 8.0;
+                if (desc.Contains("诅咒") && !desc.Contains("移除") && !desc.Contains("免疫"))
+                {
+                    score -= curses > 0 ? 18.0 : 14.0;
+                }
+            }
+        }
+
+        return (int)Math.Clamp(Math.Round(score), 0, 99);
+    }
+}

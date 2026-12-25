@@ -17,6 +17,9 @@ public static class BenchmarkConfig
 {
     public static string? Seed { get; } = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_SEED")?.Trim();
     public static string CharacterId { get; } = ReadEnvOrDefault("STS2TRAINER_BENCH_CHAR", "IRONCLAD").ToUpperInvariant();
+    public static int AscensionLevel { get; } = ReadNonNegIntEnvOrDefault("STS2TRAINER_BENCH_ASCENSION", 0);
+    public static ulong WorkerPlayerId { get; } = ReadUlongEnvOrDefault("STS2TRAINER_BENCH_WORKER_UID", 0UL);
+    public static bool UnlockNeow { get; } = ReadEnvOrDefault("STS2TRAINER_BENCH_NO_NEOW", "0") != "1";
     public static string? OutputPath { get; } = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_OUT")?.Trim();
     public static string? LogFile { get; } = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_LOG")?.Trim();
     public static int MaxTurnsPerCombat { get; } = ReadIntEnvOrDefault("STS2TRAINER_BENCH_MAX_TURNS", 60);
@@ -73,12 +76,14 @@ public static class BenchmarkConfig
             int deckSize = player?.Deck.Cards.Count ?? 0;
             int relicsCount = player?.Relics.Count ?? 0;
             string actualChar = player?.Character.Id.Entry ?? CharacterId;
+            int actualAscension = rs?.AscensionLevel ?? AscensionLevel;
             double durationSec = Math.Round((DateTime.UtcNow - StartTimeUtc).TotalSeconds, 2);
 
             var payload = new
             {
                 seed = Seed,
                 character = actualChar,
+                ascension = actualAscension,
                 victory,
                 outcome,
                 act_reached = actReached,
@@ -129,6 +134,18 @@ public static class BenchmarkConfig
     {
         string? val = Environment.GetEnvironmentVariable(key)?.Trim();
         return int.TryParse(val, out int parsed) && parsed > 0 ? parsed : fallback;
+    }
+
+    private static int ReadNonNegIntEnvOrDefault(string key, int fallback)
+    {
+        string? val = Environment.GetEnvironmentVariable(key)?.Trim();
+        return int.TryParse(val, out int parsed) && parsed >= 0 ? parsed : fallback;
+    }
+
+    private static ulong ReadUlongEnvOrDefault(string key, ulong fallback)
+    {
+        string? val = Environment.GetEnvironmentVariable(key)?.Trim();
+        return ulong.TryParse(val, out ulong parsed) ? parsed : fallback;
     }
 
     private static float ReadFloatEnvOrDefault(string key, float fallback)

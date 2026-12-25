@@ -175,19 +175,37 @@ public static class RestSiteAnalyzer
 
     public static double ScoreCardForUpgrade(CardSnapshot c)
     {
-        double s = 10.0;
-        bool isBasicStrikeOrDefend = c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
-                                     c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase);
-        if (isBasicStrikeOrDefend) s -= 20.0;
-        if (c.Category == CardCategory.Power) s += 16.0;
-        if (c.Roles.HasFlag(CardRoles.Draw)) s += 14.0;
-        if (c.Roles.HasFlag(CardRoles.EnergyOrStars)) s += 15.0;
-        if (c.Roles.HasFlag(CardRoles.Vulnerable) || c.Roles.HasFlag(CardRoles.Weak) || c.Roles.HasFlag(CardRoles.StrengthDown)) s += 12.0;
-        if (c.Roles.HasFlag(CardRoles.AoE)) s += 11.0;
-        if (c.Roles.HasFlag(CardRoles.BuffScaling)) s += 10.0;
-        if (c.Roles.HasFlag(CardRoles.FrontloadDamage)) s += 6.0;
-        if (c.Roles.HasFlag(CardRoles.Block)) s += 5.0;
-        if (c.Cost >= 2) s += 4.0; // Upgrading 2+ cost cards often cuts cost or scales big numbers
+        if (c.IsUpgraded || c.Category is CardCategory.Status or CardCategory.Curse) return -100.0;
+
+        string id = c.Id.ToUpperInvariant();
+        bool isBasicStrikeOrDefend = id.StartsWith("STRIKE_", StringComparison.Ordinal) ||
+                                     id.StartsWith("DEFEND_", StringComparison.Ordinal);
+        if (isBasicStrikeOrDefend) return -15.0;
+        if (c.RandomAutoPlayTopDeckAndExhaust || id == "HAVOC") return -10.0;
+
+        double s = 15.0;
+
+        // Qualitative game-changing upgrades (cost reduction, AOE scaling, multi-turn debuff, targeted exhaust, +draw)
+        if (c.UpgradeCostDelta < 0) s += (-c.UpgradeCostDelta) * 22.0;
+        if (id is "UPPERCUT" or "WHIRLWIND" or "ARMAMENTS" or "POMMEL_STRIKE" or "DARK_EMBRACE" or "CORRUPTION" or "BARRICADE" or "TRUE_GRIT" or "BODY_SLAM" or "APOTHEOSIS")
+        {
+            s += 22.0;
+        }
+        else if (id is "BASH" or "FEEL_NO_PAIN" or "DEMON_FORM" or "INFLAME" or "OFFERING" or "CRIMSON_MANTLE" or "FLAME_BARRIER" or "SHRUG_IT_OFF" or "HEMOKINESIS" or "FIEND_FIRE" or "BATTLE_TRANCE" or "BURNING_PACT" or "DISMANTLE")
+        {
+            s += 14.0;
+        }
+
+        s += c.UpgradeDamageDelta * Math.Max(1, c.Hits) * 1.6;
+        s += c.UpgradeBlockDelta * 1.6;
+
+        if (c.Category == CardCategory.Power) s += 14.0;
+        if (c.Roles.HasFlag(CardRoles.Draw) && c.DrawAmount > 0) s += 11.0;
+        if (c.Roles.HasFlag(CardRoles.EnergyOrStars) && !c.RequiresExhaustThisTurnForEnergy) s += 12.0;
+        if (c.Roles.HasFlag(CardRoles.Vulnerable) || c.Roles.HasFlag(CardRoles.Weak) || c.Roles.HasFlag(CardRoles.StrengthDown)) s += 10.0;
+        if (c.Roles.HasFlag(CardRoles.AoE)) s += 9.0;
+        if (c.Roles.HasFlag(CardRoles.BuffScaling)) s += 7.0;
+        if (c.Cost >= 2) s += 3.0;
         return s;
     }
 }
