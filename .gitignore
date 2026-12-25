@@ -16,11 +16,12 @@ Thumbs.db
 workshop_tools/
 workshop_workspace/content/
 
-# Local runtime telemetry / personal settings
+# Local runtime telemetry / personal settings / benchmark logs
 *.jsonl
 settings.json
 layout.json
 catalog.json
+benchmark_runs/
 
 # Python caches
 __pycache__/

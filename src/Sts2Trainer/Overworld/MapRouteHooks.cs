@@ -54,7 +54,7 @@ public static class MapRouteHooks
         try
         {
             _activeMapRef = new WeakReference<NMapScreen>(__instance);
-            if (!ModSettingsStore.Instance.EnableOverworld)
+            if (Benchmark.BenchmarkConfig.IsEnabled || !ModSettingsStore.Instance.EnableOverworld)
             {
                 HideOverlay();
                 return;

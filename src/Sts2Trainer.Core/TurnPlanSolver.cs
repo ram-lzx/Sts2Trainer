@@ -1461,7 +1461,10 @@ public static class TurnPlanSolver
             }
         }
 
-        child.Steps.Add(new PlannedCardAction(card.Title, targetName));
+        int origEnemyIndex = targetEnemyIndex >= 0 && targetEnemyIndex < child.Enemies.Length
+            ? child.Enemies[targetEnemyIndex].Index
+            : -1;
+        child.Steps.Add(new PlannedCardAction(card.Title, targetName, card.Id, origEnemyIndex, card.IsUpgraded));
         return child;
     }
 

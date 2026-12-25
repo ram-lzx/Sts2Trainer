@@ -306,7 +306,10 @@ public sealed record DefenseOutcome(
 
 public sealed record PlannedCardAction(
     string CardTitle,
-    string? TargetEnemyName);
+    string? TargetEnemyName,
+    string CardId = "",
+    int TargetEnemyIndex = -1,
+    bool IsUpgraded = false);
 
 public sealed record TurnPlanOption(
     string Tag,

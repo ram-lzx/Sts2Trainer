@@ -333,6 +333,7 @@ public sealed class TrainerCoordinator
         try
         {
             _activeCombatState = combatState;
+            if (Benchmark.BenchmarkConfig.IsEnabled) return;
             if (_undo.IsUndoing) return;
             RefreshHud(combatState);
         }
@@ -424,7 +425,7 @@ public sealed class TrainerCoordinator
     {
         DetachCombatHud();
 
-        if (!ModSettingsStore.Instance.EnableCombat)
+        if (Benchmark.BenchmarkConfig.IsEnabled || !ModSettingsStore.Instance.EnableCombat)
         {
             return;
         }
@@ -463,6 +464,7 @@ public sealed class TrainerCoordinator
     {
         try
         {
+            if (Benchmark.BenchmarkConfig.IsEnabled) return;
             if (_undo.IsUndoing) return;
             if (_subscribedPcs == null || _activeCombatState == null) return;
             if (_subscribedPcs.Phase != PlayerTurnPhase.Play) return;

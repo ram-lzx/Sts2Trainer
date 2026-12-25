@@ -54,7 +54,7 @@ public static class RestSiteHooks
         try
         {
             _activeRoomRef = new WeakReference<NRestSiteRoom>(__instance);
-            if (!ModSettingsStore.Instance.EnableOverworld)
+            if (Benchmark.BenchmarkConfig.IsEnabled || !ModSettingsStore.Instance.EnableOverworld)
             {
                 HideOverlay();
                 return;

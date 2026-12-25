@@ -1111,89 +1111,94 @@ public static class StateReader
         {
             foreach (PotionModel p in player.Potions)
             {
-                string title;
-                try { title = p.Title.GetFormattedText(); } catch { title = p.Id.Entry; }
-                string desc;
-                try { desc = CardTextSemanticParser.StripFormatting(p.DynamicDescription.GetFormattedText()); } catch { desc = string.Empty; }
-
-                int dmg = 0, blk = 0, heal = 0, draw = 0, energy = 0, str = 0, dex = 0, vuln = 0, weak = 0;
-                int strDown = 0, dmgRedPct = 0;
-                bool isAoE = p.TargetType == TargetType.AllEnemies || desc.Contains("所有敌人") || desc.ToLowerInvariant().Contains("all enemies");
-                bool intangOrBuf = desc.Contains("无实体") || desc.Contains("缓冲") || desc.ToLowerInvariant().Contains("intangible") || desc.ToLowerInvariant().Contains("buffer");
-                bool isEnemyStrengthDebuff = p.TargetType is TargetType.AllEnemies or TargetType.AnyEnemy ||
-                                             p.Id.Entry.Contains("SHACKLING", StringComparison.OrdinalIgnoreCase) ||
-                                             desc.Contains("失去") || desc.Contains("loses", StringComparison.OrdinalIgnoreCase);
-
-                try
-                {
-                    foreach (DynamicVar dv in p.DynamicVars.Values)
-                    {
-                        int v = (int)Math.Floor(dv.BaseValue);
-                        switch (dv)
-                        {
-                            case DamageVar: dmg = Math.Max(dmg, v); break;
-                            case BlockVar: blk = Math.Max(blk, v); break;
-                            case HealVar: heal = Math.Max(heal, v); break;
-                            case CardsVar: draw = Math.Max(draw, v); break;
-                            case EnergyVar: energy = Math.Max(energy, v); break;
-                            case PowerVar<StrengthPower>:
-                                if (isEnemyStrengthDebuff || v < 0)
-                                    strDown = Math.Max(strDown, Math.Abs(v));
-                                else
-                                    str = Math.Max(str, v);
-                                break;
-                            case PowerVar<DexterityPower>: dex = Math.Max(dex, v); break;
-                            case PowerVar<VulnerablePower>: vuln = Math.Max(vuln, v); break;
-                            case PowerVar<WeakPower>: weak = Math.Max(weak, v); break;
-                            default:
-                                if (string.Equals(dv.Name, "DamageDecrease", StringComparison.OrdinalIgnoreCase) && v > 0)
-                                {
-                                    dmgRedPct = Math.Max(dmgRedPct, v);
-                                }
-                                break;
-                        }
-                    }
-                }
-                catch { }
-
-                if (strDown == 0 && isEnemyStrengthDebuff)
-                {
-                    int parsedDown = CardTextSemanticParser.Parse(desc).EstimatedStrengthDown;
-                    if (parsedDown > 0) strDown = parsedDown;
-                }
-                if (dmgRedPct == 0 && p.Id.Entry.Contains("BEETLE_JUICE", StringComparison.OrdinalIgnoreCase))
-                {
-                    dmgRedPct = 30;
-                }
-
-                bool activeUsable = p.Usage is PotionUsage.CombatOnly or PotionUsage.AnyTime;
-                bool isAuto = p.Usage == PotionUsage.Automatic;
-
-                list.Add(new PotionSnapshot(
-                    Id: p.Id.Entry,
-                    Title: title,
-                    DescriptionText: desc,
-                    IsActiveUsable: activeUsable,
-                    IsAutomatic: isAuto,
-                    IsAoE: isAoE,
-                    Damage: dmg,
-                    Block: blk,
-                    Heal: heal,
-                    Draw: draw,
-                    Energy: energy,
-                    Strength: str,
-                    Dexterity: dex,
-                    Vulnerable: vuln,
-                    Weak: weak,
-                    GrantsIntangibleOrBuffer: intangOrBuf,
-                    Rarity: p.Rarity.ToString(),
-                    StrengthDown: strDown,
-                    DamageReductionPercent: dmgRedPct));
+                list.Add(ToPotionSnapshot(p));
             }
         }
         catch { }
 
         return list;
+    }
+
+    public static PotionSnapshot ToPotionSnapshot(PotionModel p)
+    {
+        string title;
+        try { title = p.Title.GetFormattedText(); } catch { title = p.Id.Entry; }
+        string desc;
+        try { desc = CardTextSemanticParser.StripFormatting(p.DynamicDescription.GetFormattedText()); } catch { desc = string.Empty; }
+
+        int dmg = 0, blk = 0, heal = 0, draw = 0, energy = 0, str = 0, dex = 0, vuln = 0, weak = 0;
+        int strDown = 0, dmgRedPct = 0;
+        bool isAoE = p.TargetType == TargetType.AllEnemies || desc.Contains("所有敌人") || desc.ToLowerInvariant().Contains("all enemies");
+        bool intangOrBuf = desc.Contains("无实体") || desc.Contains("缓冲") || desc.ToLowerInvariant().Contains("intangible") || desc.ToLowerInvariant().Contains("buffer");
+        bool isEnemyStrengthDebuff = p.TargetType is TargetType.AllEnemies or TargetType.AnyEnemy ||
+                                     p.Id.Entry.Contains("SHACKLING", StringComparison.OrdinalIgnoreCase) ||
+                                     desc.Contains("失去") || desc.Contains("loses", StringComparison.OrdinalIgnoreCase);
+
+        try
+        {
+            foreach (DynamicVar dv in p.DynamicVars.Values)
+            {
+                int v = (int)Math.Floor(dv.BaseValue);
+                switch (dv)
+                {
+                    case DamageVar: dmg = Math.Max(dmg, v); break;
+                    case BlockVar: blk = Math.Max(blk, v); break;
+                    case HealVar: heal = Math.Max(heal, v); break;
+                    case CardsVar: draw = Math.Max(draw, v); break;
+                    case EnergyVar: energy = Math.Max(energy, v); break;
+                    case PowerVar<StrengthPower>:
+                        if (isEnemyStrengthDebuff || v < 0)
+                            strDown = Math.Max(strDown, Math.Abs(v));
+                        else
+                            str = Math.Max(str, v);
+                        break;
+                    case PowerVar<DexterityPower>: dex = Math.Max(dex, v); break;
+                    case PowerVar<VulnerablePower>: vuln = Math.Max(vuln, v); break;
+                    case PowerVar<WeakPower>: weak = Math.Max(weak, v); break;
+                    default:
+                        if (string.Equals(dv.Name, "DamageDecrease", StringComparison.OrdinalIgnoreCase) && v > 0)
+                        {
+                            dmgRedPct = Math.Max(dmgRedPct, v);
+                        }
+                        break;
+                }
+            }
+        }
+        catch { }
+
+        if (strDown == 0 && isEnemyStrengthDebuff)
+        {
+            int parsedDown = CardTextSemanticParser.Parse(desc).EstimatedStrengthDown;
+            if (parsedDown > 0) strDown = parsedDown;
+        }
+        if (dmgRedPct == 0 && p.Id.Entry.Contains("BEETLE_JUICE", StringComparison.OrdinalIgnoreCase))
+        {
+            dmgRedPct = 30;
+        }
+
+        bool activeUsable = p.Usage is PotionUsage.CombatOnly or PotionUsage.AnyTime;
+        bool isAuto = p.Usage == PotionUsage.Automatic;
+
+        return new PotionSnapshot(
+            Id: p.Id.Entry,
+            Title: title,
+            DescriptionText: desc,
+            IsActiveUsable: activeUsable,
+            IsAutomatic: isAuto,
+            IsAoE: isAoE,
+            Damage: dmg,
+            Block: blk,
+            Heal: heal,
+            Draw: draw,
+            Energy: energy,
+            Strength: str,
+            Dexterity: dex,
+            Vulnerable: vuln,
+            Weak: weak,
+            GrantsIntangibleOrBuffer: intangOrBuf,
+            Rarity: p.Rarity.ToString(),
+            StrengthDown: strDown,
+            DamageReductionPercent: dmgRedPct);
     }
 
     private static PlayerDefensePowers ReadPlayerPowers(Creature c, PlayerCombatState pcs)

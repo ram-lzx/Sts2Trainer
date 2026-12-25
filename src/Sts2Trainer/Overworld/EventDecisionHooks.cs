@@ -80,7 +80,7 @@ public static class EventDecisionHooks
         try
         {
             _activeRoomRef = new WeakReference<NEventRoom>(__instance);
-            if (!ModSettingsStore.Instance.EnableOverworld || _activeEvent == null)
+            if (Benchmark.BenchmarkConfig.IsEnabled || !ModSettingsStore.Instance.EnableOverworld || _activeEvent == null)
             {
                 HideOverlay();
                 return;
@@ -107,7 +107,7 @@ public static class EventDecisionHooks
     {
         try
         {
-            if (!ModSettingsStore.Instance.EnableOverworld)
+            if (Benchmark.BenchmarkConfig.IsEnabled || !ModSettingsStore.Instance.EnableOverworld)
             {
                 HideOverlay();
                 return;

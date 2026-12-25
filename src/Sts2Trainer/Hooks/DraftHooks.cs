@@ -65,7 +65,7 @@ public static class DraftHooks
             _currentOfferedCards = options.Select(o => StateReader.ToCardSnapshot(o.Card)).ToList();
             _lastFocusedCardId = _currentOfferedCards.FirstOrDefault()?.Id;
 
-            if (!ModSettingsStore.Instance.EnableDraft)
+            if (Benchmark.BenchmarkConfig.IsEnabled || !ModSettingsStore.Instance.EnableDraft)
             {
                 CancelAi();
                 _activeOverlay?.Dispose();

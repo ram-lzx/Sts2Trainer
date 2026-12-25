@@ -1,0 +1,1095 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using Godot;
+using HarmonyLib;
+using MegaCrit.Sts2.Core.AutoSlay;
+using MegaCrit.Sts2.Core.AutoSlay.Handlers.Rooms;
+using MegaCrit.Sts2.Core.AutoSlay.Handlers.Screens;
+using MegaCrit.Sts2.Core.AutoSlay.Helpers;
+using MegaCrit.Sts2.Core.AutoSlay.Navigation;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.Logging;
+using MegaCrit.Sts2.Core.Map;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Cards;
+using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.Events;
+using MegaCrit.Sts2.Core.Nodes.Events.Custom;
+using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.RestSite;
+using MegaCrit.Sts2.Core.Nodes.Rewards;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
+using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
+using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
+using MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen;
+using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
+using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
+using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
+using MegaCrit.Sts2.Core.Random;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves;
+using MegaCrit.Sts2.Core.Settings;
+using Sts2Trainer.Core;
+using Sts2Trainer.Core.Overworld;
+using Sts2Trainer.State;
+
+namespace Sts2Trainer.Benchmark;
+
+/// <summary>
+/// Harmony takeover of Mega Crit's built-in AutoSlayer for headless seeded benchmarking.
+/// EVERY patch early-exits immediately when !BenchmarkConfig.IsEnabled (zero impact on normal gameplay).
+/// </summary>
+[HarmonyPatch]
+public static class BenchmarkHooks
+{
+    private static readonly FieldInfo? ShopDrainField = AccessTools.Field(typeof(ShopRoomHandler), "_drainOverlayScreensUntil");
+    private static readonly MethodInfo? AutoSlayerQuitMethod = AccessTools.Method(typeof(AutoSlayer), "QuitGame");
+    private static readonly HashSet<ulong> AttemptedRewardButtonIds = new();
+
+    // -------------------------------------------------------------------------
+    // 1. Headless Bootstrapping (skip intro logo, skip popups, launch AutoSlayer)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(NGame), nameof(NGame.IsReleaseGame))]
+    [HarmonyPrefix]
+    public static bool BeforeIsReleaseGame(ref bool __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = false;
+        return false;
+    }
+
+    [HarmonyPatch(typeof(NGame), "CheckShowModdedSaveFilePopup")]
+    [HarmonyPrefix]
+    public static bool BeforeCheckShowModdedSaveFilePopup()
+    {
+        return !BenchmarkConfig.IsEnabled;
+    }
+
+    [HarmonyPatch(typeof(NGame), "LaunchMainMenu")]
+    [HarmonyPrefix]
+    public static void BeforeLaunchMainMenu(ref bool skipLogo)
+    {
+        if (BenchmarkConfig.IsEnabled)
+        {
+            skipLogo = true;
+        }
+    }
+
+    [HarmonyPatch(typeof(AutoSlayer), nameof(AutoSlayer.Start))]
+    [HarmonyPrefix]
+    public static bool BeforeAutoSlayerStart()
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        if (AutoSlayer.IsActive || BenchmarkConfig.AutoSlayLaunched)
+        {
+            Log.Info("[Sts2Trainer.Bench] Skipping duplicate AutoSlayer.Start call.");
+            return false;
+        }
+        BenchmarkConfig.AutoSlayLaunched = true;
+        BenchmarkConfig.ResetRunStats();
+        ApplyInstantSpeed();
+        return true;
+    }
+
+    [HarmonyPatch(typeof(NMainMenu), nameof(NMainMenu._Ready))]
+    [HarmonyPostfix]
+    public static void AfterMainMenuReady()
+    {
+        if (!BenchmarkConfig.IsEnabled || BenchmarkConfig.AutoSlayLaunched || AutoSlayer.IsActive)
+        {
+            return;
+        }
+
+        Log.Info($"[Sts2Trainer.Bench] Launching AutoSlayer from NMainMenu: seed={BenchmarkConfig.Seed}, char={BenchmarkConfig.CharacterId}");
+        var slayer = new AutoSlayer();
+        slayer.Start(BenchmarkConfig.Seed!, null, BenchmarkConfig.LogFile, showPopups: false);
+    }
+
+    private static void ApplyInstantSpeed()
+    {
+        try
+        {
+            if (SaveManager.Instance?.PrefsSave != null)
+            {
+                SaveManager.Instance.PrefsSave.FastMode = FastModeType.Instant;
+            }
+            Engine.TimeScale = BenchmarkConfig.TimeScale;
+        }
+        catch { }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Deterministic Character Selection (replaces ModeScreen.SelectRandomCharacterAsync)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch("MegaCrit.Sts2.Core.AutoSlay.Launchers.ModeScreen", "SelectRandomCharacterAsync")]
+    [HarmonyPrefix]
+    public static bool BeforeSelectRandomCharacter(Control screen, Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = SelectConfiguredCharacterAsync(screen, ct);
+        return false;
+    }
+
+    private static async Task SelectConfiguredCharacterAsync(Control screen, CancellationToken ct)
+    {
+        ApplyInstantSpeed();
+        Node container = screen.GetNode("CharSelectButtons/ButtonContainer");
+        List<NCharacterSelectButton> all = UiHelper.FindAll<NCharacterSelectButton>(container);
+        foreach (NCharacterSelectButton b in all)
+        {
+            b.UnlockIfPossible();
+        }
+
+        List<NCharacterSelectButton> unlocked = all.Where(b => !b.IsLocked && b.Visible).ToList();
+        string targetChar = BenchmarkConfig.CharacterId;
+        NCharacterSelectButton? chosen = unlocked.FirstOrDefault(b =>
+            string.Equals(b.Character.Id.Entry, targetChar, StringComparison.OrdinalIgnoreCase) ||
+            b.Character.Id.Entry.Contains(targetChar, StringComparison.OrdinalIgnoreCase));
+
+        chosen ??= unlocked.First();
+        AutoSlayLog.Action($"[Bench] Selecting configured character: {chosen.Character.Id} (requested={targetChar})");
+        chosen.Select();
+        await Task.Delay(50, ct);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Zero-Cheat Combat Takeover (Normal/Elite/Boss + Event Combats)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(CombatRoomHandler), "PlayCombatAsync")]
+    [HarmonyPrefix]
+    public static bool BeforeCombatRoomPlayCombat(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        ApplyInstantSpeed();
+        __result = BenchmarkCombatDriver.RunRealCombatAsync(ct);
+        return false;
+    }
+
+    [HarmonyPatch(typeof(EventRoomHandler), "HandleEventCombat")]
+    [HarmonyPrefix]
+    public static bool BeforeEventRoomCombat(CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        ApplyInstantSpeed();
+        __result = BenchmarkCombatDriver.RunRealCombatAsync(ct);
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Clean Death & Victory Capture (prevents WaitForRewardsScreen timeout on death!)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(AutoSlayer), "WaitForRewardsScreenAsync")]
+    [HarmonyPrefix]
+    public static bool BeforeWaitForRewardsScreen(RunState runState, RunPosition position, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = WaitForRewardsOrDeathAsync(runState, position, ct);
+        return false;
+    }
+
+    private static async Task WaitForRewardsOrDeathAsync(RunState runState, RunPosition position, CancellationToken ct)
+    {
+        Player? player = LocalContext.GetMe(runState) ?? runState.Players.FirstOrDefault();
+
+        await WaitHelper.Until(() =>
+            NOverlayStack.Instance?.Peek() is NRewardsScreen ||
+            NOverlayStack.Instance?.Peek() is NGameOverScreen ||
+            RunPosition.HasLeft(runState, position) ||
+            (player?.Creature.IsDead ?? false) ||
+            runState.IsGameOver,
+            ct,
+            TimeSpan.FromSeconds(10),
+            "Neither rewards screen nor game over appeared after combat");
+
+        bool died = (player?.Creature.IsDead ?? false) ||
+                    runState.IsGameOver ||
+                    NOverlayStack.Instance?.Peek() is NGameOverScreen;
+
+        if (died)
+        {
+            BenchmarkConfig.WriteRunResult(runState, victory: false, outcome: "defeat");
+            AutoSlayLog.Action("[Bench] Defeat confirmed, exiting cleanly with code 0");
+            await Task.Delay(100, ct);
+            AutoSlayerQuitMethod?.Invoke(null, new object[] { 0 });
+            // Wait briefly until process quits so AutoSlayer does not advance past this line
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+        }
+    }
+
+    [HarmonyPatch(typeof(AutoSlayer), "LogRunSummary")]
+    [HarmonyPrefix]
+    public static void BeforeLogRunSummary(RunState runState, string outcome)
+    {
+        if (!BenchmarkConfig.IsEnabled) return;
+        bool victory = string.Equals(outcome, "victory", StringComparison.OrdinalIgnoreCase);
+        BenchmarkConfig.WriteRunResult(runState, victory: victory, outcome: outcome);
+    }
+
+    [HarmonyPatch(typeof(AutoSlayer), "QuitGame")]
+    [HarmonyPrefix]
+    public static void BeforeQuitGame(ref int exitCode)
+    {
+        if (!BenchmarkConfig.IsEnabled) return;
+        if (!BenchmarkConfig.ResultWritten)
+        {
+            RunState? rs = RunManager.Instance.DebugOnlyGetState();
+            Player? player = rs != null ? (LocalContext.GetMe(rs) ?? rs.Players.FirstOrDefault()) : null;
+            bool died = (player?.Creature.IsDead ?? false) || (rs?.IsGameOver ?? false);
+            string outcome = died ? "defeat" : (exitCode == 0 ? "completed" : "error");
+            BenchmarkConfig.WriteRunResult(rs, victory: false, outcome: outcome, errorNote: exitCode != 0 ? $"exitCode={exitCode}" : null);
+            if (died)
+            {
+                exitCode = 0;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Rewards & Card Reward Selection (DraftSynergyRanker, including SKIP!)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(RewardsScreenHandler), nameof(RewardsScreenHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeRewardsScreenHandle(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = HandleSmartRewardsScreenAsync(ct);
+        return false;
+    }
+
+    private static async Task HandleSmartRewardsScreenAsync(CancellationToken ct)
+    {
+        AutoSlayLog.EnterScreen("NRewardsScreen");
+        NRewardsScreen screen = AutoSlayer.GetCurrentScreen<NRewardsScreen>();
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            RunState? rs = RunManager.Instance.DebugOnlyGetState();
+            bool hasPotionSlots = (rs != null ? LocalContext.GetMe(rs) : null)?.HasOpenPotionSlots ?? false;
+
+            NRewardButton? nextBtn = UiHelper.FindAll<NRewardButton>(screen).FirstOrDefault(b =>
+                b.IsEnabled &&
+                !AttemptedRewardButtonIds.Contains(b.GetInstanceId()) &&
+                (!(b.Reward is PotionReward) || hasPotionSlots));
+
+            if (nextBtn == null)
+            {
+                break;
+            }
+
+            AttemptedRewardButtonIds.Add(nextBtn.GetInstanceId());
+            AutoSlayLog.Action("[Bench] Clicking reward button: " + (nextBtn.Reward?.GetType().Name ?? "unknown"));
+            await UiHelper.Click(nextBtn);
+            await Task.Delay(120, ct);
+
+            IOverlayScreen? topOverlay = NOverlayStack.Instance?.Peek();
+            if (topOverlay != null && topOverlay != screen)
+            {
+                AutoSlayLog.ExitScreen("NRewardsScreen");
+                return;
+            }
+        }
+
+        NProceedButton? proceedBtn = UiHelper.FindFirst<NProceedButton>(screen);
+        if (proceedBtn != null)
+        {
+            AutoSlayLog.Action("[Bench] Clicking rewards proceed");
+            await UiHelper.Click(proceedBtn);
+            await WaitHelper.Until(() =>
+                !GodotObject.IsInstanceValid(screen) ||
+                NOverlayStack.Instance?.Peek() != screen ||
+                (NMapScreen.Instance?.IsOpen ?? false),
+                ct, TimeSpan.FromSeconds(10), "Rewards screen did not close after proceed");
+        }
+
+        AutoSlayLog.ExitScreen("NRewardsScreen");
+    }
+
+    [HarmonyPatch(typeof(CardRewardScreenHandler), nameof(CardRewardScreenHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeCardRewardHandle(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = HandleSmartCardRewardAsync(ct);
+        return false;
+    }
+
+    private static async Task HandleSmartCardRewardAsync(CancellationToken ct)
+    {
+        AutoSlayLog.EnterScreen("NCardRewardSelectionScreen");
+        NCardRewardSelectionScreen screen = AutoSlayer.GetCurrentScreen<NCardRewardSelectionScreen>();
+        await Task.Delay(250, ct);
+
+        List<NCardHolder> holders = UiHelper.FindAll<NCardHolder>(screen)
+            .Where(h => h.CardModel != null)
+            .ToList();
+        if (holders.Count == 0)
+        {
+            AutoSlayLog.Warn("[Bench] No card holders found in card reward screen");
+            return;
+        }
+
+        Player? player = StateReader.GetLocalPlayer();
+        RunState? rs = player?.RunState as RunState;
+        List<CardSnapshot> offered = holders.Select(h => StateReader.ToCardSnapshot(h.CardModel!)).ToList();
+
+        NCardHolder? chosenHolder = null;
+        bool wantSkip = false;
+
+        if (player != null)
+        {
+            int actIndex = rs?.CurrentActIndex ?? 0;
+            IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
+            int postCombatHeal = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player));
+            DraftRecommendationSummary eval = DraftSynergyRanker.EvaluateAll(
+                currentDeck: deck,
+                offeredCards: offered,
+                actIndex: actIndex,
+                playerHp: player.Creature.CurrentHp,
+                playerMaxHp: player.Creature.MaxHp,
+                postCombatHeal: postCombatHeal);
+
+            var top = eval.RankedOptions.FirstOrDefault();
+            if (top != null && top.IsSkip)
+            {
+                wantSkip = true;
+            }
+            else if (top != null)
+            {
+                chosenHolder = holders.FirstOrDefault(h =>
+                    string.Equals(h.CardModel!.Id.Entry, top.CardId, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
+        if (wantSkip)
+        {
+            List<NCardRewardAlternativeButton> altBtns = UiHelper.FindAll<NCardRewardAlternativeButton>(screen);
+            NCardRewardAlternativeButton? skipBtn = altBtns.LastOrDefault(b => b.Visible && b.IsEnabled);
+            if (skipBtn != null)
+            {
+                AutoSlayLog.Action("[Bench] DraftSynergyRanker chose SKIP");
+                await UiHelper.Click(skipBtn);
+                await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "Card reward screen did not close after skip");
+                AutoSlayLog.ExitScreen("NCardRewardSelectionScreen");
+                return;
+            }
+            // No skip button available on this screen; fall back to highest-scored non-skip card
+            if (player != null)
+            {
+                DraftRecommendationSummary eval = DraftSynergyRanker.EvaluateAll(
+                    StateReader.ReadPile(player.Deck), offered, rs?.CurrentActIndex ?? 0,
+                    player.Creature.CurrentHp, player.Creature.MaxHp,
+                    StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player)));
+                var bestCard = eval.RankedOptions.FirstOrDefault(r => !r.IsSkip);
+                if (bestCard != null)
+                {
+                    chosenHolder = holders.FirstOrDefault(h =>
+                        string.Equals(h.CardModel!.Id.Entry, bestCard.CardId, StringComparison.OrdinalIgnoreCase));
+                }
+            }
+        }
+
+        chosenHolder ??= holders[0];
+        AutoSlayLog.Action($"[Bench] DraftSynergyRanker picked {chosenHolder.CardModel?.Id.Entry}");
+        chosenHolder.EmitSignal(NCardHolder.SignalName.Pressed, chosenHolder);
+        await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "Card reward screen did not close after selection");
+        AutoSlayLog.ExitScreen("NCardRewardSelectionScreen");
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Map Route Selection (RouteAnalyzer)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(MapScreenHandler), "SelectNextRoom")]
+    [HarmonyPrefix]
+    public static bool BeforeSelectNextRoom(NMapScreen mapScreen, ref NMapPoint? __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        ApplyInstantSpeed();
+
+        try
+        {
+            List<NMapPoint> allPoints = UiHelper.FindAll<NMapPoint>(mapScreen);
+            List<NMapPoint> travelable = allPoints.Where(mp => mp.IsEnabled && mp.Point != null).ToList();
+            if (travelable.Count == 0)
+            {
+                __result = null;
+                return false;
+            }
+            if (travelable.Count == 1)
+            {
+                __result = travelable[0];
+                return false;
+            }
+
+            RunState? rs = RunManager.Instance.DebugOnlyGetState();
+            Player? player = StateReader.GetLocalPlayer();
+            if (rs == null || player == null || rs.Map is NullActMap)
+            {
+                __result = travelable[0];
+                return false;
+            }
+
+            int currentRow = rs.VisitedMapCoords.Count == 0 ? -1 : rs.VisitedMapCoords[^1].row;
+            var nodes = new List<MapNodeSnapshot>();
+            foreach (MapPoint pt in rs.Map.GetAllMapPoints())
+            {
+                var children = pt.Children.Select(c => (c.coord.col, c.coord.row)).ToList();
+                nodes.Add(new MapNodeSnapshot(pt.coord.col, pt.coord.row, MapKind(pt.PointType), children));
+            }
+
+            var nextCoords = travelable
+                .Select(p => (p.Point.coord.col, p.Point.coord.row))
+                .Distinct()
+                .OrderBy(c => c.col)
+                .ToList();
+
+            RouteAnalysisSummary summary = RouteAnalyzer.Analyze(
+                allNodes: nodes,
+                nextCandidates: nextCoords,
+                actIndex: rs.CurrentActIndex,
+                currentRow: currentRow,
+                playerHp: player.Creature.CurrentHp,
+                playerMaxHp: player.Creature.MaxHp,
+                gold: player.Gold);
+
+            RouteBranchRecommendation? best = summary.Branches.FirstOrDefault();
+            if (best != null)
+            {
+                NMapPoint? targetUi = travelable.FirstOrDefault(mp =>
+                    mp.Point.coord.col == best.NextCol && mp.Point.coord.row == best.NextRow);
+                if (targetUi != null)
+                {
+                    AutoSlayLog.Info($"[Bench] RouteAnalyzer chose ({best.NextCol},{best.NextRow}) [{best.NextKind}] score={best.Score}");
+                    __result = targetUi;
+                    return false;
+                }
+            }
+
+            __result = travelable[0];
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[Sts2Trainer.Bench] SelectNextRoom fallback: {ex.Message}");
+        }
+
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Rest Site Selection (RestSiteAnalyzer + Wuppy + MapLookahead)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(RestSiteRoomHandler), nameof(RestSiteRoomHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeRestSiteHandle(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = HandleSmartRestSiteAsync(ct);
+        return false;
+    }
+
+    private static async Task HandleSmartRestSiteAsync(CancellationToken ct)
+    {
+        AutoSlayLog.Action("[Bench] Waiting for rest site room");
+        Node root = ((SceneTree)Engine.GetMainLoop()).Root;
+        NRestSiteRoom room = await WaitHelper.ForNode<NRestSiteRoom>(root, "/root/Game/RootSceneContainer/Run/RoomContainer/RestSiteRoom", ct);
+        List<NRestSiteButton> buttons = UiHelper.FindAll<NRestSiteButton>(room)
+            .Where(b => b.Option.IsEnabled)
+            .ToList();
+        if (buttons.Count == 0)
+        {
+            AutoSlayLog.Warn("[Bench] No clickable rest site buttons found");
+            return;
+        }
+
+        NRestSiteButton chosen = buttons[0];
+        Player? player = StateReader.GetLocalPlayer();
+        RunState? rs = player?.RunState as RunState;
+        if (player != null && rs != null)
+        {
+            var optSnaps = buttons.Select(b => new RestSiteOptionSnapshot(
+                b.Option.OptionId,
+                SafeLoc(() => b.Option.Title.GetFormattedText(), b.Option.OptionId),
+                SafeLoc(() => b.Option.Description.GetFormattedText(), ""),
+                b.Option.IsEnabled)).ToList();
+
+            var upgradable = player.Deck.Cards
+                .Where(c => c.IsUpgradable)
+                .Select(c => StateReader.ToCardSnapshot(c))
+                .ToList();
+
+            bool bossSoon = rs.CurrentMapPoint != null && rs.CurrentMapPoint.coord.row >= 12;
+            MapLookaheadSnapshot? mapLookahead = StateReader.ReadMapLookahead(rs);
+            bool hasWuppy = StateReader.TryReadWuppyRelicHp(player, out int wuppyHp, out int wuppyMaxHp, out string wuppyTitle);
+
+            RestSiteAnalysisSummary summary = RestSiteAnalyzer.Analyze(
+                options: optSnaps,
+                upgradableCards: upgradable,
+                playerHp: player.Creature.CurrentHp,
+                playerMaxHp: player.Creature.MaxHp,
+                actIndex: rs.CurrentActIndex,
+                bossSoon: bossSoon,
+                petHp: hasWuppy ? wuppyHp : -1,
+                petMaxHp: hasWuppy ? wuppyMaxHp : 0,
+                petName: wuppyTitle,
+                mapLookahead: mapLookahead);
+
+            RestSiteOptionEvaluation? top = summary.RankedOptions.FirstOrDefault();
+            if (top != null)
+            {
+                NRestSiteButton? match = buttons.FirstOrDefault(b =>
+                    string.Equals(b.Option.OptionId, top.OptionId, StringComparison.OrdinalIgnoreCase));
+                if (match != null) chosen = match;
+            }
+        }
+
+        AutoSlayLog.Action($"[Bench] RestSiteAnalyzer selected {chosen.Option.OptionId}");
+        await UiHelper.Click(chosen);
+
+        NProceedButton proceedButton = room.ProceedButton;
+        await WaitHelper.Until(() =>
+            proceedButton.IsEnabled || (NOverlayStack.Instance != null && NOverlayStack.Instance.ScreenCount > 0),
+            ct, TimeSpan.FromSeconds(10), "Rest site option did not respond");
+
+        if (NOverlayStack.Instance != null && NOverlayStack.Instance.ScreenCount > 0)
+        {
+            return;
+        }
+
+        await UiHelper.Click(proceedButton);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Deck Upgrade & Deck Card Removal/Transform (ScoreCardForUpgrade / ScoreCardForRemoval)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(DeckUpgradeScreenHandler), nameof(DeckUpgradeScreenHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeDeckUpgradeHandle(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = HandleSmartDeckUpgradeAsync(ct);
+        return false;
+    }
+
+    private static async Task HandleSmartDeckUpgradeAsync(CancellationToken ct)
+    {
+        AutoSlayLog.EnterScreen("NDeckUpgradeSelectScreen");
+        NDeckUpgradeSelectScreen screen = AutoSlayer.GetCurrentScreen<NDeckUpgradeSelectScreen>();
+        List<NGridCardHolder> cards = UiHelper.FindAll<NGridCardHolder>(screen)
+            .OrderByDescending(h => h.CardModel != null ? RestSiteAnalyzer.ScoreCardForUpgrade(StateReader.ToCardSnapshot(h.CardModel)) : -1)
+            .ToList();
+        if (cards.Count == 0) return;
+
+        int maxSelections = Math.Min(cards.Count, 5);
+        for (int i = 0; i < maxSelections; i++)
+        {
+            if (!GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree()) break;
+            Control? singlePrev = screen.GetNodeOrNull<Control>("%UpgradeSinglePreviewContainer");
+            Control? multiPrev = screen.GetNodeOrNull<Control>("%UpgradeMultiPreviewContainer");
+            if ((singlePrev != null && singlePrev.Visible) || (multiPrev != null && multiPrev.Visible)) break;
+
+            NGridCardHolder best = cards[0];
+            AutoSlayLog.Action($"[Bench] Upgrading top card: {best.CardModel?.Id.Entry}");
+            best.EmitSignal(NCardHolder.SignalName.Pressed, best);
+            cards.RemoveAt(0);
+            await Task.Delay(150, ct);
+        }
+
+        Control? visiblePreview = null;
+        await WaitHelper.Until(() =>
+        {
+            Control? p1 = screen.GetNodeOrNull<Control>("%UpgradeSinglePreviewContainer");
+            Control? p2 = screen.GetNodeOrNull<Control>("%UpgradeMultiPreviewContainer");
+            if (p1 != null && p1.Visible) { visiblePreview = p1; return true; }
+            if (p2 != null && p2.Visible) { visiblePreview = p2; return true; }
+            return !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree();
+        }, ct, TimeSpan.FromSeconds(5), "Upgrade preview did not appear");
+
+        if (!GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree())
+        {
+            AutoSlayLog.ExitScreen("NDeckUpgradeSelectScreen");
+            return;
+        }
+
+        NConfirmButton? confirmButton = visiblePreview?.GetNodeOrNull<NConfirmButton>("Confirm");
+        if (confirmButton != null)
+        {
+            await WaitHelper.Until(() => confirmButton.IsEnabled, ct, TimeSpan.FromSeconds(5), "Upgrade confirm button did not become enabled");
+            await UiHelper.Click(confirmButton);
+            await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "Upgrade screen did not close");
+        }
+        AutoSlayLog.ExitScreen("NDeckUpgradeSelectScreen");
+    }
+
+    [HarmonyPatch(typeof(DeckCardSelectScreenHandler), nameof(DeckCardSelectScreenHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeDeckCardSelectHandle(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = HandleSmartDeckCardSelectAsync(ct);
+        return false;
+    }
+
+    private static async Task HandleSmartDeckCardSelectAsync(CancellationToken ct)
+    {
+        AutoSlayLog.EnterScreen("NDeckCardSelectScreen");
+        NDeckCardSelectScreen screen = AutoSlayer.GetCurrentScreen<NDeckCardSelectScreen>();
+        List<NGridCardHolder> cards = new();
+        await WaitHelper.Until(() =>
+        {
+            cards = UiHelper.FindAll<NGridCardHolder>(screen);
+            return cards.Count > 0;
+        }, ct, TimeSpan.FromSeconds(5), "No cards found in card select screen");
+
+        await Task.Delay(150, ct);
+        // Prioritize Curses -> Basic Strikes -> Basic Defends for removal/transform screens
+        List<NGridCardHolder> sorted = cards
+            .OrderByDescending(h => h.CardModel != null ? ShopAnalyzer.ScoreCardForRemoval(StateReader.ToCardSnapshot(h.CardModel)) : 0.0)
+            .ToList();
+
+        int maxSelections = Math.Min(sorted.Count, 5);
+        var selected = new HashSet<NGridCardHolder>();
+        Control? previewContainer;
+        NConfirmButton? mainConfirm;
+
+        for (int i = 0; i < maxSelections; i++)
+        {
+            previewContainer = screen.GetNodeOrNull<Control>("%PreviewContainer");
+            mainConfirm = screen.GetNodeOrNull<NConfirmButton>("%Confirm");
+            if ((previewContainer?.Visible ?? false) || (mainConfirm != null && mainConfirm.IsEnabled)) break;
+
+            NGridCardHolder? next = sorted.FirstOrDefault(c => !selected.Contains(c));
+            if (next == null) break;
+
+            selected.Add(next);
+            AutoSlayLog.Action($"[Bench] Selecting deck card for removal/transform: {next.CardModel?.Id.Entry}");
+            next.EmitSignal(NCardHolder.SignalName.Pressed, next);
+            await Task.Delay(150, ct);
+        }
+
+        previewContainer = screen.GetNodeOrNull<Control>("%PreviewContainer");
+        mainConfirm = screen.GetNodeOrNull<NConfirmButton>("%Confirm");
+        if ((previewContainer == null || !previewContainer.Visible) && mainConfirm != null && mainConfirm.IsEnabled)
+        {
+            await UiHelper.Click(mainConfirm);
+            await Task.Delay(150, ct);
+        }
+
+        await WaitHelper.Until(() =>
+        {
+            previewContainer = screen.GetNodeOrNull<Control>("%PreviewContainer");
+            return previewContainer?.Visible ?? false;
+        }, ct, TimeSpan.FromSeconds(5), "Preview container did not appear");
+
+        await Task.Delay(200, ct);
+        NConfirmButton? confirmButton = previewContainer?.GetNodeOrNull<NConfirmButton>("%PreviewConfirm")
+            ?? UiHelper.FindAll<NConfirmButton>(screen).FirstOrDefault(b => b.IsEnabled);
+
+        if (confirmButton != null)
+        {
+            await WaitHelper.Until(() => confirmButton.IsEnabled, ct, TimeSpan.FromSeconds(5), "Card select confirm button not enabled");
+            await UiHelper.Click(confirmButton);
+            await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "Card select screen did not close");
+        }
+        AutoSlayLog.ExitScreen("NDeckCardSelectScreen");
+    }
+
+    [HarmonyPatch(typeof(DeckTransformScreenHandler), nameof(DeckTransformScreenHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeDeckTransformHandle(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = HandleSmartDeckTransformAsync(ct);
+        return false;
+    }
+
+    private static async Task HandleSmartDeckTransformAsync(CancellationToken ct)
+    {
+        AutoSlayLog.EnterScreen("NDeckTransformSelectScreen");
+        NDeckTransformSelectScreen screen = AutoSlayer.GetCurrentScreen<NDeckTransformSelectScreen>();
+        NCardGrid? grid = UiHelper.FindFirst<NCardGrid>(screen);
+        if (grid == null) return;
+
+        Control? previewContainer = screen.GetNodeOrNull<Control>("%PreviewContainer");
+        NConfirmButton? mainConfirmButton = screen.GetNodeOrNull<NConfirmButton>("Confirm");
+        var selectedCards = new HashSet<NGridCardHolder>();
+
+        for (int i = 0; i < 10; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (previewContainer?.Visible ?? false) break;
+            if (mainConfirmButton != null && mainConfirmButton.IsEnabled)
+            {
+                await UiHelper.Click(mainConfirmButton);
+                await Task.Delay(150, ct);
+                await WaitHelper.Until(() => previewContainer?.Visible ?? false, ct, TimeSpan.FromSeconds(5), "Transform preview did not appear");
+                break;
+            }
+
+            List<NGridCardHolder> avail = UiHelper.FindAll<NGridCardHolder>(screen)
+                .Where(c => !selectedCards.Contains(c))
+                .OrderByDescending(c => c.CardModel != null ? ShopAnalyzer.ScoreCardForRemoval(StateReader.ToCardSnapshot(c.CardModel)) : 0.0)
+                .ToList();
+            if (avail.Count == 0) break;
+
+            NGridCardHolder next = avail[0];
+            selectedCards.Add(next);
+            AutoSlayLog.Action($"[Bench] Transforming weakest card: {next.CardModel?.Id.Entry}");
+            grid.EmitSignal(NCardGrid.SignalName.HolderPressed, next);
+            await Task.Delay(150, ct);
+        }
+
+        await WaitHelper.Until(() => previewContainer?.Visible ?? false, ct, TimeSpan.FromSeconds(5), "Transform preview did not appear");
+        await Task.Delay(200, ct);
+        NConfirmButton? previewConfirmButton = previewContainer?.GetNodeOrNull<NConfirmButton>("Confirm");
+        if (previewConfirmButton != null)
+        {
+            await WaitHelper.Until(() => previewConfirmButton.IsEnabled, ct, TimeSpan.FromSeconds(5), "Transform confirm not enabled");
+            await UiHelper.Click(previewConfirmButton);
+            await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "Transform screen did not close");
+        }
+        AutoSlayLog.ExitScreen("NDeckTransformSelectScreen");
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Event Room Selection (EventAnalyzer + Zero-Cheat Event Combat)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(EventRoomHandler), nameof(EventRoomHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeEventRoomHandle(EventRoomHandler __instance, Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = HandleSmartEventRoomAsync(__instance, random, ct);
+        return false;
+    }
+
+    private static async Task HandleSmartEventRoomAsync(EventRoomHandler handler, Rng random, CancellationToken ct)
+    {
+        const string roomPath = "/root/Game/RootSceneContainer/Run/RoomContainer/EventRoom";
+        Node root = ((SceneTree)Engine.GetMainLoop()).Root;
+        Node eventRoom = await WaitHelper.ForNode<Node>(root, roomPath, ct);
+
+        // Handle Ancient dialogue / FakeMerchant via original helper via reflection or direct check
+        NAncientEventLayout? ancientLayout = UiHelper.FindFirst<NAncientEventLayout>(eventRoom);
+        if (ancientLayout != null)
+        {
+            MethodInfo? ancientMethod = AccessTools.Method(typeof(EventRoomHandler), "HandleAncientEventDialogue");
+            if (ancientMethod != null)
+            {
+                await (Task)ancientMethod.Invoke(handler, new object[] { ancientLayout, ct })!;
+            }
+        }
+        else if (UiHelper.FindFirst<NFakeMerchant>(eventRoom) is NFakeMerchant fakeMerchant)
+        {
+            NProceedButton? proceedBtn = null;
+            await WaitHelper.Until(() =>
+            {
+                proceedBtn = UiHelper.FindFirst<NProceedButton>(fakeMerchant);
+                return proceedBtn != null && proceedBtn.IsEnabled && proceedBtn.Visible;
+            }, ct, TimeSpan.FromSeconds(10), "FakeMerchant proceed button not available");
+            if (proceedBtn != null) await UiHelper.Click(proceedBtn);
+            return;
+        }
+        else
+        {
+            await WaitHelper.Until(() => UiHelper.FindAll<NEventOptionButton>(eventRoom).Count > 0, ct, TimeSpan.FromSeconds(30), "Event options not loaded");
+        }
+
+        int iterations = 0;
+        while (iterations < 30)
+        {
+            ct.ThrowIfCancellationRequested();
+            RunState? rs = RunManager.Instance.DebugOnlyGetState();
+            Player? player = rs != null ? (LocalContext.GetMe(rs) ?? rs.Players.FirstOrDefault()) : null;
+            if ((player?.Creature.IsDead ?? false) || (rs?.IsGameOver ?? false))
+            {
+                BenchmarkConfig.WriteRunResult(rs, victory: false, outcome: "defeat");
+                AutoSlayerQuitMethod?.Invoke(null, new object[] { 0 });
+                return;
+            }
+
+            if (!GodotObject.IsInstanceValid(eventRoom) || !eventRoom.IsInsideTree())
+            {
+                if (rs != null && rs.CurrentRoomCount > 1 && rs.BaseRoom?.RoomType == RoomType.Event)
+                {
+                    await BenchmarkCombatDriver.RunRealCombatAsync(ct);
+                    if ((player?.Creature.IsDead ?? false) || rs.IsGameOver)
+                    {
+                        BenchmarkConfig.WriteRunResult(rs, victory: false, outcome: "defeat");
+                        AutoSlayerQuitMethod?.Invoke(null, new object[] { 0 });
+                        return;
+                    }
+                    Node? resumed = root.GetNodeOrNull(roomPath);
+                    if (resumed == null) break;
+                    eventRoom = resumed;
+                    await Task.Delay(300, ct);
+                    if (!UiHelper.FindAll<NEventOptionButton>(eventRoom).Any(o => !o.Option.IsLocked)) break;
+                    iterations++;
+                    continue;
+                }
+                break;
+            }
+
+            List<NEventOptionButton> buttons = UiHelper.FindAll<NEventOptionButton>(eventRoom)
+                .Where(o => !o.Option.IsLocked)
+                .ToList();
+            if (buttons.Count == 0) break;
+
+            // Never click an option that explicitly kills the player if any non-lethal option exists
+            List<NEventOptionButton> safeButtons = buttons
+                .Where(o => o.Option.WillKillPlayer == null || o.Event.Owner == null || !o.Option.WillKillPlayer(o.Event.Owner))
+                .ToList();
+            if (safeButtons.Count > 0) buttons = safeButtons;
+
+            NEventOptionButton choice = PickBestEventOption(buttons, player, rs, iterations);
+            AutoSlayLog.Action($"[Bench] EventAnalyzer chose {choice.Event.Id.Entry}: {SafeLoc(() => choice.Option.Title.GetFormattedText(), "opt")}");
+
+            var previousButtons = new HashSet<NEventOptionButton>(UiHelper.FindAll<NEventOptionButton>(eventRoom).Where(o => !o.Option.IsLocked));
+            await UiHelper.Click(choice);
+
+            if (choice.Option.IsProceed)
+            {
+                await WaitHelper.Until(() => !GodotObject.IsInstanceValid(eventRoom) || !eventRoom.IsInsideTree() || (NMapScreen.Instance?.IsOpen ?? false), ct, TimeSpan.FromSeconds(5), "Event room did not close after proceed");
+                break;
+            }
+
+            await WaitHelper.Until(() =>
+            {
+                if (NOverlayStack.Instance != null && NOverlayStack.Instance.ScreenCount > 0) return true;
+                if (NMapScreen.Instance != null && NMapScreen.Instance.IsOpen) return true;
+                if (!GodotObject.IsInstanceValid(eventRoom) || !eventRoom.IsInsideTree()) return true;
+                if (CombatManager.Instance.IsInProgress) return true;
+                var cur = UiHelper.FindAll<NEventOptionButton>(eventRoom).Where(o => !o.Option.IsLocked).ToList();
+                return cur.Count == 0 || !previousButtons.SetEquals(cur);
+            }, ct, TimeSpan.FromSeconds(5), "Event options did not change after choice");
+
+            if (NOverlayStack.Instance != null && NOverlayStack.Instance.ScreenCount > 0) break;
+
+            if (CombatManager.Instance.IsInProgress)
+            {
+                await BenchmarkCombatDriver.RunRealCombatAsync(ct);
+                if ((player?.Creature.IsDead ?? false) || (rs?.IsGameOver ?? false))
+                {
+                    BenchmarkConfig.WriteRunResult(rs, victory: false, outcome: "defeat");
+                    AutoSlayerQuitMethod?.Invoke(null, new object[] { 0 });
+                    return;
+                }
+                if (!GodotObject.IsInstanceValid(eventRoom) || !eventRoom.IsInsideTree()) break;
+                await WaitHelper.Until(() =>
+                    !GodotObject.IsInstanceValid(eventRoom) || !eventRoom.IsInsideTree() ||
+                    (NMapScreen.Instance?.IsOpen ?? false) ||
+                    (NOverlayStack.Instance != null && NOverlayStack.Instance.ScreenCount > 0) ||
+                    UiHelper.FindAll<NEventOptionButton>(eventRoom).Any(o => !o.Option.IsLocked),
+                    ct, TimeSpan.FromSeconds(10), "Event did not resume after combat");
+                if (!GodotObject.IsInstanceValid(eventRoom) || !eventRoom.IsInsideTree()) break;
+            }
+
+            iterations++;
+        }
+    }
+
+    private static NEventOptionButton PickBestEventOption(List<NEventOptionButton> buttons, Player? player, RunState? rs, int iteration)
+    {
+        // Guard against repeatable options causing loops: if we've iterated >= 4 times and a Proceed option exists, leave!
+        NEventOptionButton? proceed = buttons.FirstOrDefault(b => b.Option.IsProceed);
+        if (proceed != null && (buttons.Count == 1 || iteration >= 4))
+        {
+            return proceed;
+        }
+
+        if (player == null || rs == null) return buttons[0];
+
+        var snapshots = new List<EventOptionSnapshot>(buttons.Count);
+        for (int i = 0; i < buttons.Count; i++)
+        {
+            var opt = buttons[i].Option;
+            snapshots.Add(new EventOptionSnapshot(
+                i,
+                SafeLoc(() => opt.Title.GetFormattedText(), $"选项{i + 1}"),
+                SafeLoc(() => opt.Description.GetFormattedText(), ""),
+                opt.IsLocked,
+                opt.IsProceed));
+        }
+
+        string evTitle = SafeLoc(() => buttons[0].Event.Title.GetFormattedText(), buttons[0].Event.Id.Entry);
+        EventAnalysisSummary analysis = EventAnalyzer.Analyze(
+            eventTitle: evTitle,
+            options: snapshots,
+            playerHp: player.Creature.CurrentHp,
+            playerMaxHp: player.Creature.MaxHp,
+            gold: player.Gold,
+            deckSize: player.Deck.Cards.Count,
+            actIndex: rs.CurrentActIndex);
+
+        EventOptionEvaluation? top = analysis.RankedOptions.FirstOrDefault();
+        if (top != null && top.OptionIndex >= 0 && top.OptionIndex < buttons.Count)
+        {
+            // If even the best non-proceed option has very negative EV (< 38) and Proceed is available, leave cleanly
+            if (proceed != null && top.Score < 38)
+            {
+                return proceed;
+            }
+            return buttons[top.OptionIndex];
+        }
+
+        return proceed ?? buttons[0];
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Shop Room Selection (ShopAnalyzer — including Card Removal!)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(ShopRoomHandler), nameof(ShopRoomHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeShopRoomHandle(ShopRoomHandler __instance, Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        __result = HandleSmartShopRoomAsync(__instance, ct);
+        return false;
+    }
+
+    private static async Task HandleSmartShopRoomAsync(ShopRoomHandler handler, CancellationToken ct)
+    {
+        await WaitHelper.Until(() => NMerchantRoom.Instance?.Visible ?? false, ct, null, "Merchant room not found");
+        NMerchantRoom room = NMerchantRoom.Instance!;
+        room.OpenInventory();
+        await Task.Delay(250, ct);
+
+        var drainFn = ShopDrainField?.GetValue(handler) as Func<Task, CancellationToken, Task>;
+
+        for (int attempts = 0; attempts < 12; attempts++)
+        {
+            ct.ThrowIfCancellationRequested();
+            Player? player = StateReader.GetLocalPlayer();
+            RunState? rs = player?.RunState as RunState;
+            if (player == null || rs == null) break;
+
+            List<NMerchantSlot> allSlots = room.Inventory.GetAllSlots()
+                .Where(s => s.Entry != null && s.Entry.IsStocked && s.Entry.EnoughGold)
+                .ToList();
+            if (allSlots.Count == 0) break;
+
+            var candidates = new List<ShopItemCandidate>(allSlots.Count);
+            for (int i = 0; i < allSlots.Count; i++)
+            {
+                NMerchantSlot slot = allSlots[i];
+                MerchantEntry entry = slot.Entry;
+                if (slot is NMerchantCardRemoval)
+                {
+                    candidates.Add(new ShopItemCandidate(i, ShopItemKind.CardRemoval, "CARD_REMOVAL", "删牌服务", entry.Cost, entry.EnoughGold));
+                }
+                else if (entry is MerchantRelicEntry re && re.Model != null)
+                {
+                    string title = SafeLoc(() => re.Model.Title.GetFormattedText(), re.Model.Id.Entry);
+                    candidates.Add(new ShopItemCandidate(i, ShopItemKind.Relic, re.Model.Id.Entry, title, entry.Cost, entry.EnoughGold));
+                }
+                else if (entry is MerchantCardEntry ce && ce.CreationResult?.Card != null)
+                {
+                    CardSnapshot cs = StateReader.ToCardSnapshot(ce.CreationResult.Card);
+                    candidates.Add(new ShopItemCandidate(i, ShopItemKind.Card, cs.Id, cs.Title, entry.Cost, entry.EnoughGold, Card: cs));
+                }
+                else if (entry is MerchantPotionEntry pe && pe.Model != null)
+                {
+                    PotionSnapshot ps = StateReader.ToPotionSnapshot(pe.Model);
+                    candidates.Add(new ShopItemCandidate(i, ShopItemKind.Potion, ps.Id, ps.Title, entry.Cost, entry.EnoughGold, Potion: ps));
+                }
+            }
+
+            IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
+            int postCombatHeal = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player));
+            int maxPots = Math.Max(1, player.MaxPotionCount);
+
+            ShopPurchaseDecision? decision = ShopAnalyzer.PickNextPurchase(
+                items: candidates,
+                currentDeck: deck,
+                gold: player.Gold,
+                actIndex: rs.CurrentActIndex,
+                playerHp: player.Creature.CurrentHp,
+                playerMaxHp: player.Creature.MaxHp,
+                currentPotionCount: player.Potions.Count(),
+                maxPotionSlots: maxPots,
+                postCombatHeal: postCombatHeal);
+
+            if (decision == null || decision.Index < 0 || decision.Index >= allSlots.Count)
+            {
+                AutoSlayLog.Action("[Bench] ShopAnalyzer finished buying (saving remaining gold)");
+                break;
+            }
+
+            NMerchantSlot buySlot = allSlots[decision.Index];
+            AutoSlayLog.Action($"[Bench] ShopAnalyzer buying {decision.Kind}: {decision.Title} ({decision.Cost}g) - {decision.Reason}");
+            Task purchaseTask = buySlot.Entry.OnTryPurchaseUnsynchronized(room.Inventory.Inventory);
+            if (drainFn != null)
+            {
+                await drainFn(purchaseTask, ct);
+            }
+            else
+            {
+                await purchaseTask;
+            }
+            await Task.Delay(150, ct);
+        }
+
+        NBackButton? backBtn = UiHelper.FindFirst<NBackButton>(room);
+        if (backBtn != null)
+        {
+            await UiHelper.Click(backBtn);
+            await Task.Delay(150, ct);
+        }
+
+        await UiHelper.Click(room.ProceedButton);
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    private static RouteNodeKind MapKind(MapPointType type) => type switch
+    {
+        MapPointType.Unknown => RouteNodeKind.Unknown,
+        MapPointType.Shop => RouteNodeKind.Shop,
+        MapPointType.Treasure => RouteNodeKind.Treasure,
+        MapPointType.RestSite => RouteNodeKind.RestSite,
+        MapPointType.Monster => RouteNodeKind.Monster,
+        MapPointType.Elite => RouteNodeKind.Elite,
+        MapPointType.Boss => RouteNodeKind.Boss,
+        MapPointType.Ancient => RouteNodeKind.Ancient,
+        _ => RouteNodeKind.Other
+    };
+
+    private static string SafeLoc(Func<string> getter, string fallback)
+    {
+        try
+        {
+            string val = getter();
+            return string.IsNullOrWhiteSpace(val) ? fallback : val;
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+}

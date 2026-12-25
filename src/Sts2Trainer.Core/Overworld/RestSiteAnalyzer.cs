@@ -173,7 +173,7 @@ public static class RestSiteAnalyzer
         return new RestSiteAnalysisSummary(actNumber, playerHp, playerMaxHp, hpRatio, ranked, topUpgrades);
     }
 
-    private static double ScoreCardForUpgrade(CardSnapshot c)
+    public static double ScoreCardForUpgrade(CardSnapshot c)
     {
         double s = 10.0;
         bool isBasicStrikeOrDefend = c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||

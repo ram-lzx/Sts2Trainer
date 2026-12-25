@@ -1386,4 +1386,53 @@ public class CoreTests
         Assert.Equal((1, 1), path[1]); // High HP picks Elite over Unknown
         Assert.Equal((1, 2), path[2]); // Then RestSite
     }
+
+    [Fact]
+    public void Bench_ShopAnalyzer_PrioritizesCurseRemovalAndSkipsJunkCards()
+    {
+        var deck = new List<CardSnapshot>
+        {
+            new("REGRET", "懊悔", CardCategory.Curse, -2, false, 0, false, CardRoles.None),
+            new("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6),
+            new("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6),
+            new("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6),
+            new("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5),
+            new("BASH", "痛击", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage | CardRoles.Vulnerable, BaseDamage: 8)
+        };
+
+        var items = new List<ShopItemCandidate>
+        {
+            new(0, ShopItemKind.CardRemoval, "CARD_REMOVAL", "删牌服务", Cost: 75, IsAffordable: true),
+            new(1, ShopItemKind.Relic, "BAG_OF_PREP", "准备背包", Cost: 150, IsAffordable: true),
+            new(2, ShopItemKind.Relic, "FAKE_ANCHOR", "假锚", Cost: 50, IsAffordable: true)
+        };
+
+        ShopPurchaseDecision? pick = ShopAnalyzer.PickNextPurchase(
+            items, deck, gold: 200, actIndex: 0, playerHp: 70, playerMaxHp: 80, currentPotionCount: 0, maxPotionSlots: 3);
+
+        Assert.NotNull(pick);
+        Assert.Equal(ShopItemKind.CardRemoval, pick!.Kind);
+        Assert.Equal(0, pick.Index);
+        Assert.True(ShopAnalyzer.ScoreCardForRemoval(deck[0]) > ShopAnalyzer.ScoreCardForRemoval(deck[1]));
+    }
+
+    [Fact]
+    public void Bench_ShopAnalyzer_SkipsFakeRelicAndOverpricedLowSynergyItems()
+    {
+        var deck = new List<CardSnapshot>
+        {
+            new("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6),
+            new("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5)
+        };
+
+        var items = new List<ShopItemCandidate>
+        {
+            new(0, ShopItemKind.Relic, "FAKE_ORICHALCUM", "假山铜", Cost: 50, IsAffordable: true)
+        };
+
+        ShopPurchaseDecision? pick = ShopAnalyzer.PickNextPurchase(
+            items, deck, gold: 200, actIndex: 0, playerHp: 75, playerMaxHp: 80, currentPotionCount: 0, maxPotionSlots: 3);
+
+        Assert.Null(pick);
+    }
 }
