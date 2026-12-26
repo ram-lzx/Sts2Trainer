@@ -34,7 +34,8 @@ public static class DraftSynergyRanker
         int actIndex,
         int playerHp,
         int playerMaxHp,
-        int postCombatHeal = 0)
+        int postCombatHeal = 0,
+        string? actBossId = null)
     {
         int actNumber = Math.Max(1, actIndex + 1);
         int deckSize = currentDeck.Count;
@@ -72,6 +73,18 @@ public static class DraftSynergyRanker
         int discardPayoffs = currentDeck.Count(c => c.Roles.HasFlag(CardRoles.DiscardSynergy) || c.Roles.HasFlag(CardRoles.Sly));
         int forgeStarAnchors = currentDeck.Count(c => c.Roles.HasFlag(CardRoles.ForgeOrStarsPayoff) || c.StarCost > 0);
         int ostyAnchors = currentDeck.Count(c => c.Roles.HasFlag(CardRoles.OstyOrSummon));
+        int melodyAnchors = currentDeck.Count(c => c.RequiresMelody);
+        int orbAnchors = currentDeck.Count(c =>
+            c.DescriptionText.Contains("生成", StringComparison.Ordinal) && c.DescriptionText.Contains("充能球", StringComparison.Ordinal) ||
+            c.DescriptionText.Contains("Channel", StringComparison.OrdinalIgnoreCase));
+        int shivOrTokenAnchors = currentDeck.Count(c =>
+            c.Id.Contains("SHIV", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Contains("BLADE_DANCE", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Contains("CLOAK_AND_DAGGER", StringComparison.OrdinalIgnoreCase) ||
+            c.DescriptionText.Contains("小刀", StringComparison.Ordinal) ||
+            c.DescriptionText.Contains("Shiv", StringComparison.OrdinalIgnoreCase));
+        int zeroCostAttacksOrSkills = currentDeck.Count(c =>
+            !c.CostsX && c.Cost == 0 && c.Category is CardCategory.Attack or CardCategory.Skill);
         int highCostCount = currentDeck.Count(c => !c.CostsX && c.Cost >= 2);
         double avgCost = ComputeAvgCost(currentDeck);
         double hpRatio = playerMaxHp > 0 ? (double)playerHp / playerMaxHp : 1.0;
@@ -85,6 +98,9 @@ public static class DraftSynergyRanker
                 : 59.2 + (cycle2Size - 19) * 2.75; // 23 -> 70.2, 26 -> 78.5
 
         if (actNumber >= 3) skipScore += 4.0;
+        // Guard against starving on offense/scaling (e.g. STS2BENCH4 skipped 7 times and died to Kaiser Crab)
+        if (actNumber == 1 && realFrontloadCount <= 2) skipScore -= 5.0;
+        else if (actNumber == 2 && trueBossScalingCount == 0 && realFrontloadCount <= 4) skipScore -= 5.0;
 
         string skipReason = cycle2Size >= 20
             ? $"次轮循环已达 {cycle2Size} 张，非核心引擎/高效过牌一律跳过防稀释"
@@ -155,8 +171,8 @@ public static class DraftSynergyRanker
             // 2. Iconic S-Tier / Boss-Winning Engine Recognition & Trap Penalties
             // -----------------------------------------------------------------
             double engineBonus = ScoreIconicCardAndPenalizeTraps(
-                card, id, actNumber, realFrontloadCount, realBlockCount, drawCount,
-                trueExhaustPayoffs, exhaustEnablers, trueStrengthSources,
+                card, id, actNumber, existingCopies, currentDeck, deckSize, realFrontloadCount, realBlockCount, drawCount, energyCount,
+                trueExhaustPayoffs, exhaustEnablers, trueStrengthSources, weakOrStrDownCount,
                 hasBarricadeOrUnmovable, hasRupture, selfHpLossCards, lowHp, postCombatHeal,
                 out string? engineNote);
             if (Math.Abs(engineBonus) >= 0.5)
@@ -215,6 +231,40 @@ public static class DraftSynergyRanker
             {
                 score += 12.0;
                 reasons.Add((12.0, "强化召唤/Osty体系联动"));
+            }
+
+            // 3.5 Cross-Class Exclusive-Mechanic Gating & Breakout Combo Synergy (Kaleidoscope / Prismatic)
+            bool hasDeadCrossClassMechanic =
+                (card.RequiresOsty && ostyAnchors == 0) ||
+                (card.RequiresMelody && melodyAnchors == 0) ||
+                (card.RequiresOrbs && orbAnchors == 0) ||
+                (card.RequiresStarsOnly && forgeStarAnchors == 0);
+
+            if (hasDeadCrossClassMechanic)
+            {
+                score -= 38.0;
+                reasons.Add((38.0, "跨职业依赖前置机制(奥斯蒂/旋律/充能球/星辰)，当前牌组无法触发"));
+            }
+            else if (card.IsOffClass)
+            {
+                bool breakoutCombo =
+                    (shivOrTokenAnchors > 0 && id is "DARK_EMBRACE" or "FEEL_NO_PAIN" or "ARMAMENTS" or "CORRUPTION" or "AFTER_IMAGE" or "THOUSAND_CUTS" or "ACCURACY" or "FINISHER") ||
+                    (exhaustEnablers >= 2 && id is "DARK_EMBRACE" or "FEEL_NO_PAIN" or "AFTER_IMAGE" or "CORRUPTION") ||
+                    (zeroCostAttacksOrSkills >= 3 && id is "AFTER_IMAGE" or "THOUSAND_CUTS" or "FINISHER" or "DARK_EMBRACE") ||
+                    (card.Roles.HasFlag(CardRoles.Draw) && card.DrawAmount >= 2 && card.Cost <= 1) ||
+                    (card.Roles.HasFlag(CardRoles.StrengthDown) && card.AppliesStrengthDown >= 2) ||
+                    id is "ARMORY" or "OFFERING" or "ADRENALINE" or "WRAITH_FORM" or "ECHO_FORM";
+
+                if (breakoutCombo)
+                {
+                    score += 10.0;
+                    reasons.Add((10.0, "跨职业强协同(精准放大当前体系上限)"));
+                }
+                else if (reasons.Count == 0)
+                {
+                    score -= 9.0;
+                    reasons.Add((9.0, "跨职业散牌与当前体系无明显联动"));
+                }
             }
 
             // -----------------------------------------------------------------
@@ -284,9 +334,28 @@ public static class DraftSynergyRanker
                     : "高复利跨回合持续成长能力，Boss战核心"));
             }
 
+            if (card.PerTurnSelfHpLoss > 0 && hasRupture > 0)
+            {
+                score += 14.0;
+                reasons.Add((14.0, "每回合自损稳定触发【撕裂】持续叠力量"));
+            }
+
             // -----------------------------------------------------------------
             // 7. Act Pacing & Late-Game Boss Win-Condition Audit
             // -----------------------------------------------------------------
+            if (!string.IsNullOrWhiteSpace(actBossId))
+            {
+                double bossAdj = ScoreBossMatchup(card, id, actBossId.ToUpperInvariant(), actNumber, aoeCount, out string? bossNote);
+                if (Math.Abs(bossAdj) >= 0.5)
+                {
+                    score += bossAdj;
+                    if (!string.IsNullOrEmpty(bossNote))
+                    {
+                        reasons.Add((Math.Abs(bossAdj), bossNote));
+                    }
+                }
+            }
+
             if (actNumber == 1)
             {
                 if (card.Roles.HasFlag(CardRoles.FrontloadDamage) && realFrontloadCount <= 3 && rawTotalDmg >= 8)
@@ -416,7 +485,7 @@ public static class DraftSynergyRanker
     private static bool IsTrueStrengthSource(CardSnapshot c)
     {
         string id = c.Id.ToUpperInvariant();
-        return id is "INFLAME" or "DEMON_FORM" or "SPOT_WEAKNESS" or "LIMIT_BREAK" or "DOMINATE" or "RUPTURE" or "HELLRAISER" or "AGGRESSION" ||
+        return id is "INFLAME" or "DEMON_FORM" or "SPOT_WEAKNESS" or "LIMIT_BREAK" or "DOMINATE" or "RUPTURE" or "HELLRAISER" or "FIGHT_ME" ||
                c.PerTurnStrength > 0 ||
                (c.GainsStrength >= 2 && c.EnemyStrengthGain == 0 && id != "SETUP_STRIKE");
     }
@@ -426,7 +495,7 @@ public static class DraftSynergyRanker
         string id = c.Id.ToUpperInvariant();
         if (IsTrueExhaustPayoff(c) || IsTrueStrengthSource(c)) return true;
         if (id is "BARRICADE" or "CRIMSON_MANTLE" or "STONE_ARMOR" or "JUGGERNAUT" or "UNMOVABLE" or "TANK" or
-                  "CRUELTY" or "ONE_TWO_PUNCH" or "PYRE" or "FIEND_FIRE" or "BODY_SLAM" or "ECHO_FORM" or
+                  "CRUELTY" or "ONE_TWO_PUNCH" or "PYRE" or "FIEND_FIRE" or "BODY_SLAM" or "THRASH" or "ECHO_FORM" or
                   "DEFRAGMENT" or "CAPACITOR" or "LOOP" or "BIASED_COGNITION" or
                   "FOOTWORK" or "NOXIOUS_FUMES" or "ACCELERANT" or "WELL_LAID_PLANS" or "WRAITH_FORM" or "CATALYST" or
                   "FURNACE" or "REAPER_FORM")
@@ -438,24 +507,29 @@ public static class DraftSynergyRanker
     }
 
     private static bool IsFreelyStackableCard(string idUpper) =>
-        idUpper is "SHRUG_IT_OFF" or "OFFERING" or "POMMEL_STRIKE" or "FEEL_NO_PAIN" or "DEFRAGMENT" or "FOOTWORK" or "ADRENALINE" or "ACROBATICS" or "COOLHEADED";
+        idUpper is "SHRUG_IT_OFF" or "OFFERING" or "FEEL_NO_PAIN" or "DEFRAGMENT" or "FOOTWORK" or "ADRENALINE" or "ACROBATICS" or "COOLHEADED";
 
     private static bool IsUniqueEngineOrClogCard(string idUpper, CardSnapshot c) =>
         idUpper is "BARRICADE" or "CORRUPTION" or "DEMON_FORM" or "BATTLE_TRANCE" or "HAVOC" or "RUPTURE" or
                   "BLOODLETTING" or "BRAND" or "ARMAMENTS" or "HEADBUTT" or "THUNDERCLAP" or "TREMBLE" or
-                  "WHIRLWIND" or "FORGOTTEN_RITUAL" or "PACTS_END" ||
+                  "WHIRLWIND" or "FORGOTTEN_RITUAL" or "PACTS_END" or "FIEND_FIRE" or "SECOND_WIND" ||
         c.RandomAutoPlayTopDeckAndExhaust;
 
     private static double ScoreIconicCardAndPenalizeTraps(
         CardSnapshot card,
         string id,
         int actNumber,
+        int existingCopies,
+        IReadOnlyList<CardSnapshot> currentDeck,
+        int deckSize,
         int realFrontloadCount,
         int realBlockCount,
         int drawCount,
+        int energyCount,
         int trueExhaustPayoffs,
         int exhaustEnablers,
         int trueStrengthSources,
+        int weakOrStrDownCount,
         int hasBarricadeOrUnmovable,
         int hasRupture,
         int selfHpLossCards,
@@ -464,6 +538,23 @@ public static class DraftSynergyRanker
         out string? note)
     {
         note = null;
+        int attackCount = currentDeck.Count(c => c.Category == CardCategory.Attack);
+        int basicStrikes = currentDeck.Count(c => c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase));
+        int multiHitAttacks = currentDeck.Count(c =>
+            c.Category == CardCategory.Attack &&
+            (c.Hits >= 2 ||
+             c.Id.Equals("WHIRLWIND", StringComparison.OrdinalIgnoreCase) ||
+             c.Id.Equals("FIEND_FIRE", StringComparison.OrdinalIgnoreCase) ||
+             c.Id.Equals("THRASH", StringComparison.OrdinalIgnoreCase)));
+        int attackExhaustEnablers = currentDeck.Count(c =>
+            c.ExhaustsSelectedHandCards > 0 ||
+            c.ExhaustsAllOtherHandCards ||
+            c.Id.Equals("THRASH", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Equals("BURNING_PACT", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Equals("TRUE_GRIT", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Equals("BRAND", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Equals("PURITY", StringComparison.OrdinalIgnoreCase));
+        double attackRatio = deckSize > 0 ? (double)attackCount / deckSize : 0.4;
 
         // --- Explicit Traps & High-Conditionality Penalties ---
         if (card.RandomAutoPlayTopDeckAndExhaust || id == "HAVOC")
@@ -476,7 +567,23 @@ public static class DraftSynergyRanker
             return -4.0;
         }
 
-        if (card.EnemyStrengthGain > 0 || id == "FIGHT_ME")
+        if (id == "FIGHT_ME")
+        {
+            if (multiHitAttacks >= 1 || trueStrengthSources >= 1)
+            {
+                note = "自带多段高倍率吃满+3力量成长，配合多段牌收益远超敌方+1力";
+                return 12.0 + Math.Min(6.0, multiHitAttacks * 3.0);
+            }
+            if (weakOrStrDownCount >= 1)
+            {
+                note = "2费两段+3力量成长，有虚弱控制可稳吃敌方+1力";
+                return 4.0;
+            }
+            note = "缺多段与虚弱控制时敌方+1力量有战损风险";
+            return -18.0;
+        }
+
+        if (card.EnemyStrengthGain > 0)
         {
             note = $"给敌方永久 +{Math.Max(1, card.EnemyStrengthGain)} 力量，在多段精英/Boss战极易暴毙";
             return -20.0;
@@ -528,13 +635,120 @@ public static class DraftSynergyRanker
 
         if (id == "BLOODLETTING")
         {
-            if (drawCount <= 1 && hasRupture == 0)
+            if (hasRupture > 0)
             {
-                note = "缺过牌与撕裂时亏卡位且白掉3血";
-                return -16.0;
+                note = "0费产费+触发【撕裂】叠力量";
+                return 14.0;
             }
-            if (lowHp && hasRupture == 0) return -14.0;
-            return hasRupture > 0 ? 8.0 : -4.0;
+            if (existingCopies == 0 && (!lowHp || postCombatHeal >= 6))
+            {
+                note = "蓝卡0费+2能，提前占位保障中后期费用运转";
+                return 8.0;
+            }
+            if (lowHp && postCombatHeal == 0)
+            {
+                note = "残血无续航时自损3血偏险";
+                return -8.0;
+            }
+            return 0.0;
+        }
+
+        if (id == "THRASH")
+        {
+            note = "1费两段永久吸收手牌攻击伤害，顶级成长输出终端";
+            return 20.0 + (trueExhaustPayoffs > 0 ? 6.0 : 0.0) + (attackCount >= 5 ? 4.0 : 0.0);
+        }
+
+        if (id == "PRIMAL_FORCE")
+        {
+            if (basicStrikes >= 3)
+            {
+                note = "0费将手牌打击批量转化为1费20伤巨石，前中期质变输出";
+                return 18.0;
+            }
+            if (basicStrikes >= 1 || attackCount >= 5)
+            {
+                note = "0费将手牌攻击转化为1费20伤巨石，显著提升单卡质量";
+                return 12.0;
+            }
+            return 4.0;
+        }
+
+        if (id == "AGGRESSION")
+        {
+            int upgradableNonBasics = currentDeck.Count(c =>
+                c.Category == CardCategory.Attack &&
+                !c.IsUpgraded &&
+                !c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase));
+            note = "回合初从弃牌堆回手并升级攻击牌，中规中矩续航工具";
+            return upgradableNonBasics >= 4 ? 7.0 : 4.0;
+        }
+
+        if (id == "HOWL_FROM_BEYOND")
+        {
+            if (attackExhaustEnablers == 0)
+            {
+                note = "3费过于笨重，无定向烧攻击牌手段时极易卡手";
+                return -26.0;
+            }
+            note = "配合烧牌手段送入消耗堆后每回合免费群伤";
+            return 10.0 + Math.Min(6.0, attackExhaustEnablers * 3.0);
+        }
+
+        if (id == "PILLAGE")
+        {
+            if (attackRatio < 0.35)
+            {
+                note = $"当前牌库攻击浓度仅{attackRatio:P0}，劫掠期望抽牌不足1.5张收益偏低";
+                return -12.0;
+            }
+            if (attackRatio < 0.45)
+            {
+                note = $"攻击浓度{attackRatio:P0}中等，劫掠过牌稳定性一般";
+                return -4.0;
+            }
+            note = $"高攻击浓度({attackRatio:P0})，劫掠可连续爆抽多张攻击牌";
+            return 6.0;
+        }
+
+        if (id == "CRIMSON_MANTLE")
+        {
+            if (card.PerTurnBlock == 0)
+            {
+                note = "每回合1血换7~10甲，顶级持续防线与撕裂联动神卡";
+                return 20.0 + (hasRupture > 0 ? 10.0 : 0.0);
+            }
+            if (postCombatHeal >= 6 || hasRupture > 0)
+            {
+                note = "配合战后回血/撕裂体系，绯红披风收益极高";
+                return 6.0;
+            }
+            return 0.0;
+        }
+
+        if (id == "POMMEL_STRIKE")
+        {
+            if (card.IsUpgraded)
+            {
+                if (existingCopies <= 1)
+                {
+                    note = "已升级剑柄打击(抽2)高效润滑循环";
+                    return 7.0;
+                }
+                note = "已有较多剑柄打击，继续抓取边际递减";
+                return -4.0;
+            }
+            if (actNumber == 1 && existingCopies == 0)
+            {
+                note = "Act 1 首张优质直伤兼过牌";
+                return 5.0;
+            }
+            if (actNumber == 1 && existingCopies == 1)
+            {
+                return 0.0;
+            }
+            note = "未升级剑柄打击仅抽1，中后期再抓易污染牌库";
+            return -8.0;
         }
 
         if (id == "BRAND")
@@ -578,6 +792,11 @@ public static class DraftSynergyRanker
 
         if (id == "FIEND_FIRE")
         {
+            if (existingCopies >= 1)
+            {
+                note = "已有恶魔之焰，多张连烧易把牌库烧空导致长战无牌可打";
+                return -4.0;
+            }
             note = "顶级爆发斩杀+全手牌精简消耗神卡";
             return 18.0 + (trueExhaustPayoffs > 0 ? 8.0 : 0.0);
         }
@@ -590,17 +809,22 @@ public static class DraftSynergyRanker
 
         if (id == "WHIRLWIND")
         {
-            note = "灵活X费全屏清杂与力量倍率收割核心";
-            return (actNumber <= 2 ? 15.0 : 10.0) + (trueStrengthSources > 0 ? 6.0 : 0.0);
+            if (trueStrengthSources >= 2 || energyCount >= 2)
+            {
+                note = "高力量/产费支撑下旋风斩可作收割清杂";
+                return 6.0;
+            }
+            note = "缺少高力量/产费支撑时旋风斩数值偏弱";
+            return -4.0;
         }
 
-        if (id is "BATTLE_TRANCE" or "SHRUG_IT_OFF" or "POMMEL_STRIKE" or "UPPERCUT" or "FLAME_BARRIER" or "HEMOKINESIS")
+        if (id is "BATTLE_TRANCE" or "SHRUG_IT_OFF" or "UPPERCUT" or "FLAME_BARRIER" or "HEMOKINESIS")
         {
             note = "全期高费效比扎实中坚卡";
             return 9.0;
         }
 
-        if (id is "INFLAME" or "STONE_ARMOR" or "CRUELTY" or "TANK" or "UNMOVABLE" or "AGGRESSION" or "JUGGERNAUT")
+        if (id is "INFLAME" or "STONE_ARMOR" or "CRUELTY" or "TANK" or "UNMOVABLE" or "JUGGERNAUT")
         {
             note = "稳定跨回合攻防强化能力";
             return 11.0;
@@ -618,8 +842,219 @@ public static class DraftSynergyRanker
 
         if (id is "SECOND_WIND")
         {
+            if (existingCopies >= 1)
+            {
+                note = "已有重振精神，多张易互相烧牌卡手";
+                return 0.0;
+            }
             note = "批量清理状态/技能牌并转化高额格挡";
             return 12.0 + (trueExhaustPayoffs > 0 ? 8.0 : 0.0);
+        }
+
+        return 0.0;
+    }
+
+    private static double ScoreBossMatchup(
+        CardSnapshot card,
+        string id,
+        string bossIdUpper,
+        int actNumber,
+        int aoeCount,
+        out string? note)
+    {
+        note = null;
+        int totalDmg = card.BaseDamage * Math.Max(1, card.Hits);
+        bool isStatusCleanup =
+            card.ExhaustsNonAttackHandCards ||
+            card.ExhaustsSelectedHandCards > 0 ||
+            card.ExhaustsAllOtherHandCards ||
+            id is "EVOLVE" or "FIRE_BREATHING" or "FEEL_NO_PAIN" or "DARK_EMBRACE";
+        bool isMitigation = card.AppliesWeak > 0 || card.AppliesStrengthDown > 0;
+        bool isScaling = IsTrueBossScalingEngine(card);
+
+        // --- Act 1 Overgrowth ---
+        if (bossIdUpper.Contains("VANTOM"))
+        {
+            if (isStatusCleanup)
+            {
+                note = "针对墨影幻灵：消化/利用塞入的伤口";
+                return 9.0;
+            }
+            if (card.Category == CardCategory.Attack && card.Hits >= 2)
+            {
+                note = "针对墨影幻灵：多段快速破滑腻";
+                return 8.0;
+            }
+            if (isMitigation)
+            {
+                note = "针对墨影幻灵：虚弱/降力压制双段重击";
+                return 6.0;
+            }
+            return 0.0;
+        }
+
+        if (bossIdUpper.Contains("CEREMONIAL_BEAST"))
+        {
+            if (card.AppliesVulnerable > 0 || totalDmg >= 12)
+            {
+                note = "针对仪式巨兽：高爆发快速触发犁冲眩晕";
+                return 7.0;
+            }
+            if (card.EffectiveBlock >= 10 || card.AppliesWeak > 0)
+            {
+                note = "针对仪式巨兽：扎实格挡/虚弱扛重击";
+                return 7.0;
+            }
+            return 0.0;
+        }
+
+        if (bossIdUpper.Contains("THE_KIN"))
+        {
+            if (card.Roles.HasFlag(CardRoles.AoE))
+            {
+                note = "针对宗族多怪Boss：群伤大幅降低战损";
+                return aoeCount <= 1 ? 14.0 : 6.0;
+            }
+            return 0.0;
+        }
+
+        // --- Act 1 Underdocks ---
+        if (bossIdUpper.Contains("WATERFALL_GIANT"))
+        {
+            if (card.EffectiveBlock >= 12 || card.GainsBuffer > 0 || card.GainsIntangible > 0 || card.ExhaustsNonAttackHandCards)
+            {
+                note = "针对瀑布巨人：高单回合防线扛亡语蒸汽爆炸";
+                return 9.0;
+            }
+            if (isScaling || totalDmg >= 14)
+            {
+                note = "针对瀑布巨人：爆发压缩蒸汽增压回合";
+                return 7.0;
+            }
+            return 0.0;
+        }
+
+        if (bossIdUpper.Contains("SOUL_FYSH"))
+        {
+            if (isStatusCleanup)
+            {
+                note = "针对灵魂异鱼：清理呼唤状态牌免受-6扣血";
+                return 11.0;
+            }
+            if ((card.Category == CardCategory.Attack && card.Hits >= 2) || card.AppliesPoison > 0 || isScaling)
+            {
+                note = "针对灵魂异鱼：穿透无实体/长战成长";
+                return 7.0;
+            }
+            return 0.0;
+        }
+
+        if (bossIdUpper.Contains("LAGAVULIN"))
+        {
+            if (card.Category == CardCategory.Power || isScaling)
+            {
+                note = "针对乐嘉母体：利用沉睡3回合展开成长能力";
+                return 11.0;
+            }
+            if (isMitigation || card.AppliesVulnerable > 0)
+            {
+                note = "针对乐嘉母体：易伤/减伤应对觉醒后减益与多段";
+                return 6.0;
+            }
+            return 0.0;
+        }
+
+        // --- Act 2 Hive ---
+        if (bossIdUpper.Contains("INSATIABLE"))
+        {
+            if (isScaling || card.AppliesVulnerable > 0 || totalDmg >= 14)
+            {
+                note = "针对无厌沙虫：补足流沙坑竞速输出";
+                return 8.0;
+            }
+            return 0.0;
+        }
+
+        if (bossIdUpper.Contains("KAISER_CRAB"))
+        {
+            if (card.Roles.HasFlag(CardRoles.AoE) || isMitigation || isScaling)
+            {
+                note = "针对帝皇蟹：双钳压制与减伤";
+                return 7.0;
+            }
+            return 0.0;
+        }
+
+        if (bossIdUpper.Contains("KNOWLEDGE_DEMON"))
+        {
+            if (isScaling || isStatusCleanup || (card.Roles.HasFlag(CardRoles.Draw) && card.DrawAmount >= 2))
+            {
+                note = "针对知识恶魔：长线成长与过牌清理";
+                return 7.0;
+            }
+            return 0.0;
+        }
+
+        // --- Act 3 Glory ---
+        if (bossIdUpper.Contains("QUEEN"))
+        {
+            bool isNonFrailDefOrMultiCounter =
+                card.AppliesStrengthDown > 0 ||
+                card.GainsIntangible > 0 ||
+                card.GainsBuffer > 0 ||
+                card.GainsPlating >= 3 ||
+                card.PerTurnBlock >= 5 ||
+                id is "FLAME_BARRIER" or "FEEL_NO_PAIN" or "BARRICADE" or "IMPERVIOUS";
+            if (isNonFrailDefOrMultiCounter)
+            {
+                note = "针对女王：能力产甲/降力/免伤不受99脆弱削弱且克制多段";
+                return 13.0;
+            }
+            if (isScaling || (card.Cost >= 2 && (totalDmg >= 18 || card.EffectiveBlock >= 15)))
+            {
+                note = "针对女王：高单卡价值契合束缚锁链每回合限打1张";
+                return 9.0;
+            }
+            if (card.Category == CardCategory.Skill && !card.CostsX && card.Cost == 1 &&
+                card.EffectiveBlock > 0 && card.EffectiveBlock <= 9 &&
+                card.DrawAmount == 0 && card.AppliesWeak == 0 && card.AppliesStrengthDown == 0 &&
+                !card.ExhaustsNonAttackHandCards)
+            {
+                note = "针对女王：永久99脆弱下低模1费纯防牌严重缩水";
+                return -8.0;
+            }
+            return 0.0;
+        }
+
+        if (bossIdUpper.Contains("TEST_SUBJECT"))
+        {
+            if (isScaling || card.PerTurnBlock >= 4 || card.PerTurnStrength >= 1 || id is "FEED" or "REAPER")
+            {
+                note = "针对实验体三阶段持久战：刚需永久成长/续航上限";
+                return 13.0;
+            }
+            return 0.0;
+        }
+
+        if (bossIdUpper.Contains("AEONGLASS"))
+        {
+            if (isStatusCleanup)
+            {
+                note = "针对永世沙漏：消耗清理枯萎状态牌";
+                return 10.0;
+            }
+            if (isScaling || totalDmg >= 18)
+            {
+                note = "针对永世沙漏512高血：刚需爆发与长线成长";
+                return 10.0;
+            }
+            if (card.BaseDamage == 0 && card.EffectiveBlock == 0 && card.DrawAmount == 0 &&
+                (card.AppliesVulnerable == 1 || card.AppliesWeak == 1))
+            {
+                note = "永世沙漏自带3层人工制品，单层纯负面易被吃掉";
+                return -6.0;
+            }
+            return 0.0;
         }
 
         return 0.0;

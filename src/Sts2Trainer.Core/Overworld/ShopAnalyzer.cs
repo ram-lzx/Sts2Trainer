@@ -46,7 +46,8 @@ public static class ShopAnalyzer
         int playerMaxHp,
         int currentPotionCount,
         int maxPotionSlots,
-        int postCombatHeal = 0)
+        int postCombatHeal = 0,
+        string? actBossId = null)
     {
         var affordable = items.Where(i => i.IsAffordable && i.Cost <= gold).ToList();
         if (affordable.Count == 0) return null;
@@ -67,7 +68,8 @@ public static class ShopAnalyzer
                 actIndex,
                 playerHp,
                 playerMaxHp,
-                postCombatHeal);
+                postCombatHeal,
+                actBossId: actBossId);
 
             var scoreById = draftEval.RankedOptions
                 .Where(r => !r.IsSkip)

@@ -260,6 +260,14 @@ public static class EnemyTacticsClassifier
                 {
                     pressure += 0.45;
                 }
+                else if (norm == "CHAINS_OF_BINDING" || norm.Contains("CHAINS_OF_BINDING"))
+                {
+                    pressure += 0.25;
+                }
+                else if (norm == "VULNERABLE" && p.Amount >= 50)
+                {
+                    pressure += 0.25;
+                }
             }
         }
 
@@ -310,6 +318,11 @@ public static class EnemyTacticsClassifier
                 if (norm == "SANDPIT" || norm.Contains("SANDPIT"))
                 {
                     string alert = $"我方受流沙坑({p.Amount}，倒计时必杀竞速优先)";
+                    if (!alerts.Contains(alert)) alerts.Add(alert);
+                }
+                else if (norm == "CHAINS_OF_BINDING" || norm.Contains("CHAINS_OF_BINDING"))
+                {
+                    const string alert = "我方受束缚锁链(每回合最多打1张束缚牌，精选最高价值束缚牌)";
                     if (!alerts.Contains(alert)) alerts.Add(alert);
                 }
             }

@@ -63,7 +63,8 @@ public sealed record PlayerDefensePowers(
     bool NoBlock = false,
     bool RetainsBlock = false,
     int FreeAttackStacks = 0,
-    int FreeCardStacks = 0);
+    int FreeCardStacks = 0,
+    bool NoDraw = false);
 
 public sealed record AttackHitGroup(int SingleDamage, int Repeats)
 {
@@ -115,7 +116,9 @@ public sealed record EnemyCombatSnapshot(
     IReadOnlyList<AttackHitGroup>? AttackHits = null,
     IReadOnlyList<PowerInfoSnapshot>? AllPowers = null,
     string IntentSummary = "",
-    IReadOnlyList<string>? RecentIntentHistory = null)
+    IReadOnlyList<string>? RecentIntentHistory = null,
+    int HardToKillCap = -1,
+    bool IsMinion = false)
 {
     public IReadOnlyList<AttackHitGroup> SafeHits => AttackHits ?? Array.Empty<AttackHitGroup>();
     public IReadOnlyList<PowerInfoSnapshot> SafePowers => AllPowers ?? Array.Empty<PowerInfoSnapshot>();
@@ -210,7 +213,15 @@ public sealed record CardSnapshot(
     int ExhaustsSelectedHandCards = 0,
     bool RandomAutoPlayTopDeckAndExhaust = false,
     bool ConditionAlreadyMet = false,
-    bool RequiresOnlyCardInHand = false)
+    bool RequiresOnlyCardInHand = false,
+    // v3.8: NoDraw enforcement & cross-class mechanic gating
+    bool AppliesNoDraw = false,
+    bool IsOffClass = false,
+    bool RequiresOsty = false,
+    bool RequiresMelody = false,
+    bool RequiresOrbs = false,
+    bool RequiresStarsOnly = false,
+    bool IsBound = false)
 {
     public bool LeavesCycleAfterFirstPlay =>
         Category == CardCategory.Power || Dynamics.HasFlag(CardDynamics.Exhaust);
@@ -261,7 +272,14 @@ public sealed record PotionSnapshot(
     bool GrantsIntangibleOrBuffer = false,
     string Rarity = "Common",
     int StrengthDown = 0,
-    int DamageReductionPercent = 0);
+    int DamageReductionPercent = 0,
+    int Thorns = 0,
+    int Plating = 0,
+    int Regen = 0,
+    int Ritual = 0,
+    int Clarity = 0,
+    int Buffer = 0,
+    int BlockNextTurn = 0);
 
 public sealed record CombatSnapshot(
     string EncounterId,

@@ -21,13 +21,35 @@ public static class UndoChoiceHooks
 {
     [HarmonyPatch(typeof(CardSelectCmd), "ShouldSelectLocalCard")]
     [HarmonyPrefix]
-    public static bool BeforeShouldSelectLocalCard(ref bool __result)
+    public static bool BeforeShouldSelectLocalCard(Player player, ref bool __result)
     {
-        if (UndoSandboxController.IsFastForwardingUndo)
+        if (!UndoSandboxController.IsFastForwardingUndo)
         {
-            __result = false;
-            return false;
+            return true;
         }
+
+        try
+        {
+            PlayerChoiceSynchronizer pcs = RunManager.Instance.PlayerChoiceSynchronizer;
+            var players = RunManager.Instance.DebugOnlyGetState();
+            int slotIdx = players != null ? players.GetPlayerSlotIndex(player) : 0;
+            if (slotIdx >= 0 && slotIdx < pcs.ChoiceIds.Count && pcs.ChoiceIds[slotIdx] > 0)
+            {
+                uint lastReserved = pcs.ChoiceIds[slotIdx] - 1;
+                if (UndoSandboxController.HasFastForwardChoice(lastReserved))
+                {
+                    __result = false;
+                    return false;
+                }
+                Log.Warn($"[Sts2Trainer] UndoChoiceHooks missing recorded choiceId={lastReserved}; falling back to local selection UI.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[Sts2Trainer] UndoChoiceHooks check error: {ex.Message}");
+        }
+
+        // Safe fallback: let local player select rather than throwing in WaitForRemoteChoice and softlocking!
         return true;
     }
 

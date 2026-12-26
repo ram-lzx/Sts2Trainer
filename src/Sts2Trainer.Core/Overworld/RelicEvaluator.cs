@@ -87,6 +87,13 @@ public static class RelicEvaluator
             return basicCards >= 3 ? 88 : 74;
         }
 
+        if (id.Contains("KALEIDOSCOPE") || title.Contains("万花筒"))
+        {
+            // High variance Ancient blessing: adds 2 off-class cards; can hit crazy cross-class payoffs (e.g. Dark Embrace in Shiv)
+            // but risks diluting early Act 1 synergy with dead mechanics. Rate conservatively below reliable stats/relics.
+            return 54;
+        }
+
         double score = 72.0;
 
         // 2. Per-turn Energy Boss/Ancient Relics (+1 [E] every turn)

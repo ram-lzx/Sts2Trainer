@@ -224,14 +224,32 @@ public static class BenchmarkCombatDriver
         int hpLost = Math.Max(0, combatStartHp - endHp);
         BenchmarkConfig.TotalCombatHpLost += hpLost;
 
+        string encDisplay = !string.IsNullOrWhiteSpace(BenchmarkConfig.LastEncounterTitle) &&
+                            BenchmarkConfig.LastEncounterTitle != BenchmarkConfig.LastEncounterId
+            ? $"{BenchmarkConfig.LastEncounterTitle}/{BenchmarkConfig.LastEncounterId}"
+            : BenchmarkConfig.LastEncounterId;
+
         if (!player.Creature.IsDead && !(runState?.IsGameOver ?? false))
         {
             BenchmarkConfig.CombatsWon++;
-            AutoSlayLog.Action($"[Bench] Combat WON ({BenchmarkConfig.LastEncounterId}, HP {combatStartHp}->{endHp}, -{hpLost})");
+            string unusedPotInfo = "";
+            if (hpLost >= 15)
+            {
+                try
+                {
+                    var pots = player.Potions
+                        .Where(p => p != null)
+                        .Select(p => { try { return p.Title.GetFormattedText(); } catch { return p.Id.Entry; } })
+                        .ToList();
+                    if (pots.Count > 0) unusedPotInfo = $" | 未用药水:[{string.Join(",", pots)}]";
+                }
+                catch { }
+            }
+            AutoSlayLog.Action($"[Bench] Combat WON ({encDisplay}, HP {combatStartHp}->{endHp}, -{hpLost}){unusedPotInfo}");
         }
         else
         {
-            AutoSlayLog.Action($"[Bench] Player DIED in {BenchmarkConfig.LastEncounterId} (Act {BenchmarkConfig.LastActIndex + 1}, Floor {BenchmarkConfig.LastFloor})");
+            AutoSlayLog.Action($"[Bench] Player DIED in {encDisplay} (Act {BenchmarkConfig.LastActIndex + 1}, Floor {BenchmarkConfig.LastFloor})");
             BenchmarkConfig.WriteRunResult(runState, victory: false, outcome: "defeat");
         }
     }
@@ -338,6 +356,22 @@ public static class BenchmarkCombatDriver
             {
                 List<Creature> hittable = cs.HittableEnemies.Where(e => e.IsAlive).ToList();
                 if (hittable.Count == 0) return null;
+
+                // For vulnerable potions, target highest-HP alive enemy that isn't already Vulnerable!
+                if (potion.Id.Entry.Contains("VULNERABLE", StringComparison.OrdinalIgnoreCase) ||
+                    potion.Id.Entry.Contains("FEAR", StringComparison.OrdinalIgnoreCase))
+                {
+                    EnemyCombatSnapshot? unvulnTarget = snap.Enemies
+                        .Where(e => e.Hp > 0 && e.Vulnerable == 0)
+                        .OrderByDescending(e => e.Hp + e.Block)
+                        .FirstOrDefault()
+                        ?? snap.Enemies.Where(e => e.Hp > 0).OrderByDescending(e => e.Hp + e.Block).FirstOrDefault();
+                    if (unvulnTarget != null && unvulnTarget.Index >= 0 && unvulnTarget.Index < cs.Enemies.Count)
+                    {
+                        Creature c = cs.Enemies[unvulnTarget.Index];
+                        if (c.IsAlive && hittable.Contains(c)) return c;
+                    }
+                }
 
                 // For debuff/weak/damage-reduction potions, target the highest attacking threat!
                 bool isDefensiveDebuff = potion.Id.Entry.Contains("WEAK", StringComparison.OrdinalIgnoreCase) ||

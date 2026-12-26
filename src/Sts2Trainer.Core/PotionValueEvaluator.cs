@@ -257,6 +257,9 @@ public static class PotionValueEvaluator
         int totalEnemyHp = snap.Enemies.Sum(e => Math.Max(0, e.Hp) + Math.Max(0, e.Block));
         int remainingEnemyHpGap = Math.Max(0, totalEnemyHp - bestDmgDealt);
         int netVulnerableHpLoss = Math.Max(0, bestHpLost - Math.Min(bestHpLost, snap.PostCombatHeal / 2));
+        int incomingHitsThisTurn = snap.Enemies
+            .Where(e => e.Hp > 0)
+            .Sum(e => e.SafeHits.Sum(h => h.Repeats));
 
         foreach (PotionSnapshot p in activePotions)
         {
@@ -284,31 +287,40 @@ public static class PotionValueEvaluator
             {
                 int foulDmg = Math.Max(12, p.Damage);
                 bool killsSelf = snap.PlayerHp <= bestHpLost + foulDmg + 4;
-                if (killsSelf || (snap.ActIndex < 2 && !alreadyFullLethal))
+                bool cleanFinisher = !killsSelf && !alreadyFullLethal &&
+                                     remainingEnemyHpGap > 0 && remainingEnemyHpGap <= foulDmg &&
+                                     snap.PlayerHp > bestHpLost + foulDmg + 12;
+                if (!cleanFinisher)
                 {
-                    results.Add(new PotionDecision(p, tier, 0.0, threshold, false, "污浊药水会自伤12点，留到商店砸商人换100金更赚"));
+                    results.Add(new PotionDecision(p, tier, 0.0, threshold, false, "污浊药水会自伤12点，留到商店砸商人换100金或安全斩杀更赚"));
                     continue;
                 }
             }
 
             int savedByStrDown = EstimateStrengthDownHpSaved(snap, p, barkMult, bestHpLost);
             int savedByDmgRed = EstimateDamageReductionHpSaved(snap, p, barkMult, bestHpLost);
+            bool isFortifier = id.Contains("FORTIFIER");
+            int fortifierAddedBlk = isFortifier ? snap.PlayerBlock * 2 * barkMult : 0;
 
-            // Special Case 2: Lethal survival emergency (includes SHACKLING_POTION & BEETLE_JUICE!)
+            // Special Case 2: Lethal survival emergency (includes SHACKLING_POTION, BEETLE_JUICE, FORTIFIER & SKILL_POTION!)
             if (bestHpLost >= snap.PlayerHp)
             {
                 bool canSave = p.GrantsIntangibleOrBuffer ||
                                (p.Block * barkMult + snap.PlayerHp > bestHpLost) ||
+                               (isFortifier && fortifierAddedBlk > 0 && fortifierAddedBlk + snap.PlayerHp > bestHpLost) ||
                                (p.Heal * barkMult + snap.PlayerHp > bestHpLost) ||
                                (savedByStrDown > 0 && bestHpLost - savedByStrDown < snap.PlayerHp) ||
                                (savedByDmgRed > 0 && bestHpLost - savedByDmgRed < snap.PlayerHp) ||
-                               p.Weak > 0;
+                               p.Weak > 0 ||
+                               id.Contains("SKILL_POTION");
                 if (canSave)
                 {
                     string saveDetail = savedByStrDown > 0 ? $"降力省{savedByStrDown}血"
                         : savedByDmgRed > 0 ? $"减伤省{savedByDmgRed}血"
                         : p.GrantsIntangibleOrBuffer ? "无实体免伤"
+                        : isFortifier && fortifierAddedBlk > 0 ? $"三倍护甲+{fortifierAddedBlk}甲"
                         : p.Block > 0 ? $"+{p.Block * barkMult}甲"
+                        : id.Contains("SKILL_POTION") ? "0费技能找保命牌"
                         : "保命";
                     results.Add(new PotionDecision(p, tier, 999.0, threshold, true,
                         $"致命危机(预计掉{bestHpLost})：立刻交【{p.Title}】({saveDetail})保命！"));
@@ -321,7 +333,45 @@ public static class PotionValueEvaluator
             string reasonTag = "";
 
             // A) Intangible / Buffer mitigation EV
-            if (p.GrantsIntangibleOrBuffer && bestHpLost > 0)
+            bool isBufferPotion = p.Buffer > 0 || id.Contains("LUCKY_TONIC");
+            if (isBufferPotion)
+            {
+                int bufStacks = Math.Max(1, p.Buffer) * barkMult;
+                if (bestHpLost > 0)
+                {
+                    int maxSingleHit = snap.Enemies
+                        .Where(e => e.Hp > 0 && !CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison))
+                        .SelectMany(e => e.SafeHits)
+                        .Select(h => h.SingleDamage)
+                        .DefaultIfEmpty(bestHpLost)
+                        .Max();
+                    int mitigated = bufStacks >= 2
+                        ? bestHpLost
+                        : Math.Min(bestHpLost, Math.Max(maxSingleHit, bestHpLost));
+                    double bufEv = mitigated;
+                    if (snap.RoomTypeTag == "Monster" && bestHpLost <= snap.PostCombatHeal + 4)
+                    {
+                        bufEv = Math.Max(0, bestHpLost - snap.PostCombatHeal);
+                    }
+                    if (bufEv > ev - orniBonus)
+                    {
+                        ev = bufEv + orniBonus;
+                        reasonTag = $"缓冲{bufStacks}层抵挡重击约省{mitigated}血";
+                    }
+                }
+                else if (!alreadyFullLethal && snap.RoundNumber <= 2 &&
+                         (snap.RoomTypeTag == "Boss" || (snap.RoomTypeTag == "Elite" && snap.ActIndex >= 2)))
+                {
+                    // Buffer persists across turns until consumed, so proactive use in Boss / Act 3 Elite never wastes it
+                    double proactiveBufEv = (snap.RoomTypeTag == "Boss" ? 18.0 : 14.0) * Math.Min(2, bufStacks);
+                    if (proactiveBufEv > ev - orniBonus)
+                    {
+                        ev = proactiveBufEv + orniBonus;
+                        reasonTag = $"预挂{bufStacks}层缓冲跨回合防重击";
+                    }
+                }
+            }
+            else if (p.GrantsIntangibleOrBuffer && bestHpLost > 0)
             {
                 int totalHits = Math.Max(1, snap.Enemies.Sum(e => e.SafeHits.Sum(h => h.Repeats)));
                 int mitigated = Math.Max(0, bestHpLost - totalHits);
@@ -356,15 +406,30 @@ public static class PotionValueEvaluator
                 }
             }
 
-            // C) Block / Heal / Weak defense EV
+            // C) Block / BlockNextTurn (Ship in a Bottle) / Heal / Weak defense EV
             if (p.Block > 0 && bestHpLost > 0)
             {
                 int saved = Math.Min(bestHpLost, p.Block * barkMult);
-                double blkEv = saved + orniBonus;
+                double nextTurnBonus = (p.BlockNextTurn > 0 && !alreadyFullLethal && estimatedRemainingTurns >= 2.0)
+                    ? p.BlockNextTurn * barkMult * 0.72
+                    : 0.0;
+                double blkEv = saved + nextTurnBonus + orniBonus;
                 if (blkEv > ev)
                 {
                     ev = blkEv;
-                    reasonTag = $"+{p.Block * barkMult}甲省{saved}血";
+                    reasonTag = nextTurnBonus > 0
+                        ? $"+{p.Block * barkMult}甲(省{saved}血)+次轮{p.BlockNextTurn * barkMult}甲"
+                        : $"+{p.Block * barkMult}甲省{saved}血";
+                }
+            }
+            else if (p.BlockNextTurn > 0 && !alreadyFullLethal && estimatedRemainingTurns >= 2.0 &&
+                     snap.RoomTypeTag is "Boss" or "Elite" && bestHpLost >= 4)
+            {
+                double nextTurnEv = Math.Min(bestHpLost, p.Block * barkMult) + p.BlockNextTurn * barkMult * 0.72 + orniBonus;
+                if (nextTurnEv > ev)
+                {
+                    ev = nextTurnEv;
+                    reasonTag = $"当轮+{p.Block * barkMult}甲+次轮{p.BlockNextTurn * barkMult}甲";
                 }
             }
 
@@ -425,44 +490,411 @@ public static class PotionValueEvaluator
             }
 
             // E) Scaling / Tempo potions in multi-turn / high-stakes fights
+            // E.0) Thorns Potion (Liquid Bronze) — huge counter against high multi-hit enemies (e.g. Entomancer 3x7)!
+            if (p.Thorns > 0 && !alreadyFullLethal && snap.Enemies.Count > 0)
+            {
+                int thornsStacks = p.Thorns * barkMult;
+                int immediateThornsDmg = thornsStacks * incomingHitsThisTurn;
+                double thornsEv;
+                string thornsReason;
+                if (incomingHitsThisTurn >= 4)
+                {
+                    thornsEv = immediateThornsDmg * 1.45 +
+                               thornsStacks * Math.Min(3.5, Math.Max(1.0, estimatedRemainingTurns - 1.0)) * (incomingHitsThisTurn * 0.55) +
+                               8.0 + orniBonus;
+                    thornsReason = $"反伤{thornsStacks}×{incomingHitsThisTurn}段={immediateThornsDmg}伤(克制高频多段)";
+                }
+                else if (incomingHitsThisTurn >= 2)
+                {
+                    thornsEv = immediateThornsDmg * 1.15 +
+                               thornsStacks * Math.Min(4.0, estimatedRemainingTurns) * 1.8 + orniBonus;
+                    thornsReason = $"反伤{thornsStacks}×{incomingHitsThisTurn}段={immediateThornsDmg}伤+持续反伤";
+                }
+                else
+                {
+                    thornsEv = thornsStacks * Math.Min(3.0, estimatedRemainingTurns) * 1.2 + orniBonus;
+                    thornsReason = $"反伤{thornsStacks}(敌方段数少)";
+                }
+
+                if (thornsEv > ev)
+                {
+                    ev = thornsEv;
+                    reasonTag = thornsReason;
+                }
+            }
+
+            // E.1) Plating Potion (Heart of Iron) — Frail-immune end-of-turn Block every turn!
+            int effPlating = p.Plating > 0 ? p.Plating : (id.Contains("HEART_OF_IRON") ? 7 : 0);
+            if (effPlating > 0 && !alreadyFullLethal && snap.RoundNumber <= 3)
+            {
+                int plating = effPlating * barkMult;
+                double effectiveTurns = Math.Min(6.0, Math.Max(1.5, estimatedRemainingTurns));
+                double frailMult = snap.PlayerPowers.Frail > 0 ? 1.25 : 1.0;
+                double platingEv = 0.0;
+                if (snap.RoomTypeTag == "Boss")
+                {
+                    platingEv = plating * effectiveTurns * 0.85 * frailMult +
+                                (bestHpLost > 0 ? Math.Min(bestHpLost, plating) * 0.45 : 0.0) + orniBonus;
+                }
+                else if (snap.RoomTypeTag == "Elite")
+                {
+                    platingEv = plating * Math.Min(4.5, effectiveTurns) * 0.75 * frailMult +
+                                (bestHpLost > 0 ? Math.Min(bestHpLost, plating) * 0.45 : 0.0) + orniBonus;
+                }
+                else if (netVulnerableHpLoss >= 12 || bestHpLost >= 18)
+                {
+                    platingEv = Math.Min(bestHpLost, plating) +
+                                plating * Math.Min(3.0, Math.Max(0.0, effectiveTurns - 1.0)) * 0.55 + orniBonus;
+                }
+
+                if (platingEv > ev)
+                {
+                    ev = platingEv;
+                    reasonTag = snap.PlayerPowers.Frail > 0
+                        ? $"覆甲+{plating}(无视脆弱吃满长战)"
+                        : $"覆甲+{plating}持续每回合防战损";
+                }
+            }
+
+            // E.2) Regen Potion — cumulative decaying heal (r + (r-1) + ... over remaining turns)
+            int effRegen = p.Regen > 0 ? p.Regen : (id.Contains("REGEN_POTION") ? 5 : 0);
+            if (effRegen > 0 && !alreadyFullLethal)
+            {
+                int r = effRegen * barkMult;
+                int ticks = Math.Min(r, (int)Math.Ceiling(Math.Max(1.0, estimatedRemainingTurns)));
+                int rawHeal = ticks * (2 * r - ticks + 1) / 2;
+                int missingHp = Math.Max(0, snap.PlayerMaxHp - snap.PlayerHp);
+                int effectiveHeal = Math.Min(rawHeal, missingHp + Math.Min(bestHpLost, 15) + (snap.RoomTypeTag is "Boss" or "Elite" ? 10 : 0));
+                if (snap.RoomTypeTag == "Monster" && snap.PlayerHp + snap.PostCombatHeal >= snap.PlayerMaxHp - 4)
+                {
+                    effectiveHeal = Math.Max(0, effectiveHeal - snap.PostCombatHeal);
+                }
+                if (effectiveHeal >= 8)
+                {
+                    double regenEv = effectiveHeal * 1.05 + orniBonus;
+                    if (regenEv > ev)
+                    {
+                        ev = regenEv;
+                        reasonTag = $"再生{r}预计回复约{effectiveHeal}血";
+                    }
+                }
+            }
+
+            // E.3) Ritual Potion (Mazaleth's Gift) — permanent +Ritual Strength every turn
+            int effRitual = p.Ritual > 0 ? p.Ritual : (id.Contains("MAZALETHS_GIFT") ? 1 : 0);
+            if (effRitual > 0 && !alreadyFullLethal && snap.RoundNumber <= 2)
+            {
+                double t = Math.Min(6.0, Math.Max(1.0, estimatedRemainingTurns));
+                double avgStr = effRitual * barkMult * (t * (t - 1.0) / 2.0);
+                double ritualEv = avgStr * 2.2 + orniBonus;
+                if (ritualEv > ev)
+                {
+                    ev = ritualEv;
+                    reasonTag = $"仪式+{effRitual * barkMult}每回合持续叠力量";
+                }
+            }
+
+            // E.4) Clarity Potion — immediate Draw + 1 extra draw per turn for Clarity turns
+            int effClarity = p.Clarity > 0 ? p.Clarity : (id.Contains("CLARITY") ? 3 : 0);
+            if (effClarity > 0 && !alreadyFullLethal && snap.RoundNumber <= 3 &&
+                (snap.RoomTypeTag is "Boss" or "Elite" || netVulnerableHpLoss >= 10))
+            {
+                int immediateDraw = Math.Max(1, p.Draw);
+                double futureExtraDraws = Math.Min(effClarity, Math.Max(1.0, estimatedRemainingTurns - 1.0));
+                double clarityEv = (immediateDraw * 4.0 + futureExtraDraws * 4.2) * barkMult +
+                                   (snap.RoomTypeTag == "Boss" ? 4.0 : 0.0) + orniBonus;
+                if (clarityEv > ev)
+                {
+                    ev = clarityEv;
+                    reasonTag = $"明晰抽{immediateDraw}+后续{effClarity}回合每轮多抽1";
+                }
+            }
+
+            // E.5) Blessing of the Forge — upgrade entire hand in Boss/Elite
+            if (!alreadyFullLethal && id.Contains("BLESSING_OF_THE_FORGE") &&
+                snap.RoundNumber <= 3 && snap.RoomTypeTag is "Boss" or "Elite")
+            {
+                int unupgradedCount = snap.Hand.Count(c =>
+                    !c.IsUpgraded && c.IsPlayable &&
+                    c.Category is CardCategory.Attack or CardCategory.Skill or CardCategory.Power);
+                if (unupgradedCount >= 3)
+                {
+                    double forgeEv = unupgradedCount * 4.2 + (snap.RoomTypeTag == "Boss" ? 5.0 : 0.0) + orniBonus;
+                    if (forgeEv > ev)
+                    {
+                        ev = forgeEv;
+                        reasonTag = $"当轮升级手牌{unupgradedCount}张抢节奏";
+                    }
+                }
+            }
+
+            // E.6) Powdered Demise — high DoT/turn in multi-turn Boss/Elite fights
+            if (!alreadyFullLethal && id.Contains("POWDERED_DEMISE") &&
+                snap.RoundNumber <= 3 && snap.RoomTypeTag is "Boss" or "Elite")
+            {
+                double demiseEv = 9.0 * barkMult * Math.Min(4.5, estimatedRemainingTurns) * 0.65 + orniBonus;
+                if (demiseEv > ev)
+                {
+                    ev = demiseEv;
+                    reasonTag = $"施加消亡持续每回合造成{9 * barkMult}伤";
+                }
+            }
+
+            // E.7) Cosmic Concoction — 3 upgraded colorless cards to hand
+            if (!alreadyFullLethal && id.Contains("COSMIC_CONCOCTION") &&
+                (snap.RoomTypeTag is "Boss" or "Elite" || netVulnerableHpLoss >= 12))
+            {
+                double cosmicEv = (snap.RoomTypeTag == "Boss" ? 22.0 : 17.0) + orniBonus;
+                if (cosmicEv > ev)
+                {
+                    ev = cosmicEv;
+                    reasonTag = "生成3张已升级无色牌打开上限";
+                }
+            }
+
             if (snap.RoundNumber <= 2 && !alreadyFullLethal)
             {
-                if (p.Strength > 0)
+                // Combined Str+Dex (e.g. Fysh Oil) — sum instead of taking max!
+                if (p.Strength > 0 && p.Dexterity > 0)
                 {
-                    double scaleEv = p.Strength * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.1;
-                    if (scaleEv + orniBonus > ev)
+                    double combinedStatEv =
+                        p.Strength * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.1 +
+                        p.Dexterity * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.3;
+                    if (combinedStatEv + orniBonus > ev)
                     {
-                        ev = scaleEv + orniBonus;
-                        reasonTag = $"+{p.Strength * barkMult}力吃满长战";
+                        ev = combinedStatEv + orniBonus;
+                        reasonTag = $"+{p.Strength * barkMult}力+{p.Dexterity * barkMult}敏吃满长战";
                     }
                 }
-                if (p.Dexterity > 0)
+                else
                 {
-                    double scaleEv = p.Dexterity * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.3;
-                    if (scaleEv + orniBonus > ev)
+                    if (p.Strength > 0)
                     {
-                        ev = scaleEv + orniBonus;
-                        reasonTag = $"+{p.Dexterity * barkMult}敏吃满长战";
+                        double scaleEv = p.Strength * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.1;
+                        if (scaleEv + orniBonus > ev)
+                        {
+                            ev = scaleEv + orniBonus;
+                            reasonTag = $"+{p.Strength * barkMult}力吃满长战";
+                        }
+                    }
+                    if (p.Dexterity > 0)
+                    {
+                        double scaleEv = p.Dexterity * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.3;
+                        if (scaleEv + orniBonus > ev)
+                        {
+                            ev = scaleEv + orniBonus;
+                            reasonTag = $"+{p.Dexterity * barkMult}敏吃满长战";
+                        }
                     }
                 }
-                if (p.Energy > 0 && (netVulnerableHpLoss >= 8 || snap.RoomTypeTag is "Elite" or "Boss"))
+
+                // Combined Energy+Draw (e.g. Cure All) — sum instead of taking max!
+                if (p.Energy > 0 && p.Draw > 0 && (netVulnerableHpLoss >= 8 || snap.RoomTypeTag is "Elite" or "Boss"))
                 {
-                    double scaleEv = p.Energy * barkMult * 5.5 + (netVulnerableHpLoss >= 8 ? 4.0 : 0.0);
-                    if (scaleEv + orniBonus > ev)
+                    double comboTempoEv = p.Energy * barkMult * 5.5 + p.Draw * barkMult * 3.8 +
+                                          (netVulnerableHpLoss >= 8 ? 4.0 : 0.0);
+                    if (comboTempoEv + orniBonus > ev)
                     {
-                        ev = scaleEv + orniBonus;
-                        reasonTag = $"+{p.Energy * barkMult}费抢节奏";
+                        ev = comboTempoEv + orniBonus;
+                        reasonTag = $"+{p.Energy * barkMult}费+抽{p.Draw * barkMult}强抢节奏";
                     }
                 }
-                if (p.Draw > 0 && (netVulnerableHpLoss >= 8 || snap.RoomTypeTag is "Elite" or "Boss"))
+                else
                 {
-                    double scaleEv = p.Draw * barkMult * 3.8 + (netVulnerableHpLoss >= 8 ? 3.0 : 0.0);
-                    if (scaleEv + orniBonus > ev)
+                    if (p.Energy > 0 && (netVulnerableHpLoss >= 8 || snap.RoomTypeTag is "Elite" or "Boss"))
                     {
-                        ev = scaleEv + orniBonus;
-                        reasonTag = $"抽{p.Draw * barkMult}找解牌";
+                        double scaleEv = p.Energy * barkMult * 5.5 + (netVulnerableHpLoss >= 8 ? 4.0 : 0.0);
+                        if (scaleEv + orniBonus > ev)
+                        {
+                            ev = scaleEv + orniBonus;
+                            reasonTag = $"+{p.Energy * barkMult}费抢节奏";
+                        }
+                    }
+                    if (p.Draw > 0 && (netVulnerableHpLoss >= 8 || snap.RoomTypeTag is "Elite" or "Boss"))
+                    {
+                        double scaleEv = p.Draw * barkMult * 3.8 + (netVulnerableHpLoss >= 8 ? 3.0 : 0.0);
+                        if (scaleEv + orniBonus > ev)
+                        {
+                            ev = scaleEv + orniBonus;
+                            reasonTag = $"抽{p.Draw * barkMult}找解牌";
+                        }
                     }
                 }
+            }
+
+            // F) Fortifier (三倍当前格挡 = +2 * PlayerBlock * barkMult) — avoid wasting on tiny chip damage!
+            if (isFortifier && fortifierAddedBlk > 0 && bestHpLost > 0)
+            {
+                int rawSaved = Math.Min(bestHpLost, fortifierAddedBlk);
+                int effectiveSaved = snap.RoomTypeTag == "Monster"
+                    ? Math.Max(0, rawSaved - Math.Min(rawSaved, snap.PostCombatHeal))
+                    : rawSaved;
+                if (effectiveSaved >= 12 || (snap.PlayerPowers.RetainsBlock && fortifierAddedBlk >= 20))
+                {
+                    double fortEv = effectiveSaved + (snap.PlayerPowers.RetainsBlock ? fortifierAddedBlk * 0.45 : 0.0) + orniBonus;
+                    if (fortEv > ev)
+                    {
+                        ev = fortEv;
+                        reasonTag = $"三倍护甲+{fortifierAddedBlk}甲省{rawSaved}血";
+                    }
+                }
+            }
+
+            // G) Vulnerable Potion / Fear Potion — reserve for Elites/Bosses or heavy damage turns
+            if (!alreadyFullLethal && p.Vulnerable > 0 &&
+                (snap.RoomTypeTag is "Boss" or "Elite" || netVulnerableHpLoss >= 10) &&
+                snap.Enemies.Any(e => e.Hp > 0 && e.Vulnerable == 0))
+            {
+                double vulnTurns = Math.Min(p.Vulnerable * barkMult, Math.Max(1.0, estimatedRemainingTurns));
+                double perTurnAmp = snap.RoomTypeTag == "Boss" ? 4.5 : (snap.RoomTypeTag == "Elite" ? 3.2 : 1.5);
+                double vulnEv = Math.Min(12.0, Math.Max(0, bestDmgDealt) * 0.30) + vulnTurns * perTurnAmp + orniBonus;
+                if (vulnEv > ev)
+                {
+                    ev = vulnEv;
+                    reasonTag = $"挂{p.Vulnerable * barkMult}层易伤放大后续爆发";
+                }
+            }
+
+            // H) Card-Generation Potions (Attack / Skill / Power / Colorless — 0-cost this turn!)
+            if (!alreadyFullLethal)
+            {
+                bool isBoss = snap.RoomTypeTag == "Boss";
+                bool isElite = snap.RoomTypeTag == "Elite";
+                if (id.Contains("POWER_POTION") && snap.RoundNumber <= 3 && estimatedRemainingTurns >= 2.5)
+                {
+                    if (isBoss)
+                    {
+                        double genEv = 14.0 + Math.Min(5.0, estimatedRemainingTurns) * 3.0 * barkMult + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费能力牌吃满Boss长战"; }
+                    }
+                    else if (isElite && (snap.ActIndex >= 1 || netVulnerableHpLoss >= 8))
+                    {
+                        double genEv = 10.0 + Math.Min(4.0, estimatedRemainingTurns) * 2.5 * barkMult + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费能力牌吃满精英战"; }
+                    }
+                }
+                else if (id.Contains("SKILL_POTION"))
+                {
+                    if (isBoss)
+                    {
+                        double genEv = 14.0 + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费技能牌找防/过牌"; }
+                    }
+                    else if (isElite && (netVulnerableHpLoss >= 6 || snap.ActIndex >= 2 || beltFull))
+                    {
+                        double genEv = (bestHpLost > 0 ? Math.Min(14.0, bestHpLost * 0.55 + 5.0) : 9.0) + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费技能牌找防/过牌"; }
+                    }
+                    else if (netVulnerableHpLoss >= 10)
+                    {
+                        double genEv = netVulnerableHpLoss * 0.65 + 4.0 + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费技能牌减战损"; }
+                    }
+                }
+                else if (id.Contains("ATTACK_POTION"))
+                {
+                    if (isBoss)
+                    {
+                        double genEv = 13.0 + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费攻击牌提速抢伤害"; }
+                    }
+                    else if (isElite && (netVulnerableHpLoss >= 6 || snap.ActIndex >= 2 || beltFull))
+                    {
+                        double genEv = (bestHpLost > 0 ? Math.Min(14.0, bestHpLost * 0.55 + 5.0) : 9.0) + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费攻击牌提速抢伤害"; }
+                    }
+                    else if (netVulnerableHpLoss >= 10)
+                    {
+                        double genEv = netVulnerableHpLoss * 0.65 + 4.0 + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费攻击牌提速抢斩"; }
+                    }
+                }
+                else if (id.Contains("COLORLESS_POTION"))
+                {
+                    if (isBoss)
+                    {
+                        double genEv = 15.0 + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费无色高上限牌"; }
+                    }
+                    else if (isElite && (netVulnerableHpLoss >= 6 || snap.ActIndex >= 2 || beltFull))
+                    {
+                        double genEv = (bestHpLost > 0 ? Math.Min(14.0, bestHpLost * 0.55 + 5.0) : 9.0) + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费无色高上限牌"; }
+                    }
+                    else if (netVulnerableHpLoss >= 10)
+                    {
+                        double genEv = netVulnerableHpLoss * 0.65 + 4.0 + orniBonus;
+                        if (genEv > ev) { ev = genEv; reasonTag = "白嫖0费无色牌救急"; }
+                    }
+                }
+            }
+
+            bool highLeverageEligible = snap.RoomTypeTag == "Boss" ||
+                                        (snap.RoomTypeTag == "Elite" && (netVulnerableHpLoss >= 8 || snap.ActIndex >= 2)) ||
+                                        (snap.RoomTypeTag == "Monster" && netVulnerableHpLoss >= 16);
+
+            // I) Distilled Chaos (auto-play top 3 cards from draw pile)
+            if (!alreadyFullLethal && highLeverageEligible && id.Contains("DISTILLED_CHAOS") &&
+                (snap.DrawPile.Count + snap.DiscardPile.Count) >= 3)
+            {
+                double chaosEv = (snap.RoomTypeTag == "Boss" ? 22.0 : 18.0) +
+                                 (snap.RoundNumber <= 2 ? 4.0 : 0.0) + orniBonus;
+                if (chaosEv > ev)
+                {
+                    ev = chaosEv;
+                    reasonTag = "免费自动打出牌库顶3张抢爆发节奏";
+                }
+            }
+
+            // J) Duplicator / Duplication (play next high-value card twice)
+            if (!alreadyFullLethal && highLeverageEligible &&
+                (id.Contains("DUPLICATOR") || id.Contains("DUPLICATION") || id.Contains("DUP_POTION")))
+            {
+                bool hasHighValuePlayable = snap.Hand.Any(c =>
+                    c.IsPlayable && !c.CostsX && c.Cost <= snap.Energy &&
+                    (c.Category == CardCategory.Power || c.Cost >= 2 || c.BaseDamage >= 12 || c.EffectiveBlock >= 12 ||
+                     c.Id.Equals("OFFERING", StringComparison.OrdinalIgnoreCase)));
+                if (hasHighValuePlayable)
+                {
+                    bool hasPowerInHand = snap.Hand.Any(c => c.IsPlayable && !c.CostsX && c.Cost <= snap.Energy && c.Category == CardCategory.Power);
+                    double dupEv = 18.0 + (hasPowerInHand ? 10.0 : 5.0) + (snap.RoomTypeTag == "Boss" ? 6.0 : 0.0) + orniBonus;
+                    if (dupEv > ev)
+                    {
+                        ev = dupEv;
+                        reasonTag = "双倍打出手中高价值核心牌";
+                    }
+                }
+            }
+
+            // K) Liquid Memories (fetch 1 card from Discard at 0-cost)
+            if (!alreadyFullLethal && highLeverageEligible && id.Contains("LIQUID_MEMORIES") && snap.DiscardPile.Count > 0)
+            {
+                bool hasHighImpact = snap.DiscardPile.Any(c =>
+                    c.Cost >= 2 || c.Category == CardCategory.Power || c.EffectiveBlock >= 10 || c.BaseDamage >= 14 || c.DrawAmount >= 2);
+                double memEv = (hasHighImpact ? 20.0 : 12.0) + (bestHpLost >= 10 ? 5.0 : 0.0) + orniBonus;
+                if (memEv > ev)
+                {
+                    ev = memEv;
+                    reasonTag = "0费捞回弃牌堆核心牌续节奏";
+                }
+            }
+
+            // L) Act 3 Final Boss Anti-Hoarding Floor — STRICTLY non-reactive potions only!
+            // NEVER dump SHACKLING_POTION / BEETLE_JUICE / FORTIFIER / BLOCK_POTION / GHOST_IN_A_JAR on Turn 1 when enemy deals 0!
+            bool cannotUseNow = (isFortifier && snap.PlayerBlock <= 0) ||
+                                (id.Contains("LIQUID_MEMORIES") && snap.DiscardPile.Count == 0);
+            bool isReactiveDefensive =
+                p.GrantsIntangibleOrBuffer || p.StrengthDown > 0 || p.DamageReductionPercent > 0 ||
+                p.Block > 0 || p.Weak > 0 || p.Heal > 0 || isFortifier ||
+                id.Contains("SHACKLING") || id.Contains("BEETLE_JUICE") || id.Contains("GHOST_IN_A_JAR") ||
+                id.Contains("BLOCK_POTION") || id.Contains("WEAK_POTION") ||
+                id.Contains("LUCKY_TONIC") || id.Contains("STABLE_SERUM") || id.Contains("FOUL_POTION");
+            if (!alreadyFullLethal && !cannotUseNow && !isReactiveDefensive &&
+                snap.RoomTypeTag == "Boss" && snap.ActIndex >= 2 &&
+                snap.RoundNumber >= 2 && snap.RoundNumber <= 5 && ev <= orniBonus + 0.5)
+            {
+                ev = Math.Max(ev, threshold + 1.0);
+                reasonTag = "Act 3 终局Boss战不再囤药";
             }
 
             bool shouldUse = ev >= threshold && ev > orniBonus + 0.5;

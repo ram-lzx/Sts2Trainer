@@ -169,6 +169,11 @@ public static class BenchmarkHooks
         }
     }
 
+    // Unlock true seed-based Boss variety in headless benchmark (prevents BossDiscoveryOrder from forcing Vantom->Insatiable->Queen on every fresh worker!).
+    [HarmonyPatch(typeof(ActModel), nameof(ActModel.ApplyDiscoveryOrderModifications))]
+    [HarmonyPrefix]
+    public static bool BeforeApplyDiscoveryOrderModifications() => !BenchmarkConfig.IsEnabled;
+
     [HarmonyPatch("MegaCrit.Sts2.Core.AutoSlay.Launchers.ModeScreen", "SelectRandomCharacterAsync")]
     [HarmonyPrefix]
     public static bool BeforeSelectRandomCharacter(Control screen, Rng random, CancellationToken ct, ref Task __result)
@@ -409,25 +414,27 @@ public static class BenchmarkHooks
 
         Player? player = StateReader.GetLocalPlayer();
         RunState? rs = player?.RunState as RunState;
-        List<CardSnapshot> offered = holders.Select(h => StateReader.ToCardSnapshot(h.CardModel!)).ToList();
+        List<CardSnapshot> offered = holders.Select(h => StateReader.ToCardSnapshot(h.CardModel!, player: player)).ToList();
 
         NCardHolder? chosenHolder = null;
         bool wantSkip = false;
+        DraftRecommendationSummary? lastEval = null;
 
         if (player != null)
         {
             int actIndex = rs?.CurrentActIndex ?? 0;
             IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
             int postCombatHeal = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player));
-            DraftRecommendationSummary eval = DraftSynergyRanker.EvaluateAll(
+            lastEval = DraftSynergyRanker.EvaluateAll(
                 currentDeck: deck,
                 offeredCards: offered,
                 actIndex: actIndex,
                 playerHp: player.Creature.CurrentHp,
                 playerMaxHp: player.Creature.MaxHp,
-                postCombatHeal: postCombatHeal);
+                postCombatHeal: postCombatHeal,
+                actBossId: StateReader.ReadBossId(rs));
 
-            var top = eval.RankedOptions.FirstOrDefault();
+            var top = lastEval.RankedOptions.FirstOrDefault();
             if (top != null && top.IsSkip)
             {
                 wantSkip = true;
@@ -439,26 +446,26 @@ public static class BenchmarkHooks
             }
         }
 
+        string offersLog = lastEval != null
+            ? string.Join(" | ", lastEval.RankedOptions.Select(r => r.IsSkip ? $"跳过={r.Score}" : $"{r.Title}({r.CardId})={r.Score}"))
+            : string.Join(" | ", offered.Select(c => $"{c.Title}({c.Id})"));
+
         if (wantSkip)
         {
             List<NCardRewardAlternativeButton> altBtns = UiHelper.FindAll<NCardRewardAlternativeButton>(screen);
             NCardRewardAlternativeButton? skipBtn = altBtns.LastOrDefault(b => b.Visible && b.IsEnabled);
             if (skipBtn != null)
             {
-                AutoSlayLog.Action("[Bench] DraftSynergyRanker chose SKIP");
+                AutoSlayLog.Action($"[Bench] DraftOffers: [{offersLog}] -> 跳过(SKIP)");
                 await UiHelper.Click(skipBtn);
                 await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "Card reward screen did not close after skip");
                 AutoSlayLog.ExitScreen("NCardRewardSelectionScreen");
                 return;
             }
             // No skip button available on this screen; fall back to highest-scored non-skip card
-            if (player != null)
+            if (lastEval != null)
             {
-                DraftRecommendationSummary eval = DraftSynergyRanker.EvaluateAll(
-                    StateReader.ReadPile(player.Deck), offered, rs?.CurrentActIndex ?? 0,
-                    player.Creature.CurrentHp, player.Creature.MaxHp,
-                    StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player)));
-                var bestCard = eval.RankedOptions.FirstOrDefault(r => !r.IsSkip);
+                var bestCard = lastEval.RankedOptions.FirstOrDefault(r => !r.IsSkip);
                 if (bestCard != null)
                 {
                     chosenHolder = holders.FirstOrDefault(h =>
@@ -468,7 +475,8 @@ public static class BenchmarkHooks
         }
 
         chosenHolder ??= holders[0];
-        AutoSlayLog.Action($"[Bench] DraftSynergyRanker picked {chosenHolder.CardModel?.Id.Entry}");
+        string chosenTitle = SafeLoc(() => chosenHolder.CardModel!.Title, chosenHolder.CardModel?.Id.Entry ?? "?");
+        AutoSlayLog.Action($"[Bench] DraftOffers: [{offersLog}] -> 抓:{chosenTitle}({chosenHolder.CardModel?.Id.Entry})");
         chosenHolder.EmitSignal(NCardHolder.SignalName.Pressed, chosenHolder);
         await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "Card reward screen did not close after selection");
         AutoSlayLog.ExitScreen("NCardRewardSelectionScreen");
@@ -673,7 +681,8 @@ public static class BenchmarkHooks
             if ((singlePrev != null && singlePrev.Visible) || (multiPrev != null && multiPrev.Visible)) break;
 
             NGridCardHolder best = cards[0];
-            AutoSlayLog.Action($"[Bench] Upgrading top card: {best.CardModel?.Id.Entry}");
+            string upTitle = SafeLoc(() => best.CardModel!.Title, best.CardModel?.Id.Entry ?? "?");
+            AutoSlayLog.Action($"[Bench] Upgrading top card: {upTitle}({best.CardModel?.Id.Entry})");
             best.EmitSignal(NCardHolder.SignalName.Pressed, best);
             cards.RemoveAt(0);
             await Task.Delay(150, ct);
@@ -927,7 +936,8 @@ public static class BenchmarkHooks
             if (safeButtons.Count > 0) buttons = safeButtons;
 
             NEventOptionButton choice = PickBestEventOption(buttons, player, rs, iterations);
-            AutoSlayLog.Action($"[Bench] EventAnalyzer chose {choice.Event.Id.Entry}: {SafeLoc(() => choice.Option.Title.GetFormattedText(), "opt")}");
+            string evCn = SafeLoc(() => choice.Event.Title.GetFormattedText(), choice.Event.Id.Entry);
+            AutoSlayLog.Action($"[Bench] EventAnalyzer chose {evCn}({choice.Event.Id.Entry}): {SafeLoc(() => choice.Option.Title.GetFormattedText(), "opt")}");
 
             var previousButtons = new HashSet<NEventOptionButton>(UiHelper.FindAll<NEventOptionButton>(eventRoom).Where(o => !o.Option.IsLocked));
             await UiHelper.Click(choice);
@@ -987,19 +997,7 @@ public static class BenchmarkHooks
         var snapshots = new List<EventOptionSnapshot>(buttons.Count);
         for (int i = 0; i < buttons.Count; i++)
         {
-            var opt = buttons[i].Option;
-            string? relicId = opt.Relic?.Id.Entry;
-            string? rawRelicDesc = opt.Relic != null
-                ? SafeLoc(() => opt.Relic.DynamicDescription.GetFormattedText(), "")
-                : null;
-            snapshots.Add(new EventOptionSnapshot(
-                i,
-                SafeLoc(() => opt.Title.GetFormattedText(), $"选项{i + 1}"),
-                SafeLoc(() => opt.Description.GetFormattedText(), ""),
-                opt.IsLocked,
-                opt.IsProceed,
-                relicId,
-                rawRelicDesc));
+            snapshots.Add(StateReader.ToEventOptionSnapshot(buttons[i].Event, buttons[i].Option, i));
         }
 
         IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
@@ -1015,6 +1013,17 @@ public static class BenchmarkHooks
             actIndex: rs.CurrentActIndex,
             currentDeck: deck,
             postCombatHeal: postCombatHeal);
+
+        string eventOptionsLog = string.Join(" | ", analysis.RankedOptions.Select(o =>
+        {
+            EventOptionSnapshot? snap = (o.OptionIndex >= 0 && o.OptionIndex < snapshots.Count) ? snapshots[o.OptionIndex] : null;
+            if (snap != null && !string.IsNullOrWhiteSpace(snap.LostRelicTitle) && !string.IsNullOrWhiteSpace(snap.RelicTitle))
+            {
+                return $"{o.Title}:交出[{snap.LostRelicTitle}]换[{snap.RelicTitle}]={o.Score}({o.RiskTag})";
+            }
+            return $"{o.Title}={o.Score}({o.RiskTag})";
+        }));
+        AutoSlayLog.Info($"[Bench] EventOffers [{evTitle}]: {eventOptionsLog}");
 
         EventOptionEvaluation? top = analysis.RankedOptions.FirstOrDefault();
         if (top != null && top.OptionIndex >= 0 && top.OptionIndex < buttons.Count)
@@ -1098,7 +1107,7 @@ public static class BenchmarkHooks
                 }
                 else if (entry is MerchantCardEntry ce && ce.CreationResult?.Card != null)
                 {
-                    CardSnapshot cs = StateReader.ToCardSnapshot(ce.CreationResult.Card);
+                    CardSnapshot cs = StateReader.ToCardSnapshot(ce.CreationResult.Card, player: player);
                     candidates.Add(new ShopItemCandidate(i, ShopItemKind.Card, cs.Id, cs.Title, entry.Cost, entry.EnoughGold, Card: cs));
                 }
                 else if (entry is MerchantPotionEntry pe && pe.Model != null)
@@ -1121,7 +1130,8 @@ public static class BenchmarkHooks
                 playerMaxHp: player.Creature.MaxHp,
                 currentPotionCount: player.Potions.Count(),
                 maxPotionSlots: maxPots,
-                postCombatHeal: postCombatHeal);
+                postCombatHeal: postCombatHeal,
+                actBossId: StateReader.ReadBossId(rs));
 
             if (decision == null || decision.Index < 0 || decision.Index >= allSlots.Count)
             {

@@ -12,7 +12,11 @@ public sealed record EventOptionSnapshot(
     bool IsLocked,
     bool IsProceed,
     string? RelicId = null,
-    string? RawRelicDescription = null);
+    string? RawRelicDescription = null,
+    string? RelicTitle = null,
+    string? LostRelicId = null,
+    string? LostRelicTitle = null,
+    string? LostRelicDescription = null);
 
 public sealed record EventOptionEvaluation(
     int Rank,
@@ -67,6 +71,8 @@ public static partial class EventAnalyzer
     {
         double hpRatio = playerMaxHp > 0 ? Math.Clamp((double)playerHp / playerMaxHp, 0.0, 1.0) : 1.0;
         IReadOnlyList<CardSnapshot> safeDeck = currentDeck ?? Array.Empty<CardSnapshot>();
+        bool isBattlewornDummy = IsBattlewornDummyEvent(eventTitle, options);
+        int estimatedDummy3TurnDps = isBattlewornDummy ? EstimateThreeTurnDummyDps(safeDeck, actIndex) : 0;
         var results = new List<(EventOptionSnapshot Opt, double Score, string RiskTag, string Reason)>();
 
         foreach (EventOptionSnapshot opt in options)
@@ -81,6 +87,66 @@ public static partial class EventAnalyzer
             string full = $"{cleanTitle} {cleanDesc}";
             string lower = full.ToLowerInvariant();
 
+            // Dedicated Battleworn Training Dummy handler: 0 HP loss, strict 3-turn DPS check (no reward if timed out!)
+            if (isBattlewornDummy)
+            {
+                double dummyScore;
+                string dummyRisk;
+                string dummyReason;
+                if (full.Contains("300") || full.Contains("第3档") || lower.Contains("setting 3"))
+                {
+                    if (estimatedDummy3TurnDps >= 285)
+                    {
+                        dummyScore = 84.0; dummyRisk = "稳过·0战损";
+                        dummyReason = $"0战损木桩：3回合预估输出约{estimatedDummy3TurnDps}伤，可打穿300血稳拿遗物";
+                    }
+                    else if (estimatedDummy3TurnDps >= 230)
+                    {
+                        dummyScore = 58.0; dummyRisk = "可能超时";
+                        dummyReason = $"0战损木桩：3回合预估输出约{estimatedDummy3TurnDps}伤，冲300血有超时空手风险";
+                    }
+                    else
+                    {
+                        dummyScore = 24.0; dummyRisk = "输出不足";
+                        dummyReason = $"0战损木桩：3回合预估输出约{estimatedDummy3TurnDps}伤，难打穿300血(超时无奖励)";
+                    }
+                }
+                else if (full.Contains("150") || full.Contains("第2档") || lower.Contains("setting 2"))
+                {
+                    if (estimatedDummy3TurnDps >= 145)
+                    {
+                        dummyScore = 78.0; dummyRisk = "稳过·0战损";
+                        dummyReason = $"0战损木桩：3回合预估输出约{estimatedDummy3TurnDps}伤，稳过150血随机升2张牌";
+                    }
+                    else if (estimatedDummy3TurnDps >= 115)
+                    {
+                        dummyScore = 56.0; dummyRisk = "可能超时";
+                        dummyReason = $"0战损木桩：3回合预估输出约{estimatedDummy3TurnDps}伤，冲150血需牌序顺利";
+                    }
+                    else
+                    {
+                        dummyScore = 30.0; dummyRisk = "输出不足";
+                        dummyReason = $"0战损木桩：3回合预估输出约{estimatedDummy3TurnDps}伤，难打穿150血(超时无奖励)";
+                    }
+                }
+                else
+                {
+                    if (estimatedDummy3TurnDps >= 70)
+                    {
+                        dummyScore = 64.0; dummyRisk = "稳过·0战损";
+                        dummyReason = $"0战损木桩：3回合预估输出约{estimatedDummy3TurnDps}伤，保底稳拿1瓶药水";
+                    }
+                    else
+                    {
+                        dummyScore = 48.0; dummyRisk = "保底";
+                        dummyReason = $"0战损木桩：3回合预估输出约{estimatedDummy3TurnDps}伤，最低档容错最高";
+                    }
+                }
+
+                results.Add((opt, dummyScore, dummyRisk, dummyReason));
+                continue;
+            }
+
             double score = 50.0;
             var positives = new List<(double W, string Text)>();
             var negatives = new List<(double W, string Text)>();
@@ -88,7 +154,29 @@ public static partial class EventAnalyzer
 
             // 0. Direct Relic Evaluation (Ancient Blessings like Neow / Tezcatara / Pael / Nonupeipe & Relic Events!)
             bool evaluatedExplicitRelic = false;
-            if (!string.IsNullOrWhiteSpace(opt.RelicId))
+            if (!string.IsNullOrWhiteSpace(opt.RelicId) && !string.IsNullOrWhiteSpace(opt.LostRelicId))
+            {
+                string gainName = !string.IsNullOrWhiteSpace(opt.RelicTitle) ? opt.RelicTitle! : opt.RelicId!;
+                string lostName = !string.IsNullOrWhiteSpace(opt.LostRelicTitle) ? opt.LostRelicTitle! : opt.LostRelicId!;
+                int gainScore = RelicEvaluator.ScoreRelic(
+                    opt.RelicId!, gainName, opt.RawRelicDescription ?? opt.Description,
+                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal);
+                int loseScore = RelicEvaluator.ScoreRelic(
+                    opt.LostRelicId!, lostName, opt.LostRelicDescription ?? string.Empty,
+                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal);
+                int net = gainScore - loseScore;
+                score = 50.0 + net * 0.90;
+                evaluatedExplicitRelic = true;
+                if (net >= 0)
+                {
+                    positives.Add((Math.Max(5.0, net), $"交出【{lostName}({loseScore})】换【{gainName}({gainScore})】(净赚+{net})"));
+                }
+                else
+                {
+                    negatives.Add((Math.Abs(net), $"交出【{lostName}({loseScore})】换【{gainName}({gainScore})】(净亏{net})"));
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(opt.RelicId))
             {
                 int relicScore = RelicEvaluator.ScoreRelic(
                     opt.RelicId,
@@ -275,6 +363,74 @@ public static partial class EventAnalyzer
             Gold: gold,
             DeckSize: deckSize,
             RankedOptions: ranked);
+    }
+
+    public static bool IsBattlewornDummyEvent(string eventTitle, IReadOnlyList<EventOptionSnapshot>? options = null)
+    {
+        if (!string.IsNullOrWhiteSpace(eventTitle) &&
+            (eventTitle.Contains("训练假人", StringComparison.Ordinal) ||
+             eventTitle.Contains("Battleworn Dummy", StringComparison.OrdinalIgnoreCase) ||
+             eventTitle.Contains("BATTLEWORN_DUMMY", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (options != null && options.Count >= 3)
+        {
+            bool has75 = options.Any(o => o.Description.Contains("75", StringComparison.Ordinal));
+            bool has150 = options.Any(o => o.Description.Contains("150", StringComparison.Ordinal));
+            bool has300 = options.Any(o => o.Description.Contains("300", StringComparison.Ordinal));
+            if (has75 && has150 && has300) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Estimates realistic 3-turn single-target burst damage against a non-attacking training dummy.
+    /// Accounts for deck size dilution, energy budget, draw cards, vulnerable uptime, and strength/power scaling.
+    /// </summary>
+    public static int EstimateThreeTurnDummyDps(IReadOnlyList<CardSnapshot> deck, int actIndex)
+    {
+        if (deck.Count == 0) return 50;
+
+        int drawCards = deck.Count(c => c.Roles.HasFlag(CardRoles.Draw) && c.DrawAmount > 0);
+        int vulnCards = deck.Count(c => c.Roles.HasFlag(CardRoles.Vulnerable) && c.AppliesVulnerable > 0);
+        int strGain = deck.Sum(c => Math.Max(0, c.GainsStrength) + Math.Max(0, c.PerTurnStrength) * 2);
+        double estDraws = Math.Min(deck.Count, 15.0 + Math.Min(5.0, drawCards * 1.4));
+        double drawFraction = deck.Count > 0 ? Math.Clamp(estDraws / deck.Count, 0.25, 1.0) : 1.0;
+        double bonusEnergyFromCards = deck
+            .Where(c => c.GainsEnergy > 0 && !c.RequiresExhaustThisTurnForEnergy)
+            .Sum(c => Math.Max(0, c.GainsEnergy - Math.Max(0, c.Cost)) * drawFraction);
+        double estEnergyPerTurn = 3.0 + (actIndex >= 1 ? 0.5 : 0.0) + Math.Min(3.0, bonusEnergyFromCards * 0.55);
+        double totalEnergy = estEnergyPerTurn * 3.0;
+
+        double totalRawAtkDmg = 0.0;
+        double totalAtkCost = 0.0;
+        double avgStrBonusPerHit = Math.Min(8.0, strGain * drawFraction * 0.65);
+
+        foreach (CardSnapshot c in deck)
+        {
+            if (c.Category == CardCategory.Attack)
+            {
+                int hits = Math.Max(1, c.Hits);
+                int cost = c.CostsX ? 2 : Math.Max(0, c.Cost);
+                int dmg = c.BaseDamage > 0 ? c.BaseDamage : 6;
+                totalRawAtkDmg += (dmg + avgStrBonusPerHit) * hits * (c.CostsX ? 1.5 : 1.0);
+                totalAtkCost += Math.Max(0.25, cost);
+            }
+            else if (c.PerTurnDamage > 0)
+            {
+                totalRawAtkDmg += c.PerTurnDamage * 2.0;
+            }
+        }
+
+        double dpe = totalAtkCost > 0.1 ? totalRawAtkDmg / totalAtkCost : 6.0;
+        // Player doesn't need to block against Dummy (0 damage!) -> ~95% of 3-turn energy goes to offense
+        double offensiveEnergy = Math.Min(totalEnergy * 0.95, totalAtkCost * Math.Max(1.0, estDraws / Math.Max(1.0, deck.Count)) * 1.15);
+        double vulnMult = 1.0 + Math.Min(0.45, vulnCards * drawFraction * 0.35);
+        double burstEst = offensiveEnergy * dpe * vulnMult;
+
+        return (int)Math.Clamp(Math.Round(burstEst), 20, 999);
     }
 
     private static int ParseFirstGroup(Match m)

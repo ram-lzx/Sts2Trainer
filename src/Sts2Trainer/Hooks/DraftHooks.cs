@@ -62,7 +62,8 @@ public static class DraftHooks
         {
             _activeScreenRef = new WeakReference<NCardRewardSelectionScreen>(__instance);
             _decisionLoggedForCurrentScreen = false;
-            _currentOfferedCards = options.Select(o => StateReader.ToCardSnapshot(o.Card)).ToList();
+            Player? localPlayer = StateReader.GetLocalPlayer();
+            _currentOfferedCards = options.Select(o => StateReader.ToCardSnapshot(o.Card, player: localPlayer)).ToList();
             _lastFocusedCardId = _currentOfferedCards.FirstOrDefault()?.Id;
 
             if (Benchmark.BenchmarkConfig.IsEnabled || !ModSettingsStore.Instance.EnableDraft)
@@ -225,7 +226,9 @@ public static class DraftHooks
         Player? player = StateReader.GetLocalPlayer();
         if (player == null) return;
 
-        int actIndex = player.RunState is RunState rs ? rs.CurrentActIndex : 0;
+        RunState? rs = player.RunState as RunState;
+        int actIndex = rs?.CurrentActIndex ?? 0;
+        string actBossId = StateReader.ReadBossId(rs);
         IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
         int postCombatHeal = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player));
         DraftRecommendationSummary summary = DraftSynergyRanker.EvaluateAll(
@@ -234,7 +237,8 @@ public static class DraftHooks
             actIndex: actIndex,
             playerHp: player.Creature.CurrentHp,
             playerMaxHp: player.Creature.MaxHp,
-            postCombatHeal: postCombatHeal);
+            postCombatHeal: postCombatHeal,
+            actBossId: actBossId);
 
         _activeOverlay.SetRecommendation(summary, focusedCardId);
     }

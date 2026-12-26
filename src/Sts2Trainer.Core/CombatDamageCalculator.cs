@@ -340,7 +340,8 @@ public static class CombatDamageCalculator
         ref int enemyHp,
         ref int enemyBlock,
         ref int enemySlippery,
-        ref int enemyHardenedShellRemaining)
+        ref int enemyHardenedShellRemaining,
+        int enemyHardToKillCap = -1)
     {
         bool ignoredHit = false;
         int ignoredThorns = 0;
@@ -359,7 +360,8 @@ public static class CombatDamageCalculator
             ref enemySlippery,
             ref enemyHardenedShellRemaining,
             ref ignoredHit,
-            out ignoredThorns);
+            out ignoredThorns,
+            enemyHardToKillCap: enemyHardToKillCap);
     }
 
     /// <summary>
@@ -383,7 +385,8 @@ public static class CombatDamageCalculator
         ref bool enemyHasBeenHit,
         out int totalThornsHitsTriggered,
         double damageMultiplier = 1.0,
-        double baseDamagePreScale = 1.0)
+        double baseDamagePreScale = 1.0,
+        int enemyHardToKillCap = -1)
     {
         totalThornsHitsTriggered = 0;
         if (enemyHp <= 0 || hits <= 0)
@@ -450,6 +453,12 @@ public static class CombatDamageCalculator
                 {
                     unblocked = Math.Min(unblocked, enemyHardenedShellRemaining);
                     enemyHardenedShellRemaining = Math.Max(0, enemyHardenedShellRemaining - unblocked);
+                }
+
+                // HardToKillPower caps HP lost per individual hit (e.g. Exoskeleton = 9).
+                if (enemyHardToKillCap >= 0)
+                {
+                    unblocked = Math.Min(unblocked, enemyHardToKillCap);
                 }
 
                 int actual = Math.Min(enemyHp, unblocked);

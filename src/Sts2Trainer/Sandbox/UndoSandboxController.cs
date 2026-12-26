@@ -33,7 +33,7 @@ public sealed class UndoSandboxController
         string Label);
 
     private readonly List<RecordedStep> _steps = new();
-    private readonly Dictionary<uint, NetPlayerChoiceResult> _choices = new();
+    private readonly List<(uint ChoiceId, NetPlayerChoiceResult Result)> _choices = new();
     private Dictionary<uint, NetPlayerChoiceResult> _fastForwardChoices = new();
 
     private ActionQueueSet? _subscribedQueue;
@@ -56,6 +56,11 @@ public sealed class UndoSandboxController
     public UndoSandboxController()
     {
         _activeInstance = this;
+    }
+
+    public static bool HasFastForwardChoice(uint choiceId)
+    {
+        return _activeInstance != null && _activeInstance._fastForwardChoices.ContainsKey(choiceId);
     }
 
     public static bool TryConsumeFastForwardChoice(uint choiceId, out NetPlayerChoiceResult result)
@@ -162,7 +167,15 @@ public sealed class UndoSandboxController
     {
         if (IsUndoing || IsFastForwardingUndo) return;
         if (!CombatManager.Instance.IsInProgress) return;
-        _choices[choiceId] = result;
+        int existingIdx = _choices.FindIndex(x => x.ChoiceId == choiceId);
+        if (existingIdx >= 0)
+        {
+            _choices[existingIdx] = (choiceId, result);
+        }
+        else
+        {
+            _choices.Add((choiceId, result));
+        }
     }
 
     /// <summary>
@@ -218,9 +231,12 @@ public sealed class UndoSandboxController
 
         RecordedStep dropped = _steps[_steps.Count - 1];
         List<RecordedStep> targetSteps = _steps.Take(_steps.Count - 1).ToList();
-        var targetChoices = _choices
-            .Where(kv => kv.Key < (uint)dropped.ChoiceCountBeforeStep)
-            .ToDictionary(kv => kv.Key, kv => kv.Value);
+        // PlayerChoiceSynchronizer choiceIds are monotonically increasing across the ENTIRE run (never reset per combat!).
+        // Slice chronologically by recorded choice count instead of comparing choiceId values against count!
+        List<(uint ChoiceId, NetPlayerChoiceResult Result)> targetChoiceList = _choices
+            .Take(Math.Min(Math.Max(0, dropped.ChoiceCountBeforeStep), _choices.Count))
+            .ToList();
+        var targetChoices = targetChoiceList.ToDictionary(x => x.ChoiceId, x => x.Result);
 
         IsUndoing = true;
         IsFastForwardingUndo = true;
@@ -278,7 +294,12 @@ public sealed class UndoSandboxController
 
                     // Allow queue pickup then wait until the action and any chained triggers settle
                     await Task.Delay(35);
-                    await WaitForQueueIdleAsync(timeoutMs: 8000);
+                    bool idle = await WaitForQueueIdleAsync(timeoutMs: 8000);
+                    if (!idle)
+                    {
+                        Log.Warn($"[Sts2Trainer] Undo fast-forward WaitForQueueIdle timed out on step {replayed}/{targetSteps.Count} ({step.Label}).");
+                        return (false, replayed, $"撤销快进在第 {replayed} 步超时，已停留在当前局面");
+                    }
 
                     if (step.NetAction is NetEndPlayerTurnAction)
                     {
@@ -293,10 +314,7 @@ public sealed class UndoSandboxController
             _steps.Clear();
             _steps.AddRange(targetSteps);
             _choices.Clear();
-            foreach (var kv in targetChoices)
-            {
-                _choices[kv.Key] = kv.Value;
-            }
+            _choices.AddRange(targetChoiceList);
 
             AttachToCurrentRun(clearHistory: false);
 
@@ -368,18 +386,19 @@ public sealed class UndoSandboxController
         return false;
     }
 
-    private static async Task WaitForQueueIdleAsync(int timeoutMs)
+    private static async Task<bool> WaitForQueueIdleAsync(int timeoutMs)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (DateTime.UtcNow < deadline)
         {
-            if (!CombatManager.Instance.IsInProgress) return;
+            if (!CombatManager.Instance.IsInProgress) return true;
             if (!RunManager.Instance.ActionExecutor.IsRunning && RunManager.Instance.ActionQueueSet.IsEmpty)
             {
-                return;
+                return true;
             }
             await Task.Delay(20);
         }
+        return false;
     }
 
     private static async Task WaitForNextRoundPlayPhaseAsync(int previousRound, int timeoutMs)

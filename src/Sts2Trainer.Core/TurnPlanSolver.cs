@@ -105,6 +105,8 @@ public static class TurnPlanSolver
         public int AddedStrengthUp;
         public int Slippery;
         public int HardenedShell;
+        public int HardToKillCap;
+        public bool IsMinion;
         public bool HasBeenHit;
         public bool StunnedByBreakBlock;
         public bool StunnedByHpThreshold;
@@ -129,6 +131,8 @@ public static class TurnPlanSolver
             AddedStrengthUp = AddedStrengthUp,
             Slippery = Slippery,
             HardenedShell = HardenedShell,
+            HardToKillCap = HardToKillCap,
+            IsMinion = IsMinion,
             HasBeenHit = HasBeenHit,
             StunnedByBreakBlock = StunnedByBreakBlock,
             StunnedByHpThreshold = StunnedByHpThreshold,
@@ -167,6 +171,8 @@ public static class TurnPlanSolver
         public int Stars;
         public int RemainingFreeAttacks;
         public int RemainingFreeCards;
+        public bool CannotDrawMore;
+        public bool PlayedBoundCardThisTurn;
         public int Block;
         public int AddedPlating;
         public int AddedStrength;
@@ -228,13 +234,29 @@ public static class TurnPlanSolver
             }
         }
 
-        public bool AllTrulyDead =>
-            Enemies.Length > 0 && Enemies.All(e => e.IsTrulyDeadByEndOfTurn);
+        public bool AllTrulyDead
+        {
+            get
+            {
+                if (Enemies.Length == 0) return false;
+                bool hasNonMinion = Enemies.Any(e => !e.IsMinion);
+                return hasNonMinion
+                    ? Enemies.Where(e => !e.IsMinion).All(e => e.IsTrulyDeadByEndOfTurn)
+                    : Enemies.All(e => e.IsTrulyDeadByEndOfTurn);
+            }
+        }
 
-        public bool AllDeadBeforeAttack =>
-            Enemies.Length > 0 && Enemies.All(e =>
-                !e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) &&
-                e.IsDeadBeforeAttack);
+        public bool AllDeadBeforeAttack
+        {
+            get
+            {
+                if (Enemies.Length == 0) return false;
+                bool hasNonMinion = Enemies.Any(e => !e.IsMinion);
+                return hasNonMinion
+                    ? Enemies.Where(e => !e.IsMinion).All(e => !e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) && e.IsDeadBeforeAttack)
+                    : Enemies.All(e => !e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) && e.IsDeadBeforeAttack);
+            }
+        }
 
         public DetailedDefenseOutcome EvaluateDefenseDetailed(SolverContext ctx)
         {
@@ -485,6 +507,11 @@ public static class TurnPlanSolver
                     }
 
                     CardSnapshot card = playableHand[i];
+                    // ChainsOfBinding (Queen): at most ONE Bound-afflicted card may be played per turn!
+                    if (card.IsBound && node.PlayedBoundCardThisTurn)
+                    {
+                        continue;
+                    }
                     // HARD SELF-SUICIDE GUARD: Self-HP loss (Offering / Hemokinesis / Bloodletting / Brand) resolves BEFORE
                     // the card's attack/draw resolves — playing it when SelfHpLost >= PlayerHp is instant self-death!
                     int cardImmediateSelfHp = (card.Category == CardCategory.Power && card.PerTurnSelfHpLoss > 0)
@@ -942,6 +969,8 @@ public static class TurnPlanSolver
                 AddedStrengthUp = 0,
                 Slippery = e.SlipperyStacks,
                 HardenedShell = e.HardenedShellRemaining,
+                HardToKillCap = e.HardToKillCap,
+                IsMinion = e.IsMinion,
                 HasBeenHit = false,
                 StunnedByBreakBlock = false,
                 StunnedByHpThreshold = false,
@@ -978,6 +1007,8 @@ public static class TurnPlanSolver
             Stars = s.Stars,
             RemainingFreeAttacks = Math.Max(0, s.PlayerPowers.FreeAttackStacks),
             RemainingFreeCards = Math.Max(0, s.PlayerPowers.FreeCardStacks),
+            CannotDrawMore = s.PlayerPowers.NoDraw,
+            PlayedBoundCardThisTurn = false,
             Block = s.PlayerBlock,
             AddedIntangible = 0,
             RemainingBuffer = Math.Max(0, s.PlayerPowers.Buffer),
@@ -1138,7 +1169,7 @@ public static class TurnPlanSolver
 
         // Restlessness ("心神不宁"): ONLY draws & gains energy when it is the ONLY card remaining in hand!
         bool wastedOnlyCardInHand = false;
-        int effectiveDrawAmount = card.DrawAmount;
+        int effectiveDrawAmount = parent.CannotDrawMore ? 0 : card.DrawAmount;
         if (card.RequiresOnlyCardInHand && unplayedRemainingInHand > 0)
         {
             immediateGainsEnergy = 0;
@@ -1152,6 +1183,29 @@ public static class TurnPlanSolver
             + (card.ExhaustsNonAttackHandCards ? unplayedNonAttacksInHand : 0)
             + (card.ExhaustsSelectedHandCards > 0 ? Math.Min(card.ExhaustsSelectedHandCards, unplayedRemainingInHand) : 0);
 
+        // Compute next PlayedMask including cards exhausted by Second Wind / Fiend Fire / Stoke
+        // so the solver NEVER schedules an exhausted Power/Skill (e.g. Crimson Mantle+) AFTER Second Wind!
+        ulong nextPlayedMask = parent.PlayedMask | (1UL << handIdx);
+        if (card.ExhaustsAllOtherHandCards)
+        {
+            for (int j = 0; j < playableHand.Count; j++)
+            {
+                if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
+                nextPlayedMask |= (1UL << j);
+            }
+        }
+        else if (card.ExhaustsNonAttackHandCards)
+        {
+            for (int j = 0; j < playableHand.Count; j++)
+            {
+                if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
+                if (playableHand[j].Category != CardCategory.Attack)
+                {
+                    nextPlayedMask |= (1UL << j);
+                }
+            }
+        }
+
         if (card.ExhaustsNonAttackHandCards && unplayedNonAttacksInHand > 0)
         {
             // Second Wind gives its base block PER exhausted non-attack card in hand (instead of once)
@@ -1160,13 +1214,15 @@ public static class TurnPlanSolver
 
         var child = new SimNode
         {
-            PlayedMask = parent.PlayedMask | (1UL << handIdx),
+            PlayedMask = nextPlayedMask,
             UpgradedMask = parent.UpgradedMask,
             TurnEnded = card.EndsTurn || card.ExhaustsAllOtherHandCards, // Fiend Fire / Stoke consumes remaining hand!
             Energy = Math.Max(0, parent.Energy - spentEnergy) + immediateGainsEnergy * playCount + relicBonusEnergy,
             Stars = Math.Max(0, parent.Stars - Math.Max(0, card.StarCost)) + Math.Max(0, card.GainsStars) * playCount,
             RemainingFreeAttacks = Math.Max(0, parent.RemainingFreeAttacks - (consumesFreeAttack ? 1 : 0)),
             RemainingFreeCards = Math.Max(0, parent.RemainingFreeCards - (consumesFreeCard ? 1 : 0)),
+            CannotDrawMore = parent.CannotDrawMore || card.AppliesNoDraw,
+            PlayedBoundCardThisTurn = parent.PlayedBoundCardThisTurn || card.IsBound,
             Block = parent.Block,
             AddedPlating = parent.AddedPlating + Math.Max(0, card.GainsPlating) * playCount,
             AddedStrength = parent.AddedStrength + immediateGainsStr * playCount + relicBonusStr,
@@ -1415,11 +1471,34 @@ public static class TurnPlanSolver
         if (card.GainsStars > 0) child.ScalingValue += card.GainsStars * 2.5 * playCount;
 
         // Draw card info-value coupled with remaining energy + draw-pile 0-cost ratio!
-        // Forces 0-cost draw (e.g. Battle Trance) BEFORE spending energy on other cards.
-        if (card.Roles.HasFlag(CardRoles.Draw) && !card.EndsTurn && effectiveDrawAmount > 0)
+        // Respects NoDraw (Battle Trance), and discounts paid pure-draw when a 0-cost draw card is already playable in hand.
+        if (card.Roles.HasFlag(CardRoles.Draw) && !card.EndsTurn && effectiveDrawAmount > 0 && !parent.CannotDrawMore)
         {
             int drawAmt = Math.Max(1, effectiveDrawAmount);
-            double infoVal = drawAmt * (1.2 + Math.Min(4, child.Energy) * 2.4 + ctx.DrawLookahead.ZeroCostRatio * 3.0);
+            double infoVal = child.Energy == 0
+                ? drawAmt * (0.6 + ctx.DrawLookahead.ZeroCostRatio * 2.5)
+                : drawAmt * (1.2 + Math.Min(4, child.Energy) * 2.4 + ctx.DrawLookahead.ZeroCostRatio * 3.0);
+
+            bool isPaidPureDraw = spentEnergy > 0 && card.BaseDamage == 0 && immediateCardBlock == 0 && card.Category != CardCategory.Power;
+            if (isPaidPureDraw && parent.Energy <= 3)
+            {
+                bool hasPlayableZeroCostDraw = false;
+                for (int j = 0; j < playableHand.Count; j++)
+                {
+                    if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
+                    CardSnapshot other = playableHand[j];
+                    if (!other.CostsX && other.Cost == 0 && other.DrawAmount >= 2 && !other.EndsTurn && !other.RequiresOnlyCardInHand)
+                    {
+                        hasPlayableZeroCostDraw = true;
+                        break;
+                    }
+                }
+                if (hasPlayableZeroCostDraw)
+                {
+                    infoVal *= 0.22;
+                }
+            }
+
             child.ScalingValue += infoVal * playCount;
         }
 
@@ -1494,7 +1573,8 @@ public static class TurnPlanSolver
                         enemyHasBeenHit: ref enemy.HasBeenHit,
                         totalThornsHitsTriggered: out int thornsHits,
                         damageMultiplier: multThisPlay,
-                        baseDamagePreScale: attackBasePreScale);
+                        baseDamagePreScale: attackBasePreScale,
+                        enemyHardToKillCap: enemy.HardToKillCap);
 
                     totalDealtHp += dealt;
                     totalThornsHits += thornsHits;
@@ -1663,7 +1743,9 @@ public static class TurnPlanSolver
             | (Math.Min(15, node.RemainingBuffer) << 10)
             | (Math.Min(15, node.AddedIntangible) << 14)
             | (Math.Min(7, node.RemainingFreeAttacks) << 18)
-            | (Math.Min(7, node.RemainingFreeCards) << 21);
+            | (Math.Min(7, node.RemainingFreeCards) << 21)
+            | (node.CannotDrawMore ? (1 << 24) : 0)
+            | (node.PlayedBoundCardThisTurn ? (1 << 25) : 0);
 
         return $"{node.PlayedMask}:{node.UpgradedMask}:{flags}:{node.Energy}:{node.Stars}:{node.Block}:{node.SelfHpLost}:{defLayerSig}:{relicSig}:{enemyHash}";
     }
@@ -1771,15 +1853,49 @@ public static class TurnPlanSolver
                 }
                 else
                 {
-                    // Standard multi-enemy: convex focus-fire potential sum((dmgRatio)^2) encourages killing one fast
-                    double focusPotential = 0.0;
-                    foreach (EnemySimState e in node.Enemies)
+                    // Boss + High-HP Minion (e.g. Queen 400 HP + TorchHeadAmalgam 199 HP):
+                    // Killing the Boss ends combat immediately, whereas wasting turns killing a tanky Minion enrages Queen!
+                    // Exception: if a tanky Minion scales out of control (Str >= 4 or Hp <= 70) while the Boss still has > 160 HP,
+                    // lift the minion damage penalty so the solver can answer the runaway threat.
+                    EnemySimState? primaryBoss = node.Enemies.FirstOrDefault(e => !e.IsMinion && !e.IsTrulyDeadByEndOfTurn && e.Source.MaxHp >= 200);
+                    bool hasTankMinion = node.Enemies.Any(e => e.IsMinion && e.Source.MaxHp >= 100);
+                    if (primaryBoss != null && hasTankMinion)
                     {
-                        if (e.InitialHp <= 0) continue;
-                        double ratio = Math.Clamp((double)(e.InitialHp - Math.Max(0, e.Hp)) / e.InitialHp, 0.0, 1.0);
-                        focusPotential += ratio * ratio;
+                        bool bossHighHp = primaryBoss.Hp + primaryBoss.Block > 160;
+                        bool anyRunawayMinion = bossHighHp && node.Enemies.Any(e =>
+                            e.IsMinion && e.Source.MaxHp >= 100 && !e.IsTrulyDeadByEndOfTurn &&
+                            (e.Source.Strength >= 4 || e.Source.Hp <= 70));
+
+                        foreach (EnemySimState e in node.Enemies)
+                        {
+                            int dmgDealtToE = Math.Max(0, e.InitialHp - Math.Max(0, e.Hp)) + Math.Max(0, e.InitialBlock - e.Block);
+                            if (dmgDealtToE <= 0) continue;
+                            if (!e.IsMinion && e.Source.MaxHp >= 200)
+                            {
+                                bonus += dmgDealtToE * (anyRunawayMinion ? 0.10 : 0.45);
+                            }
+                            else if (e.IsMinion && e.Source.MaxHp >= 100 && !e.IsTrulyDeadByEndOfTurn)
+                            {
+                                bool isRunawayThreat = bossHighHp && (e.Source.Strength >= 4 || e.Source.Hp <= 70);
+                                if (!isRunawayThreat)
+                                {
+                                    bonus -= dmgDealtToE * 0.65;
+                                }
+                            }
+                        }
                     }
-                    bonus += focusPotential * 6.5;
+                    else
+                    {
+                        // Standard multi-enemy: convex focus-fire potential sum((dmgRatio)^2) encourages killing one fast
+                        double focusPotential = 0.0;
+                        foreach (EnemySimState e in node.Enemies)
+                        {
+                            if (e.InitialHp <= 0) continue;
+                            double ratio = Math.Clamp((double)(e.InitialHp - Math.Max(0, e.Hp)) / e.InitialHp, 0.0, 1.0);
+                            focusPotential += ratio * ratio;
+                        }
+                        bonus += focusPotential * 6.5;
+                    }
                 }
             }
         }

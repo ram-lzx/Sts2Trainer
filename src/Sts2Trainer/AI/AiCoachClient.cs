@@ -139,17 +139,26 @@ public sealed class AiCoachClient
         int deckSize,
         IReadOnlyList<RelicSnapshot> relics,
         string eventTitle,
-        IReadOnlyList<EventOptionSnapshot> options)
+        IReadOnlyList<EventOptionSnapshot> options,
+        IReadOnlyList<CardSnapshot>? currentDeck = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"角色:{character} | Act {actNumber} F{floor} | HP:{hp}/{maxHp} | 金币:{gold} | 牌库:{deckSize}张");
         sb.AppendLine($"遗物: {FormatRelicsForPrompt(relics, 12)}");
         sb.AppendLine($"事件: {eventTitle}");
+        if (EventAnalyzer.IsBattlewornDummyEvent(eventTitle, options))
+        {
+            int est3Turn = EventAnalyzer.EstimateThreeTurnDummyDps(currentDeck ?? Array.Empty<CardSnapshot>(), Math.Max(0, actNumber - 1));
+            sb.AppendLine($"[事件机制说明] 战痕累累的训练假人完全不会攻击(0战损)，规则是3回合内击败才给奖励，超时空手而归；当前牌组3回合预估爆发输出约 {est3Turn} 点。请严格按3回合输出能力判断档位(75/150/300血)，严禁假设会掉血或靠回血抗伤。");
+        }
         sb.AppendLine("可选选项:");
         foreach (EventOptionSnapshot o in options)
         {
             if (o.IsLocked || o.IsProceed) continue;
-            sb.AppendLine($"- {CardTextSemanticParser.StripFormatting(o.Title)}: {CardTextSemanticParser.StripFormatting(o.Description)}");
+            string tradeSuffix = (!string.IsNullOrWhiteSpace(o.LostRelicTitle) && !string.IsNullOrWhiteSpace(o.RelicTitle))
+                ? $" (交出【{o.LostRelicTitle}】换取【{o.RelicTitle}】)"
+                : string.Empty;
+            sb.AppendLine($"- {CardTextSemanticParser.StripFormatting(o.Title)}{tradeSuffix}: {CardTextSemanticParser.StripFormatting(o.Description)}");
         }
         sb.AppendLine("请严格按以下极简格式回答(总字数<=110字)：");
         sb.AppendLine("第一行：推荐: <最优选标题>");

@@ -134,14 +134,7 @@ public static class EventDecisionHooks
         IReadOnlyList<EventOption> rawOptions = model.CurrentOptions;
         for (int i = 0; i < rawOptions.Count; i++)
         {
-            EventOption opt = rawOptions[i];
-            string title = SafeLoc(() => opt.Title.GetFormattedText(), $"选项 {i + 1}");
-            string desc = SafeLoc(() => opt.Description.GetFormattedText(), string.Empty);
-            string? relicId = opt.Relic?.Id.Entry;
-            string? rawRelicDesc = opt.Relic != null
-                ? SafeLoc(() => opt.Relic.DynamicDescription.GetFormattedText(), string.Empty)
-                : null;
-            options.Add(new EventOptionSnapshot(i, title, desc, opt.IsLocked, opt.IsProceed, relicId, rawRelicDesc));
+            options.Add(StateReader.ToEventOptionSnapshot(model, rawOptions[i], i));
         }
 
         string evTitle = SafeLoc(() => model.Title.GetFormattedText(), model.Id.Entry);
@@ -195,6 +188,7 @@ public static class EventDecisionHooks
         _aiCts = new CancellationTokenSource();
 
         IReadOnlyList<RelicSnapshot> relics = StateReader.ReadRelics(player);
+        IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
 
         string prompt = AiCoachClient.BuildEventPrompt(
             StateReader.ReadCharacterDisplayName(player),
@@ -206,7 +200,8 @@ public static class EventDecisionHooks
             player.Deck.Cards.Count,
             relics,
             _lastEventTitle,
-            _lastOptions);
+            _lastOptions,
+            currentDeck: deck);
 
         string optSig = string.Join("|", _lastOptions.Where(o => !o.IsLocked && !o.IsProceed).Select(o => o.Title));
         string cacheKey = $"event|F{rs.TotalFloor}|{_lastEventTitle}|{optSig}";

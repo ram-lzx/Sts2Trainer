@@ -107,6 +107,16 @@ public static partial class CardTextSemanticParser
         return 0;
     }
 
+    private static string StripPileNounsForDrawCheck(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        return Regex.Replace(
+            text,
+            @"抽牌堆|弃牌堆|消耗堆|手牌堆|draw\s+pile|discard\s+pile|exhaust\s+pile",
+            " ",
+            RegexOptions.IgnoreCase);
+    }
+
     public static string StripFormatting(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
@@ -153,12 +163,15 @@ public static partial class CardTextSemanticParser
         }
 
         // Draw (including "消耗所有手牌，抽取等量牌" like Stoke)
-        int draw = ExtractNum(DrawAmountRegex().Match(text));
+        // Strip pile nouns ("抽牌堆"/"弃牌堆"/"消耗堆"/"draw pile") so cards like Headbutt are NEVER misclassified as Draw!
+        string drawProbe = StripPileNounsForDrawCheck(text);
+        string drawProbeLower = drawProbe.ToLowerInvariant();
+        int draw = ExtractNum(DrawAmountRegex().Match(drawProbe));
         if (draw > 0)
         {
             roles |= CardRoles.Draw;
         }
-        else if (text.Contains("抽取等量") || text.Contains("抽等量") || text.Contains("抽牌") || lower.Contains("draw a card") || lower.Contains("draw cards") || lower.Contains("draw that many"))
+        else if (drawProbe.Contains("抽取等量") || drawProbe.Contains("抽等量") || drawProbe.Contains("抽牌") || drawProbeLower.Contains("draw a card") || drawProbeLower.Contains("draw cards") || drawProbeLower.Contains("draw that many"))
         {
             roles |= CardRoles.Draw;
             draw = 2;
@@ -315,8 +328,10 @@ public static partial class CardTextSemanticParser
             perTurnSelfHpLoss = ExtractNum(HpLossAmountRegex().Match(periodicTail));
             perTurnDamage = ExtractNum(DamageAmountRegex().Match(periodicTail));
             perTurnStrength = ExtractNum(StrengthGainAmountRegex().Match(periodicTail));
-            perTurnDraw = ExtractNum(DrawAmountRegex().Match(periodicTail));
-            if (perTurnDraw == 0 && (periodicTail.Contains("多抽1张") || periodicTail.Contains("多抽 1 张") || periodicTailLower.Contains("draw 1 additional") || periodicTailLower.Contains("draw a card")))
+            string periodicDrawProbe = StripPileNounsForDrawCheck(periodicTail);
+            string periodicDrawProbeLower = periodicDrawProbe.ToLowerInvariant();
+            perTurnDraw = ExtractNum(DrawAmountRegex().Match(periodicDrawProbe));
+            if (perTurnDraw == 0 && (periodicDrawProbe.Contains("多抽1张") || periodicDrawProbe.Contains("多抽 1 张") || periodicDrawProbeLower.Contains("draw 1 additional") || periodicDrawProbeLower.Contains("draw a card")))
             {
                 perTurnDraw = 1;
             }
