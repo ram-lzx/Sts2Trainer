@@ -238,7 +238,8 @@ public static class DraftHooks
             playerHp: player.Creature.CurrentHp,
             playerMaxHp: player.Creature.MaxHp,
             postCombatHeal: postCombatHeal,
-            actBossId: actBossId);
+            actBossId: actBossId,
+            ascensionLevel: rs?.AscensionLevel ?? 0);
 
         _activeOverlay.SetRecommendation(summary, focusedCardId);
     }

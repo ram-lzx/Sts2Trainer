@@ -6,7 +6,8 @@ namespace Sts2Trainer.Core;
 public sealed record DetailedDefenseOutcome(
     DefenseOutcome Outcome,
     IReadOnlySet<int> FullBlockedEnemyIndices,
-    IReadOnlyDictionary<int, int> UnblockedHitsByEnemy);
+    IReadOnlyDictionary<int, int> UnblockedHitsByEnemy,
+    int UnblockedAttackDamage = 0);
 
 /// <summary>
 /// Rigorous Power-aware damage & defense simulator matching Slay the Spire 2's end-of-turn sequence:
@@ -64,7 +65,9 @@ public static class CombatDamageCalculator
         int endOfTurnUnblockableHandHpLoss = 0,
         int? effectiveFacingOverride = null,
         IReadOnlySet<int>? newlyVulnerableEnemyIndices = null,
-        bool addedColossus = false)
+        bool addedColossus = false,
+        int addedPlayerTainted = 0,
+        int addedCrimsonMantleSelfDamage = 0)
     {
         return SimulateEndOfTurnDefenseDetailed(
             currentBlock,
@@ -84,7 +87,9 @@ public static class CombatDamageCalculator
             endOfTurnUnblockableHandHpLoss,
             effectiveFacingOverride,
             newlyVulnerableEnemyIndices,
-            addedColossus).Outcome;
+            addedColossus,
+            addedPlayerTainted,
+            addedCrimsonMantleSelfDamage).Outcome;
     }
 
     public static DetailedDefenseOutcome SimulateEndOfTurnDefenseDetailed(
@@ -105,7 +110,9 @@ public static class CombatDamageCalculator
         int endOfTurnUnblockableHandHpLoss = 0,
         int? effectiveFacingOverride = null,
         IReadOnlySet<int>? newlyVulnerableEnemyIndices = null,
-        bool addedColossus = false)
+        bool addedColossus = false,
+        int addedPlayerTainted = 0,
+        int addedCrimsonMantleSelfDamage = 0)
     {
         int platingBonus = Math.Max(0, playerPowers.Plating + addedPlating);
         int frostBonus = Math.Max(0, playerPowers.FrostOrbBlock);
@@ -166,6 +173,7 @@ public static class CombatDamageCalculator
 
         // 3. Surviving, non-stunned enemies' attacks (sequential per enemy & per hit).
         int totalEnemyRaw = 0;
+        int unblockedAttackDamage = 0;
         foreach (EnemyCombatSnapshot enemy in enemies)
         {
             if (enemy.Hp <= 0 || (deadEnemyIndices != null && deadEnemyIndices.Contains(enemy.Index)))
@@ -209,8 +217,10 @@ public static class CombatDamageCalculator
             bool hadColossusOnEnemy = playerPowers.HasColossus && hadVuln;
             bool nowColossusOnEnemy = (playerPowers.HasColossus || addedColossus) && nowVuln;
 
-            double initMult = (hadWeak ? effWeakMult : 1.0) * (wasBackAttack ? 1.5 : 1.0) * (hadColossusOnEnemy ? 0.5 : 1.0);
-            double finalMult = (nowWeak ? effWeakMult : 1.0) * (isBackAttack ? 1.5 : 1.0) * (nowColossusOnEnemy ? 0.5 : 1.0);
+            double playerVulnMult = playerPowers.Vulnerable > 0 ? 1.5 : 1.0;
+            double initMult = (hadWeak ? effWeakMult : 1.0) * (wasBackAttack ? 1.5 : 1.0) * (hadColossusOnEnemy ? 0.5 : 1.0) * playerVulnMult;
+            double finalMult = (nowWeak ? effWeakMult : 1.0) * (isBackAttack ? 1.5 : 1.0) * (nowColossusOnEnemy ? 0.5 : 1.0) * playerVulnMult;
+            int totalAddDelta = netStrDelta + Math.Max(0, addedPlayerTainted);
 
             bool enemyAttacked = false;
             bool anyUnblockedOnThisEnemy = false;
@@ -225,10 +235,10 @@ public static class CombatDamageCalculator
 
                 enemyAttacked = true;
                 int perHit = hitGroup.SingleDamage;
-                if (netStrDelta != 0 || Math.Abs(finalMult - initMult) > 0.001)
+                if (totalAddDelta != 0 || Math.Abs(finalMult - initMult) > 0.001)
                 {
                     double approxBase = initMult > 0.01 ? Math.Ceiling(perHit / initMult) : perHit;
-                    perHit = Math.Max(0, (int)Math.Floor(Math.Max(0.0, approxBase + netStrDelta) * finalMult));
+                    perHit = Math.Max(0, (int)Math.Floor(Math.Max(0.0, approxBase + totalAddDelta) * finalMult));
                 }
 
                 totalEnemyRaw += perHit * hitGroup.Repeats;
@@ -246,11 +256,18 @@ public static class CombatDamageCalculator
                         if (hitToPlayer <= 0) continue;
                     }
 
+                    int hpBeforeHit = hpLost;
                     ApplySingleHitToPlayer(
                         hitToPlayer, intangible, isPoweredAttack: true,
                         ref remainingBlock, ref remainingOstyHp, ref ostyAbsorbed,
                         ref remainingBuffer, ref hpLost, ref buffersUsed,
                         out bool piercedBlock);
+
+                    int attackHpDmg = hpLost - hpBeforeHit;
+                    if (attackHpDmg > 0)
+                    {
+                        unblockedAttackDamage += attackHpDmg;
+                    }
 
                     if (piercedBlock)
                     {
@@ -273,6 +290,36 @@ public static class CombatDamageCalculator
             }
         }
 
+        // 4. CrimsonMantlePower triggers at the START of the next player turn (Unblockable | Unpowered).
+        // Placed AFTER step 3 so it NEVER increments unblockedAttackDamage or triggers TheGambitPower!
+        int totalCrimsonSelfDmg = Math.Max(0, playerPowers.CrimsonMantleSelfDamage + addedCrimsonMantleSelfDamage);
+        if (totalCrimsonSelfDmg > 0)
+        {
+            bool hasNonMinionAlive = false;
+            foreach (EnemyCombatSnapshot e in enemies)
+            {
+                bool isMinion = e.IsMinion || e.SafePowers.Any(p => p.Id.Contains("MINION", StringComparison.OrdinalIgnoreCase));
+                if (!isMinion && e.Hp > 0) { hasNonMinionAlive = true; break; }
+            }
+            bool combatContinues = false;
+            foreach (EnemyCombatSnapshot e in enemies)
+            {
+                bool isMinion = e.IsMinion || e.SafePowers.Any(p => p.Id.Contains("MINION", StringComparison.OrdinalIgnoreCase));
+                if (hasNonMinionAlive && isMinion) continue;
+                if (e.Hp <= 0 || (deadEnemyIndices != null && deadEnemyIndices.Contains(e.Index))) continue;
+                int effPoison = enemyPoisonOverrides != null && enemyPoisonOverrides.TryGetValue(e.Index, out int ep) ? ep : e.Poison;
+                if (!IsDeadAfterEnemyTurn(e.Hp, effPoison, e.Doom))
+                {
+                    combatContinues = true;
+                    break;
+                }
+            }
+            if (combatContinues)
+            {
+                hpLost += totalCrimsonSelfDmg;
+            }
+        }
+
         var outcome = new DefenseOutcome(
             ExactHpLost: hpLost,
             EffectiveEndBlock: effectiveStartBlock,
@@ -287,7 +334,7 @@ public static class CombatDamageCalculator
             WuppyHpAbsorbed: wuppyAbsorbed,
             HandPenaltyDamage: totalHandPenalty);
 
-        return new DetailedDefenseOutcome(outcome, fullBlockedEnemies, unblockedHitsByEnemy);
+        return new DetailedDefenseOutcome(outcome, fullBlockedEnemies, unblockedHitsByEnemy, unblockedAttackDamage);
     }
 
     private static void ApplySingleHitToPlayer(

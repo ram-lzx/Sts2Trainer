@@ -42,7 +42,10 @@ public sealed record EventAnalysisSummary(
 /// </summary>
 public static partial class EventAnalyzer
 {
-    [GeneratedRegex(@"(?:失去|受到)\s*(\d+)\s*点?(?:生命|伤害|最大生命)|lose\s*(\d+)\s*(?:hp|max hp)|take\s*(\d+)\s*damage", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?:失去|降低|减少)\s*(\d+)\s*点?(?:最大生命|生命上限)|最大生命(?:值)?\s*[-−]\s*(\d+)|lose\s*(\d+)\s*max\s*hp", RegexOptions.IgnoreCase)]
+    private static partial Regex MaxHpCostRegex();
+
+    [GeneratedRegex(@"(?:失去|受到)\s*(\d+)\s*点?(?:生命(?!上限)|伤害)|lose\s*(\d+)\s*hp(?!\s*max)|take\s*(\d+)\s*damage", RegexOptions.IgnoreCase)]
     private static partial Regex HpCostRegex();
 
     [GeneratedRegex(@"(?:回复|恢复)\s*(\d+)\s*点?生命|heal\s*(\d+)", RegexOptions.IgnoreCase)]
@@ -69,7 +72,8 @@ public static partial class EventAnalyzer
         int deckSize,
         int actIndex,
         IReadOnlyList<CardSnapshot>? currentDeck = null,
-        int postCombatHeal = 0)
+        int postCombatHeal = 0,
+        int currentMaxEnergy = 3)
     {
         double hpRatio = playerMaxHp > 0 ? Math.Clamp((double)playerHp / playerMaxHp, 0.0, 1.0) : 1.0;
         IReadOnlyList<CardSnapshot> safeDeck = currentDeck ?? Array.Empty<CardSnapshot>();
@@ -162,10 +166,10 @@ public static partial class EventAnalyzer
                 string lostName = !string.IsNullOrWhiteSpace(opt.LostRelicTitle) ? opt.LostRelicTitle! : opt.LostRelicId!;
                 int gainScore = RelicEvaluator.ScoreRelic(
                     opt.RelicId!, gainName, opt.RawRelicDescription ?? opt.Description,
-                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal);
+                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal, currentMaxEnergy);
                 int loseScore = RelicEvaluator.ScoreRelic(
                     opt.LostRelicId!, lostName, opt.LostRelicDescription ?? string.Empty,
-                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal);
+                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal, currentMaxEnergy);
                 int net = gainScore - loseScore;
                 score = 50.0 + net * 0.90;
                 evaluatedExplicitRelic = true;
@@ -188,7 +192,8 @@ public static partial class EventAnalyzer
                     actIndex,
                     playerHp,
                     playerMaxHp,
-                    postCombatHeal);
+                    postCombatHeal,
+                    currentMaxEnergy);
                 // Center around 50 baseline so a 92-score Energy relic becomes ~86 while an 18-score brick becomes ~24
                 double delta = (relicScore - 50) * 0.85;
                 score += delta;
@@ -209,7 +214,7 @@ public static partial class EventAnalyzer
                 string lostName = !string.IsNullOrWhiteSpace(opt.LostRelicTitle) ? opt.LostRelicTitle! : opt.LostRelicId!;
                 int loseScore = RelicEvaluator.ScoreRelic(
                     opt.LostRelicId!, lostName, opt.LostRelicDescription ?? string.Empty,
-                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal);
+                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal, currentMaxEnergy);
                 int net = 72 - loseScore;
                 score = 50.0 + net * 0.90;
                 evaluatedExplicitRelic = true;
@@ -278,19 +283,50 @@ public static partial class EventAnalyzer
                 positives.Add((b, hpRatio < 0.55 ? "当前血线偏低，回血收益极高" : "血量健康，回血收益有限"));
             }
 
-            Match goldGain = GoldGainRegex().Match(full);
-            if (goldGain.Success)
+            if (!evaluatedExplicitRelic)
             {
-                int g = ParseFirstGroup(goldGain);
-                double b = Math.Min(18.0, g / 12.0);
-                score += b;
-                positives.Add((b, $"获得 {g} 金币"));
+                Match goldGain = GoldGainRegex().Match(full);
+                if (goldGain.Success)
+                {
+                    int g = ParseFirstGroup(goldGain);
+                    double b = Math.Min(18.0, g / 12.0);
+                    score += b;
+                    positives.Add((b, $"获得 {g} 金币"));
+                }
             }
 
             // 2. Costs & Risks
+            // 2a. Permanent MaxHP loss (far harsher than current HP loss — e.g. Tablet of Truth -3/-6/-12!)
+            Match maxHpCost = MaxHpCostRegex().Match(full);
+            string hpSearchText = full;
+            if (maxHpCost.Success)
+            {
+                int maxHpLoss = ParseFirstGroup(maxHpCost);
+                hpSearchText = full.Remove(maxHpCost.Index, maxHpCost.Length);
+                if (maxHpLoss > 0)
+                {
+                    if (maxHpLoss >= playerMaxHp)
+                    {
+                        score -= 85.0;
+                        highRisk = true;
+                        negatives.Add((85.0, $"永久失去 {maxHpLoss} 最大生命致死！"));
+                    }
+                    else
+                    {
+                        double maxPct = playerMaxHp > 0 ? (double)maxHpLoss / playerMaxHp : 0.15;
+                        double maxPen = maxPct * 145.0;
+                        if (maxHpLoss >= 6) maxPen += 7.0;
+                        if (maxHpLoss >= 8 || playerMaxHp - maxHpLoss < 70) maxPen += 12.0;
+                        score -= maxPen;
+                        if (maxHpLoss >= 6 || playerMaxHp - maxHpLoss < 70) highRisk = true;
+                        negatives.Add((maxPen, $"永久失去 {maxHpLoss} 最大生命(极高长期代价)"));
+                    }
+                }
+            }
+
             int explicitHpCost = 0;
-            Match hpCost = HpCostRegex().Match(full);
-            Match hpPctCost = HpPctCostRegex().Match(full);
+            Match hpCost = HpCostRegex().Match(hpSearchText);
+            Match hpPctCost = HpPctCostRegex().Match(hpSearchText);
             if (hpCost.Success)
             {
                 explicitHpCost = ParseFirstGroup(hpCost);
@@ -320,9 +356,11 @@ public static partial class EventAnalyzer
                 }
             }
 
-            if (full.Contains("诅咒") || lower.Contains("curse"))
+            if ((full.Contains("诅咒") || lower.Contains("curse")) &&
+                !full.Contains("移除") && !lower.Contains("remove"))
             {
-                double penalty = 18.0;
+                int existingCurses = safeDeck.Count(c => c.Category == CardCategory.Curse);
+                double penalty = existingCurses >= 1 ? 28.0 : 24.0;
                 score -= penalty;
                 highRisk = true;
                 negatives.Add((penalty, "塞入诅咒污染抽牌"));

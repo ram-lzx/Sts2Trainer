@@ -85,8 +85,10 @@ public static class TurnPlanSolver
         public bool HasMultiReattach;
         public bool RootPenNibReady;
         public bool RootPaelsLegionReady;
+        public bool RootUnmovableReady;
         public bool HasChemicalX;
         public int SandpitStacks;
+        public int EstimatedWitherDamage;
     }
 
     private sealed class EnemySimState
@@ -183,6 +185,16 @@ public static class TurnPlanSolver
         public bool PlayedBoundCardThisTurn;
         public bool PlayedSkillThisTurn;
         public bool PaelsLegionConsumed;
+        public int RemainingUnmovableCharges;
+        public bool AppliedNoBlockThisTurn;
+        public bool HasTheGambit;
+        public bool PlayedTheGambitThisTurn;
+        public int AddedPlayerTainted;
+        public int AddedCrimsonMantleSelfDamage;
+        public int RemainingArtifact;
+        public int AddedDazedToDraw;
+        public int WitherCountdown;
+        public int GeneratedWitherInHandCount;
         public bool AddedColossus;
         public int AddedFlameBarrier;
         public int EchoFormRemaining;
@@ -207,6 +219,9 @@ public static class TurnPlanSolver
         public int ActiveOnCardPlayDamage;
         public int ActiveRuptureStacks;
         public bool CardExhaustedInSim;
+        public bool ExhaustedAllHandInSim;
+        public bool ExhaustedNonAttacksInSim;
+        public int ExhaustedSelectedCardsInSim;
         public int HandAttackCostReduction;
         public int BloodEnergyGained;
         public bool DoubleNextAttack;
@@ -308,8 +323,19 @@ public static class TurnPlanSolver
                 if (e.AddedStrengthUp > 0) addedStrUp[e.Index] = e.AddedStrengthUp;
             }
 
-            // Orichalcum is ValueProp.Unpowered, so it triggers at end of turn even under NoBlockPower!
+            // Ethereal cards in hand auto-exhaust at player turn end BEFORE Orichalcum & enemy attacks,
+            // triggering FeelNoPainPower (ValueProp.Unpowered, unaffected by NoBlockPower).
             int endBlock = Block;
+            if (!AllDeadBeforeAttack && ActiveExhaustBlock > 0)
+            {
+                int unplayedEthereal = CountUnplayedEtherealCards(
+                    ctx, PlayedMask, ExhaustedAllHandInSim, ExhaustedNonAttacksInSim, ExhaustedSelectedCardsInSim);
+                if (unplayedEthereal > 0)
+                {
+                    endBlock += unplayedEthereal * ActiveExhaustBlock;
+                }
+            }
+            // Orichalcum is ValueProp.Unpowered, so it triggers at end of turn even under NoBlockPower!
             if (Relics.HasOrichalcum && endBlock == 0)
             {
                 endBlock += 6;
@@ -318,7 +344,9 @@ public static class TurnPlanSolver
             PlayerDefensePowers effectivePlayerPowers = root.PlayerPowers with
             {
                 Intangible = root.PlayerPowers.Intangible + AddedIntangible,
-                Buffer = Math.Max(0, RemainingBuffer)
+                Buffer = Math.Max(0, RemainingBuffer),
+                HasTheGambit = HasTheGambit,
+                CrimsonMantleSelfDamage = AllTrulyDead ? 0 : root.PlayerPowers.CrimsonMantleSelfDamage
             };
 
             // End-of-turn Status/Curse cards still in hand only trigger if combat doesn't end before player turn ends
@@ -327,6 +355,10 @@ public static class TurnPlanSolver
             if (!AllDeadBeforeAttack)
             {
                 ComputeUnplayedHandPenalties(ctx, PlayedMask, out handBlockable, out handUnblockable, out _);
+                if (GeneratedWitherInHandCount > 0)
+                {
+                    handBlockable += GeneratedWitherInHandCount * ctx.EstimatedWitherDamage;
+                }
             }
 
             DetailedDefenseOutcome d = CombatDamageCalculator.SimulateEndOfTurnDefenseDetailed(
@@ -347,7 +379,9 @@ public static class TurnPlanSolver
                 endOfTurnUnblockableHandHpLoss: handUnblockable,
                 effectiveFacingOverride: CurrentFacing != 0 ? CurrentFacing : null,
                 newlyVulnerableEnemyIndices: newlyVulnSet,
-                addedColossus: AddedColossus);
+                addedColossus: AddedColossus,
+                addedPlayerTainted: AddedPlayerTainted,
+                addedCrimsonMantleSelfDamage: AllTrulyDead ? 0 : AddedCrimsonMantleSelfDamage);
 
             // Include immediate self-HP loss (e.g. Thorns unblocked recoil or Bloodletting) & intra-turn Osty absorption
             if (SelfHpLost > 0 || OstyDamageTakenInTurn > 0)
@@ -358,6 +392,18 @@ public static class TurnPlanSolver
                     {
                         ExactHpLost = d.Outcome.ExactHpLost + SelfHpLost,
                         OstyHpAbsorbed = d.Outcome.OstyHpAbsorbed + OstyDamageTakenInTurn
+                    }
+                };
+            }
+
+            // TheGambitPower kills the player instantly on ANY unblocked powered attack HP damage!
+            if (HasTheGambit && d.UnblockedAttackDamage > 0)
+            {
+                d = d with
+                {
+                    Outcome = d.Outcome with
+                    {
+                        ExactHpLost = Math.Max(d.Outcome.ExactHpLost, ctx.Snapshot.PlayerHp)
                     }
                 };
             }
@@ -376,7 +422,17 @@ public static class TurnPlanSolver
             .ToArray();
 
         RelicSimState rootRelics = RelicSimState.FromSnapshot(snapshot);
-        int baselineOrichalcum = snapshot.PlayerBlock == 0 && rootRelics.HasOrichalcum ? 6 : 0;
+        int rootExhaustBlock = snapshot.SafePlayerPowers
+            .Where(p => EnemyTacticsClassifier.NormalizePowerId(p.Id).Contains("FEEL_NO_PAIN"))
+            .Sum(p => Math.Max(0, p.Amount));
+        int baselineEtherealBlock = rootExhaustBlock > 0
+            ? snapshot.Hand.Count(c => c.Dynamics.HasFlag(CardDynamics.Ethereal)) * rootExhaustBlock
+            : 0;
+        int baselineStartBlock = snapshot.PlayerBlock + baselineEtherealBlock;
+        if (baselineStartBlock == 0 && rootRelics.HasOrichalcum)
+        {
+            baselineStartBlock += 6;
+        }
 
         // Enthralled ("受惑"): while it sits in hand, Enthralled.ShouldPlay() marks every other card
         // IsPlayable=false until Enthralled is played first. Include normal Attack/Skill/Power cards
@@ -401,14 +457,22 @@ public static class TurnPlanSolver
         int baseHandUnblockable = 0;
         ComputeHandPenaltiesForAll(snapshot.Hand, out baseHandBlockable, out baseHandUnblockable);
 
-        DefenseOutcome baselineDefense = CombatDamageCalculator.SimulateEndOfTurnDefense(
-            snapshot.PlayerBlock + baselineOrichalcum,
+        DetailedDefenseOutcome baselineDetailed = CombatDamageCalculator.SimulateEndOfTurnDefenseDetailed(
+            baselineStartBlock,
             snapshot.PlayerPowers,
             snapshot.Enemies,
             ostyHp: snapshot.OstyHp,
             wuppyHp: snapshot.WuppyHp,
             endOfTurnBlockableHandDamage: baseHandBlockable,
             endOfTurnUnblockableHandHpLoss: baseHandUnblockable);
+        DefenseOutcome baselineDefense = baselineDetailed.Outcome;
+        if (snapshot.PlayerPowers.HasTheGambit && baselineDetailed.UnblockedAttackDamage > 0)
+        {
+            baselineDefense = baselineDefense with
+            {
+                ExactHpLost = Math.Max(baselineDefense.ExactHpLost, snapshot.PlayerHp)
+            };
+        }
 
         var drawNames = snapshot.Hand
             .Where(c => c.IsPlayable && c.Roles.HasFlag(CardRoles.Draw) &&
@@ -456,6 +520,18 @@ public static class TurnPlanSolver
             }
         }
 
+        int maxWitherDmg = 0;
+        foreach (CardSnapshot c in snapshot.Hand.Concat(snapshot.DrawPile).Concat(snapshot.DiscardPile))
+        {
+            if (c.Id.Equals("WITHER", StringComparison.OrdinalIgnoreCase) && c.EndOfTurnSelfDamage > maxWitherDmg)
+            {
+                maxWitherDmg = c.EndOfTurnSelfDamage;
+            }
+        }
+        int estimatedWitherDmg = maxWitherDmg > 0
+            ? maxWitherDmg
+            : 3 + Math.Min(4, Math.Max(0, snapshot.RoundNumber - 1) / 3);
+
         var ctx = new SolverContext
         {
             Snapshot = snapshot,
@@ -473,10 +549,12 @@ public static class TurnPlanSolver
             HasMultiReattach = reattachCount >= 2,
             RootPenNibReady = rootRelics.HasPenNib && rootRelics.PenNibCounter >= 9,
             RootPaelsLegionReady = snapshot.PlayerPowers.PaelsLegionReady,
+            RootUnmovableReady = snapshot.PlayerPowers.UnmovableRemaining > 0,
             HasChemicalX = snapshot.SafeRelics.Any(r =>
                 !r.Id.StartsWith("FAKE_", StringComparison.OrdinalIgnoreCase) &&
                 r.Id.Contains("CHEMICAL_X", StringComparison.OrdinalIgnoreCase)),
-            SandpitStacks = sandpitStacks
+            SandpitStacks = sandpitStacks,
+            EstimatedWitherDamage = estimatedWitherDmg
         };
 
         if (playableHand.Count == 0 || snapshot.Enemies.Count == 0)
@@ -921,6 +999,40 @@ public static class TurnPlanSolver
         }
     }
 
+    private static int CountUnplayedEtherealCards(
+        SolverContext ctx,
+        ulong playedMask,
+        bool exhaustedAllHand,
+        bool exhaustedNonAttacks,
+        int exhaustedSelectedCards)
+    {
+        if (exhaustedAllHand) return 0;
+
+        int count = 0;
+        for (int i = 0; i < ctx.PlayableHand.Count; i++)
+        {
+            if ((playedMask & (1UL << i)) != 0) continue;
+            CardSnapshot c = ctx.PlayableHand[i];
+            if (!c.Dynamics.HasFlag(CardDynamics.Ethereal)) continue;
+            if (exhaustedNonAttacks && c.Category != CardCategory.Attack) continue;
+            count++;
+        }
+
+        foreach (CardSnapshot c in ctx.UnplayableHand)
+        {
+            if (!c.Dynamics.HasFlag(CardDynamics.Ethereal)) continue;
+            if (exhaustedNonAttacks && c.Category != CardCategory.Attack) continue;
+            count++;
+        }
+
+        if (exhaustedSelectedCards > 0)
+        {
+            count -= Math.Min(count, exhaustedSelectedCards);
+        }
+
+        return Math.Max(0, count);
+    }
+
     private static int GetActiveInHandCardCap(SolverContext ctx, ulong playedMask)
     {
         int cap = 0;
@@ -1025,7 +1137,7 @@ public static class TurnPlanSolver
                 Artifact = e.Artifact,
                 BackAttackSide = e.BackAttackSide,
                 HasDebilitate = e.HasDebilitate,
-                IsMinion = e.IsMinion,
+                IsMinion = e.IsMinion || e.SafePowers.Any(p => p.Id.Contains("MINION", StringComparison.OrdinalIgnoreCase)),
                 HasBeenHit = false,
                 StunnedByBreakBlock = false,
                 StunnedByHpThreshold = false,
@@ -1066,6 +1178,18 @@ public static class TurnPlanSolver
             PlayedBoundCardThisTurn = false,
             PlayedSkillThisTurn = false,
             PaelsLegionConsumed = false,
+            RemainingUnmovableCharges = Math.Max(0, s.PlayerPowers.UnmovableRemaining),
+            AppliedNoBlockThisTurn = false,
+            HasTheGambit = s.PlayerPowers.HasTheGambit,
+            PlayedTheGambitThisTurn = false,
+            AddedPlayerTainted = 0,
+            AddedCrimsonMantleSelfDamage = 0,
+            RemainingArtifact = Math.Max(
+                Math.Max(0, s.PlayerPowers.Artifact),
+                s.SafePlayerPowers.Where(p => EnemyTacticsClassifier.NormalizePowerId(p.Id) == "ARTIFACT").Sum(p => Math.Max(0, p.Amount))),
+            AddedDazedToDraw = 0,
+            WitherCountdown = s.Enemies.Where(e => e.Hp > 0 && e.WitherCountdown > 0).Select(e => e.WitherCountdown).DefaultIfEmpty(0).Min(),
+            GeneratedWitherInHandCount = 0,
             AddedColossus = false,
             AddedFlameBarrier = 0,
             EchoFormRemaining = Math.Max(0, s.PlayerPowers.EchoFormRemaining),
@@ -1305,6 +1429,16 @@ public static class TurnPlanSolver
             PlayedBoundCardThisTurn = parent.PlayedBoundCardThisTurn || card.IsBound,
             PlayedSkillThisTurn = parent.PlayedSkillThisTurn || card.Category == CardCategory.Skill,
             PaelsLegionConsumed = parent.PaelsLegionConsumed,
+            RemainingUnmovableCharges = parent.RemainingUnmovableCharges,
+            AppliedNoBlockThisTurn = parent.AppliedNoBlockThisTurn,
+            HasTheGambit = parent.HasTheGambit,
+            PlayedTheGambitThisTurn = parent.PlayedTheGambitThisTurn,
+            AddedPlayerTainted = parent.AddedPlayerTainted,
+            AddedCrimsonMantleSelfDamage = parent.AddedCrimsonMantleSelfDamage,
+            RemainingArtifact = parent.RemainingArtifact,
+            AddedDazedToDraw = parent.AddedDazedToDraw,
+            WitherCountdown = parent.WitherCountdown,
+            GeneratedWitherInHandCount = parent.GeneratedWitherInHandCount,
             AddedColossus = parent.AddedColossus || card.GrantsColossus,
             AddedFlameBarrier = parent.AddedFlameBarrier + Math.Max(0, card.GainsFlameBarrier) * playCount,
             EchoFormRemaining = nextEchoFormRemaining,
@@ -1328,6 +1462,9 @@ public static class TurnPlanSolver
             ActiveOnCardPlayDamage = parent.ActiveOnCardPlayDamage,
             ActiveRuptureStacks = parent.ActiveRuptureStacks + (card.Id.Equals("RUPTURE", StringComparison.OrdinalIgnoreCase) ? (card.IsUpgraded ? 2 : 1) : 0),
             CardExhaustedInSim = parent.CardExhaustedInSim || cardsExhaustedByPlay > 0,
+            ExhaustedAllHandInSim = parent.ExhaustedAllHandInSim || card.ExhaustsAllOtherHandCards,
+            ExhaustedNonAttacksInSim = parent.ExhaustedNonAttacksInSim || card.ExhaustsNonAttackHandCards,
+            ExhaustedSelectedCardsInSim = parent.ExhaustedSelectedCardsInSim + card.ExhaustsSelectedHandCards * playCount,
             HandAttackCostReduction = parent.HandAttackCostReduction + card.ReducesHandAttackCostBy * playCount,
             BloodEnergyGained = parent.BloodEnergyGained + ((immediateSelfHpLoss > 0 && immediateGainsEnergy > 0) ? immediateGainsEnergy * playCount : 0),
             DoubleNextAttack = nextDoubleAtk || card.DoublesNextAttack,
@@ -1343,13 +1480,16 @@ public static class TurnPlanSolver
         // OrnamentalFan is ValueProp.Unpowered, so it grants Block even under NoBlockPower
         if (relicBonusBlock > 0) child.Block += relicBonusBlock;
 
-        // Block gain (incorporates PaelsLegion un-scaling & 1st-card 2x, newly upgraded delta, and Dexterity)
-        if (immediateCardBlock > 0 && !playerPowers.NoBlock)
+        bool effectiveNoBlock = playerPowers.NoBlock || parent.AppliedNoBlockThisTurn;
+
+        // Block gain (incorporates PaelsLegion + UnmovablePower un-scaling & independent 2x charges, upgrade delta, and Dexterity)
+        if (immediateCardBlock > 0 && !effectiveNoBlock)
         {
             int blk = immediateCardBlock;
-            if (ctx.RootPaelsLegionReady)
+            int preMult = (ctx.RootPaelsLegionReady ? 2 : 1) * (ctx.RootUnmovableReady ? 2 : 1);
+            if (preMult > 1)
             {
-                blk = (int)Math.Floor(blk * 0.5);
+                blk = (int)Math.Floor((double)blk / preMult);
             }
             if (newlyUpgraded)
             {
@@ -1365,21 +1505,86 @@ public static class TurnPlanSolver
                 int mult = 1;
                 if (ctx.RootPaelsLegionReady && !child.PaelsLegionConsumed)
                 {
-                    mult = 2;
+                    mult *= 2;
                     child.PaelsLegionConsumed = true;
+                }
+                if (child.RemainingUnmovableCharges > 0)
+                {
+                    mult *= 2;
+                    child.RemainingUnmovableCharges--;
                 }
                 child.Block += blk * xMultiplier * mult;
             }
         }
 
         // Apply active intra-turn trigger powers BEFORE activating this card's own triggers
-        if (parent.ActiveOnCardPlayBlock > 0 && !playerPowers.NoBlock)
+        if (parent.ActiveOnCardPlayBlock > 0 && !effectiveNoBlock)
         {
             child.Block += parent.ActiveOnCardPlayBlock * playCount;
         }
-        if (card.Category == CardCategory.Attack && parent.ActiveOnAttackBlock > 0 && !playerPowers.NoBlock)
+        if (card.Category == CardCategory.Attack && parent.ActiveOnAttackBlock > 0 && !effectiveNoBlock)
         {
             child.Block += parent.ActiveOnAttackBlock * playCount;
+        }
+
+        // Unmovable Power card grants +1 double-block charge immediately for subsequent cards this turn
+        if (card.GainsUnmovable > 0)
+        {
+            child.RemainingUnmovableCharges += card.GainsUnmovable * playCount;
+        }
+
+        // PanicButton applies NoBlockPower(2) AFTER granting its own Block (blocked if player has Artifact)
+        if (card.AppliesSelfNoBlockTurns > 0)
+        {
+            if (child.RemainingArtifact > 0)
+            {
+                child.RemainingArtifact--;
+            }
+            else
+            {
+                child.AppliedNoBlockThisTurn = true;
+            }
+        }
+
+        // TheGambit applies TheGambitPower (Debuff; blocked if player has Artifact)
+        if (card.Id.Equals("THE_GAMBIT", StringComparison.OrdinalIgnoreCase))
+        {
+            if (child.RemainingArtifact > 0)
+            {
+                child.RemainingArtifact--;
+            }
+            else
+            {
+                child.HasTheGambit = true;
+                child.PlayedTheGambitThisTurn = true;
+            }
+        }
+
+        // CrimsonMantle adds +1 unblockable start-of-turn SelfDamage per stack
+        if (card.Id.Equals("CRIMSON_MANTLE", StringComparison.OrdinalIgnoreCase))
+        {
+            child.AddedCrimsonMantleSelfDamage += playCount;
+            if ((parent.AddedCrimsonMantleSelfDamage + root.PlayerPowers.CrimsonMantleSelfDamage) >= 1 &&
+                ctx.EstimatedRemainingTurns >= 4.0)
+            {
+                child.TacticalBonus -= futureDiscount * 1.8 * playCount;
+            }
+        }
+
+        // VitalSpark / Tainted affliction: playing a Tainted card applies TaintedPower(Amount) Debuff (blocked by Artifact)
+        if (card.TaintedAmount > 0 && child.Enemies.Any(e => !e.IsDeadBeforeAttack))
+        {
+            for (int p = 0; p < playCount; p++)
+            {
+                if (child.RemainingArtifact > 0)
+                {
+                    child.RemainingArtifact--;
+                }
+                else
+                {
+                    child.AddedPlayerTainted += card.TaintedAmount;
+                }
+            }
         }
         if (cardsExhaustedByPlay > 0)
         {
@@ -1627,10 +1832,29 @@ public static class TurnPlanSolver
 
         // Resolve target enemies
         string? targetName = null;
-        IEnumerable<EnemySimState> affectedEnemies;
+        bool isMultiRandomEnemy = false;
+        List<EnemySimState> affectedEnemies;
         if (card.TargetAllEnemies)
         {
-            affectedEnemies = child.Enemies.Where(e => !e.IsDeadBeforeAttack);
+            affectedEnemies = child.Enemies.Where(e => !e.IsDeadBeforeAttack).ToList();
+        }
+        else if (card.TargetRandomEnemy)
+        {
+            var aliveRand = child.Enemies.Where(e => !e.IsDeadBeforeAttack && e.Hp > 0).ToList();
+            if (aliveRand.Count == 1)
+            {
+                affectedEnemies = aliveRand;
+                targetName = aliveRand[0].Name;
+            }
+            else if (aliveRand.Count >= 2)
+            {
+                isMultiRandomEnemy = true;
+                affectedEnemies = aliveRand;
+            }
+            else
+            {
+                affectedEnemies = new List<EnemySimState>();
+            }
         }
         else if (targetEnemyIndex >= 0)
         {
@@ -1641,11 +1865,11 @@ public static class TurnPlanSolver
             {
                 child.CurrentFacing = target.BackAttackSide;
             }
-            affectedEnemies = target != null ? new[] { target } : Array.Empty<EnemySimState>();
+            affectedEnemies = target != null ? new List<EnemySimState> { target } : new List<EnemySimState>();
         }
         else
         {
-            affectedEnemies = Array.Empty<EnemySimState>();
+            affectedEnemies = new List<EnemySimState>();
         }
 
         bool playerWeak = playerPowers.Weak > 0;
@@ -1670,8 +1894,11 @@ public static class TurnPlanSolver
             effectiveBaseDmg += (int)Math.Round(upDelta / attackBasePreScale);
         }
 
-        foreach (EnemySimState enemy in affectedEnemies)
+        int multiRandTotalHits = Math.Max(1, card.Hits) * xMultiplier * playCount;
+        int multiRandCount = affectedEnemies.Count;
+        for (int affectedIdx = 0; affectedIdx < multiRandCount; affectedIdx++)
         {
+            EnemySimState enemy = affectedEnemies[affectedIdx];
             double enemyVulnMult = enemy.HasDebilitate ? (baseVulnMult + (baseVulnMult - 1.0)) : baseVulnMult;
 
             if (effectiveBaseDmg > 0)
@@ -1682,56 +1909,132 @@ public static class TurnPlanSolver
                 int totalDealtHp = 0;
                 int totalHitsAttempted = 0;
 
-                for (int p = 0; p < playCount && enemy.Hp > 0; p++)
+                if (isMultiRandomEnemy)
                 {
-                    int rawCardHits = card.HitsEqualRemainingHand
-                        ? Math.Max(0, unplayedRemainingInHand)
-                        : Math.Max(1, card.Hits);
-                    if (card.ExtraHitRequiresVulnerable && !enemy.IsVulnerable)
+                    int hitsForEnemy = multiRandTotalHits / multiRandCount + (affectedIdx < multiRandTotalHits % multiRandCount ? 1 : 0);
+                    if (hitsForEnemy > 0)
                     {
-                        rawCardHits = 1;
+                        totalHitsAttempted = hitsForEnemy;
+                        int simHp = enemy.Hp;
+                        int simBlk = enemy.Block;
+                        int simSlip = enemy.Slippery;
+                        int simShell = enemy.HardenedShell;
+                        bool simHit = enemy.HasBeenHit;
+                        int dealt = CombatDamageCalculator.SimulateAttackOnEnemyExtended(
+                            basePreviewDamage: effectiveBaseDmg,
+                            hits: hitsForEnemy,
+                            enemyWasAlreadyVulnerable: enemy.WasAlreadyVulnerable,
+                            enemyIsNowVulnerable: enemy.IsVulnerable,
+                            addedPlayerStrength: parent.AddedStrength,
+                            playerIsWeak: playerWeak,
+                            enemyIsIntangible: enemy.Profile.Has(EnemyTraitFlags.EnemyIntangible),
+                            firstHitBlockAmount: enemy.Profile.Has(EnemyTraitFlags.FirstHitBlock) ? enemy.Profile.FirstHitBlockAmount : 0,
+                            thornsDamage: enemy.Profile.Has(EnemyTraitFlags.Thorns) ? enemy.Profile.ThornsDamage : 0,
+                            enemyHp: ref simHp,
+                            enemyBlock: ref simBlk,
+                            enemySlippery: ref simSlip,
+                            enemyHardenedShellRemaining: ref simShell,
+                            enemyHasBeenHit: ref simHit,
+                            totalThornsHitsTriggered: out totalThornsHits,
+                            damageMultiplier: penNibMultPlays[0],
+                            baseDamagePreScale: attackBasePreScale,
+                            enemyHardToKillCap: enemy.HardToKillCap,
+                            vulnerableMultiplier: enemyVulnMult);
+                        // Clamp HP >= 1 on multi-enemy random hits so Beam Search never assumes a deterministic kill!
+                        enemy.Hp = Math.Max(1, simHp);
+                        enemy.Block = simBlk;
+                        enemy.Slippery = simSlip;
+                        enemy.HardenedShell = simShell;
+                        enemy.HasBeenHit = simHit;
+                        totalDealtHp = dealt;
                     }
-                    else if (card.ExtraHitRequiresSelfHpLoss && !(card.ConditionAlreadyMet || parent.SelfHpLost > 0))
+                }
+                else
+                {
+                    for (int p = 0; p < playCount && enemy.Hp > 0; p++)
                     {
-                        rawCardHits = 1;
+                        int rawCardHits = card.HitsEqualRemainingHand
+                            ? Math.Max(0, unplayedRemainingInHand)
+                            : Math.Max(1, card.Hits);
+                        if (card.ExtraHitRequiresVulnerable && !enemy.IsVulnerable)
+                        {
+                            rawCardHits = 1;
+                        }
+                        else if (card.ExtraHitRequiresSelfHpLoss && !(card.ConditionAlreadyMet || parent.SelfHpLost > 0))
+                        {
+                            rawCardHits = 1;
+                        }
+
+                        int hitsThisPlay = rawCardHits * xMultiplier;
+                        if (hitsThisPlay <= 0) continue;
+                        totalHitsAttempted += hitsThisPlay;
+
+                        double multThisPlay = p < penNibMultPlays.Length ? penNibMultPlays[p] : 1.0;
+                        int dealt = CombatDamageCalculator.SimulateAttackOnEnemyExtended(
+                            basePreviewDamage: effectiveBaseDmg,
+                            hits: hitsThisPlay,
+                            enemyWasAlreadyVulnerable: enemy.WasAlreadyVulnerable,
+                            enemyIsNowVulnerable: enemy.IsVulnerable,
+                            addedPlayerStrength: parent.AddedStrength,
+                            playerIsWeak: playerWeak,
+                            enemyIsIntangible: enemy.Profile.Has(EnemyTraitFlags.EnemyIntangible),
+                            firstHitBlockAmount: enemy.Profile.Has(EnemyTraitFlags.FirstHitBlock) ? enemy.Profile.FirstHitBlockAmount : 0,
+                            thornsDamage: enemy.Profile.Has(EnemyTraitFlags.Thorns) ? enemy.Profile.ThornsDamage : 0,
+                            enemyHp: ref enemy.Hp,
+                            enemyBlock: ref enemy.Block,
+                            enemySlippery: ref enemy.Slippery,
+                            enemyHardenedShellRemaining: ref enemy.HardenedShell,
+                            enemyHasBeenHit: ref enemy.HasBeenHit,
+                            totalThornsHitsTriggered: out int thornsHits,
+                            damageMultiplier: multThisPlay,
+                            baseDamagePreScale: attackBasePreScale,
+                            enemyHardToKillCap: enemy.HardToKillCap,
+                            vulnerableMultiplier: enemyVulnMult);
+
+                        totalDealtHp += dealt;
+                        totalThornsHits += thornsHits;
                     }
-
-                    int hitsThisPlay = rawCardHits * xMultiplier;
-                    if (hitsThisPlay <= 0) continue;
-                    totalHitsAttempted += hitsThisPlay;
-
-                    double multThisPlay = p < penNibMultPlays.Length ? penNibMultPlays[p] : 1.0;
-                    int dealt = CombatDamageCalculator.SimulateAttackOnEnemyExtended(
-                        basePreviewDamage: effectiveBaseDmg,
-                        hits: hitsThisPlay,
-                        enemyWasAlreadyVulnerable: enemy.WasAlreadyVulnerable,
-                        enemyIsNowVulnerable: enemy.IsVulnerable,
-                        addedPlayerStrength: parent.AddedStrength,
-                        playerIsWeak: playerWeak,
-                        enemyIsIntangible: enemy.Profile.Has(EnemyTraitFlags.EnemyIntangible),
-                        firstHitBlockAmount: enemy.Profile.Has(EnemyTraitFlags.FirstHitBlock) ? enemy.Profile.FirstHitBlockAmount : 0,
-                        thornsDamage: enemy.Profile.Has(EnemyTraitFlags.Thorns) ? enemy.Profile.ThornsDamage : 0,
-                        enemyHp: ref enemy.Hp,
-                        enemyBlock: ref enemy.Block,
-                        enemySlippery: ref enemy.Slippery,
-                        enemyHardenedShellRemaining: ref enemy.HardenedShell,
-                        enemyHasBeenHit: ref enemy.HasBeenHit,
-                        totalThornsHitsTriggered: out int thornsHits,
-                        damageMultiplier: multThisPlay,
-                        baseDamagePreScale: attackBasePreScale,
-                        enemyHardToKillCap: enemy.HardToKillCap,
-                        vulnerableMultiplier: enemyVulnMult);
-
-                    totalDealtHp += dealt;
-                    totalThornsHits += thornsHits;
                 }
 
-                child.TotalDamageDealt += totalDealtHp + Math.Max(0, blkBefore - enemy.Block);
+                int totalEffect = totalDealtHp + Math.Max(0, blkBefore - enemy.Block);
+                child.TotalDamageDealt += totalEffect;
 
-                // PersonalHivePower (Entomancer): every attack hit (even blocked!) shuffles Dazed into draw pile
+                // PersonalHivePower (Entomancer): encourage heavy single hits & suppress multi-hit chips,
+                // without ever driving solid single-hit attacks negative (prevents pacifist stall).
                 if (enemy.Profile.Has(EnemyTraitFlags.DazedOnHit) && !enemy.IsDeadBeforeAttack && totalHitsAttempted > 0)
                 {
-                    child.TacticalBonus -= 3.8 * Math.Max(1, enemy.Profile.PersonalHiveAmount) * totalHitsAttempted;
+                    int dazedAdded = Math.Max(1, enemy.Profile.PersonalHiveAmount) * totalHitsAttempted;
+                    int drawCount = Math.Max(3, ctx.Snapshot.DrawPile.Count);
+                    int existingJunk = ctx.Snapshot.DrawPile.Count(c => c.Category is CardCategory.Status or CardCategory.Curse);
+                    int effectiveCleanDraw = Math.Max(4, drawCount - Math.Min(drawCount - 3, existingJunk));
+                    double drawUrgency = Math.Clamp(10.0 / effectiveCleanDraw, 0.85, 1.50);
+
+                    bool isLowEffOrMultiChip = (totalHitsAttempted >= 2 && (totalEffect / (double)totalHitsAttempted) < 10.0)
+                                               || totalEffect < 7;
+                    double lowEffMult = isLowEffOrMultiChip ? 1.45 : 1.0;
+
+                    double hivePen = 0.0;
+                    for (int k = 1; k <= dazedAdded; k++)
+                    {
+                        int cumDazed = child.AddedDazedToDraw + k;
+                        double marginal = 3.5 * drawUrgency + (cumDazed >= 4 ? 1.8 * (cumDazed - 3) : 0.0);
+                        hivePen += marginal * lowEffMult;
+                    }
+
+                    // FeelNoPain turns end-of-turn Ethereal Dazed into free Block
+                    if (parent.ActiveExhaustBlock > 0)
+                    {
+                        hivePen *= 0.5;
+                    }
+
+                    // Hard cap for solid single-hit attacks (>= 8 dmg): guarantee positive net value!
+                    if (totalHitsAttempted == 1 && totalEffect >= 8)
+                    {
+                        hivePen = Math.Min(hivePen, totalEffect * 0.45);
+                    }
+
+                    child.AddedDazedToDraw += dazedAdded;
+                    child.TacticalBonus -= hivePen;
                 }
 
                 // Thorns recoil is ValueProp.Unpowered: Block -> Buffer -> SelfHpLost (Osty does NOT absorb Thorns!)
@@ -1836,9 +2139,21 @@ public static class TurnPlanSolver
                 }
                 if (card.AppliesPoison > 0 && TryApplyDebuff(enemy, child))
                 {
-                    enemy.Poison += card.AppliesPoison * debuffMult;
-                    child.TotalDamageDealt += card.AppliesPoison * debuffMult;
-                    child.ScalingValue += card.AppliesPoison * 1.2 * debuffMult;
+                    int poisonGain = isMultiRandomEnemy
+                        ? Math.Max(0, card.AppliesPoison * (multiRandTotalHits / multiRandCount + (affectedIdx < multiRandTotalHits % multiRandCount ? 1 : 0)))
+                        : card.AppliesPoison * debuffMult;
+                    if (isMultiRandomEnemy)
+                    {
+                        // Clamp poison on multi-enemy random flask so solver doesn't assume a deterministic Poison kill
+                        int maxSafePoison = Math.Max(enemy.Poison, enemy.Hp - 1);
+                        enemy.Poison = Math.Min(enemy.Poison + poisonGain, maxSafePoison);
+                    }
+                    else
+                    {
+                        enemy.Poison += poisonGain;
+                    }
+                    child.TotalDamageDealt += poisonGain;
+                    child.ScalingValue += poisonGain * 1.2;
                 }
                 if (card.AppliesDoom > 0 && TryApplyDebuff(enemy, child))
                 {
@@ -1856,6 +2171,20 @@ public static class TurnPlanSolver
             {
                 if (aliveBack.All(e => e.BackAttackSide == -1)) child.CurrentFacing = -1;
                 else if (aliveBack.All(e => e.BackAttackSide == 1)) child.CurrentFacing = 1;
+            }
+        }
+
+        // WitheringPresencePower (Aeonglass): after every 6 cards played, add Wither directly to Hand & reset to 6
+        if (child.WitherCountdown > 0 && child.Enemies.Any(e => !e.IsDeadBeforeAttack && e.Source.WitherCountdown > 0))
+        {
+            for (int p = 0; p < playCount; p++)
+            {
+                child.WitherCountdown--;
+                if (child.WitherCountdown <= 0)
+                {
+                    child.GeneratedWitherInHandCount++;
+                    child.WitherCountdown = 6;
+                }
             }
         }
 
@@ -1922,7 +2251,12 @@ public static class TurnPlanSolver
             | (node.TurnEnded ? 128 : 0)
             | (node.PlayedSkillThisTurn ? 256 : 0)
             | (node.PaelsLegionConsumed ? 512 : 0)
-            | (node.AddedColossus ? 1024 : 0);
+            | (node.AddedColossus ? 1024 : 0)
+            | (node.AppliedNoBlockThisTurn ? 2048 : 0)
+            | (node.HasTheGambit ? 4096 : 0)
+            | (node.PlayedTheGambitThisTurn ? 8192 : 0)
+            | (node.ExhaustedAllHandInSim ? (1 << 14) : 0)
+            | (node.ExhaustedNonAttacksInSim ? (1 << 15) : 0);
 
         // Compact collision-free per-enemy state hash (Hp/Block/Vuln/Weak/Poison/Doom/HasBeenHit/Str/Stunned/Slippery/Shell/Artifact)
         int enemyHash = 17;
@@ -1961,8 +2295,7 @@ public static class TurnPlanSolver
             | (node.CannotDrawMore ? (1 << 24) : 0)
             | (node.PlayedBoundCardThisTurn ? (1 << 25) : 0);
 
-        int stateSig = $"{node.AddedStrength}:{node.AddedDexterity}:{node.AddedPlating}:{node.ActiveRuptureStacks}:{node.HandAttackCostReduction}:{node.AddedFlameBarrier}:{node.CurrentFacing}:{node.EchoFormRemaining}".GetHashCode();
-        return $"{node.PlayedMask}:{node.UpgradedMask}:{flags}:{node.Energy}:{node.Stars}:{node.Block}:{node.SelfHpLost}:{defLayerSig}:{relicSig}:{stateSig}:{enemyHash}";
+        return $"{node.PlayedMask}:{node.UpgradedMask}:{flags}:{node.Energy}:{node.Stars}:{node.Block}:{node.SelfHpLost}:{defLayerSig}:{relicSig}:{node.AddedStrength}:{node.AddedDexterity}:{node.AddedPlating}:{node.ActiveRuptureStacks}:{node.HandAttackCostReduction}:{node.AddedFlameBarrier}:{node.CurrentFacing}:{node.EchoFormRemaining}:{node.RemainingUnmovableCharges}:{node.AddedPlayerTainted}:{node.AddedCrimsonMantleSelfDamage}:{node.RemainingArtifact}:{node.AddedDazedToDraw}:{node.ExhaustedSelectedCardsInSim}:{node.WitherCountdown}:{node.GeneratedWitherInHandCount}:{enemyHash}";
     }
 
     private static void AddIfBest(
@@ -2032,15 +2365,20 @@ public static class TurnPlanSolver
 
                 if (deadReattach > 0 && !allReattachDead)
                 {
-                    // FORBID premature single kill on Decimillipede segments!
-                    bonus -= 55.0 * deadReattach;
+                    // Knocking down a Reattach segment skips its attack for 2 turns & halves its HP on revive!
+                    double knockBonus = reattachList.Count <= 2 ? 22.0 : 14.0;
+                    bonus += knockBonus * deadReattach;
                 }
-                else if (!allReattachDead && reattachList.Count >= 2)
+                if (!allReattachDead)
                 {
-                    // Encourage even HP pressure across surviving Reattach segments (penalize HP spread)
-                    double avgHp = reattachList.Average(e => (double)e.Hp);
-                    double avgSpread = reattachList.Average(e => Math.Abs(e.Hp - avgHp));
-                    bonus -= avgSpread * 0.45;
+                    double focusPotential = 0.0;
+                    foreach (EnemySimState e in reattachList)
+                    {
+                        if (e.InitialHp <= 0) continue;
+                        double ratio = Math.Clamp((double)(e.InitialHp - Math.Max(0, e.Hp)) / e.InitialHp, 0.0, 1.0);
+                        focusPotential += ratio * ratio;
+                    }
+                    bonus += focusPotential * 6.5;
                 }
             }
             else
@@ -2140,6 +2478,42 @@ public static class TurnPlanSolver
         {
             ComputeUnplayedHandPenalties(ctx, node.PlayedMask, out _, out _, out int debuffPen);
             bonus -= debuffPen;
+        }
+
+        // 8. PanicButton cross-turn NoBlock(2) penalty when fight continues and player lacks Barricade / Artifact
+        if (node.AppliedNoBlockThisTurn && !node.AllTrulyDead &&
+            !ctx.Snapshot.PlayerPowers.RetainsBlock &&
+            ctx.Snapshot.PlayerPowers.Artifact <= 0 &&
+            ctx.EstimatedRemainingTurns >= 2.0)
+        {
+            bonus -= 18.0;
+        }
+
+        // 8.5 TheGambit cross-turn instant-death risk penalty when fight isn't ending this turn
+        if (node.PlayedTheGambitThisTurn && !node.AllTrulyDead)
+        {
+            bonus -= 45.0;
+        }
+
+        // 8.6 Aeonglass WitheringPresencePower deck-pollution penalty per Wither generated into hand
+        if (!node.AllTrulyDead && node.GeneratedWitherInHandCount > 0)
+        {
+            bonus -= 6.5 * node.GeneratedWitherInHandCount;
+        }
+
+        // 9. PriorityCaster focus-fire bonus (e.g. MagiKnight Dampen + 35/40 bomb)
+        foreach (EnemySimState e in node.Enemies)
+        {
+            if (!e.Profile.Has(EnemyTraitFlags.PriorityCaster)) continue;
+            if (e.IsTrulyDeadByEndOfTurn)
+            {
+                bonus += 35.0;
+            }
+            else
+            {
+                int dmgDealt = Math.Max(0, e.InitialHp - Math.Max(0, e.Hp)) + Math.Max(0, e.InitialBlock - e.Block);
+                bonus += dmgDealt * 0.50;
+            }
         }
 
         return bonus;

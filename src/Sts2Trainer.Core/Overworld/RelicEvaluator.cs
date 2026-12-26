@@ -19,7 +19,8 @@ public static class RelicEvaluator
         int actIndex,
         int playerHp,
         int playerMaxHp,
-        int postCombatHeal = 0)
+        int postCombatHeal = 0,
+        int currentMaxEnergy = 3)
     {
         string id = (relicId ?? string.Empty).ToUpperInvariant();
         if (id.StartsWith("FAKE_", StringComparison.Ordinal))
@@ -119,6 +120,32 @@ public static class RelicEvaluator
             return exhaustCards >= 2 ? 74 : 68;
         }
 
+        // Permanent/semi-permanent Ancient Energy relics with manageable downsides
+        if (id.Contains("BLESSED_ANTLER") || title.Contains("赐福鹿角"))
+        {
+            // +1 MaxEnergy per turn; shuffles 3 Dazed on Turn 1 only
+            return currentMaxEnergy <= 3 ? 94 : 86;
+        }
+
+        if (id.Contains("SPIKED_GAUNTLETS") || title.Contains("尖刺护手"))
+        {
+            // +1 MaxEnergy per turn; Power cards cost +1
+            int powerCount = deck.Count(c => c.Category == CardCategory.Power);
+            return currentMaxEnergy <= 3 ? (powerCount >= 5 ? 86 : 92) : 84;
+        }
+
+        if (id.Contains("PUMPKIN_CANDLE") || title.Contains("南瓜蜡烛"))
+        {
+            // +1 MaxEnergy for 5 combats (rekindleable at rest sites)
+            return currentMaxEnergy <= 3 ? 91 : 84;
+        }
+
+        if (id.Contains("SIGNET_RING") || title.Contains("印章戒指"))
+        {
+            // +888 Gold; less impactful in Act 3 than permanent +1 MaxEnergy
+            return actIndex >= 2 ? 80 : 86;
+        }
+
         double score = 72.0;
 
         // 2. Per-turn Energy Boss/Ancient Relics (+1 [E] every turn)
@@ -129,7 +156,7 @@ public static class RelicEvaluator
 
         if (grantsPerTurnEnergy)
         {
-            score = 92.0;
+            score = currentMaxEnergy <= 3 ? 93.0 : 86.0;
 
             // Price specific Boss/Ancient downsides honestly
             if (id.Contains("BUSTED_CROWN") || desc.Contains("卡牌奖励") && (desc.Contains("少") || desc.Contains("减少")))

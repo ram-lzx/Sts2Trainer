@@ -1,7 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Runs;
@@ -40,6 +45,14 @@ public static class BenchmarkConfig
     public static string LastRoomType = "none";
     public static int LastActIndex;
     public static int LastFloor;
+    public static int PredErrorTurnCount;
+    public static readonly List<string> ActBosses = new();
+
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
 
     private static int _resultWrittenFlag;
     public static bool ResultWritten => Volatile.Read(ref _resultWrittenFlag) != 0;
@@ -57,7 +70,10 @@ public static class BenchmarkConfig
         LastRoomType = "none";
         LastActIndex = 0;
         LastFloor = 0;
+        PredErrorTurnCount = 0;
+        ActBosses.Clear();
         Interlocked.Exchange(ref _resultWrittenFlag, 0);
+        BenchmarkAuditLogger.Reset();
     }
 
     public static void WriteRunResult(RunState? rs, bool victory, string outcome, string? errorNote = null)
@@ -67,6 +83,8 @@ public static class BenchmarkConfig
 
         try
         {
+            BenchmarkAuditLogger.FlushPendingRest("");
+
             Player? player = StateReader.GetLocalPlayer() ?? rs?.Players[0];
             int actReached = rs != null ? rs.CurrentActIndex + 1 : LastActIndex + 1;
             int floorReached = rs != null ? rs.TotalFloor : LastFloor;
@@ -78,6 +96,38 @@ public static class BenchmarkConfig
             string actualChar = player?.Character.Id.Entry ?? CharacterId;
             int actualAscension = rs?.AscensionLevel ?? AscensionLevel;
             double durationSec = Math.Round((DateTime.UtcNow - StartTimeUtc).TotalSeconds, 2);
+
+            string[] finalDeck = player?.Deck.Cards
+                .Select(c => c.Id.Entry + (c.IsUpgraded ? "+" : ""))
+                .ToArray() ?? Array.Empty<string>();
+            string[] relics = player?.Relics
+                .Select(r => r.Id.Entry)
+                .ToArray() ?? Array.Empty<string>();
+            string[] actBosses = BenchmarkAuditLogger.SnapshotActBosses();
+
+            var killerRemainingHp = new Dictionary<string, string>();
+            if (!victory)
+            {
+                CombatState? cs = CombatManager.Instance.DebugOnlyGetState();
+                if (cs != null)
+                {
+                    for (int i = 0; i < cs.Enemies.Count; i++)
+                    {
+                        var enemy = cs.Enemies[i];
+                        if (enemy.IsAlive)
+                        {
+                            string id = enemy.Monster?.Id.Entry ?? "UNKNOWN";
+                            killerRemainingHp[$"{id}#{i}"] = $"{enemy.CurrentHp}/{enemy.MaxHp}";
+                        }
+                    }
+                }
+            }
+
+            string[] unusedPotionsAtEnd = player?.Potions
+                .Where(p => p != null)
+                .Select(p => p.Id.Entry)
+                .ToArray() ?? Array.Empty<string>();
+            int predErrorTurns = PredErrorTurnCount;
 
             var payload = new
             {
@@ -102,10 +152,16 @@ public static class BenchmarkConfig
                 killer_encounter_title = victory ? "" : LastEncounterTitle,
                 killer_room_type = victory ? "" : LastRoomType,
                 duration_sec = durationSec,
-                error = errorNote ?? ""
+                error = errorNote ?? "",
+                final_deck = finalDeck,
+                relics,
+                act_bosses = actBosses,
+                killer_remaining_hp = killerRemainingHp,
+                unused_potions_at_end = unusedPotionsAtEnd,
+                pred_error_turns = predErrorTurns
             };
 
-            string line = JsonSerializer.Serialize(payload);
+            string line = JsonSerializer.Serialize(payload, JsonOpts);
             Log.Info($"[Sts2Trainer.Bench] RESULT {line}");
 
             if (!string.IsNullOrWhiteSpace(OutputPath))
@@ -115,7 +171,7 @@ public static class BenchmarkConfig
                 {
                     Directory.CreateDirectory(dir);
                 }
-                File.AppendAllText(OutputPath, line + Environment.NewLine);
+                File.AppendAllText(OutputPath, line + Environment.NewLine, Utf8NoBom);
             }
         }
         catch (Exception ex)

@@ -41,8 +41,10 @@ public static class RestSiteAnalyzer
         int petHp = -1,
         int petMaxHp = 0,
         string petName = "瓦皮",
-        MapLookaheadSnapshot? mapLookahead = null)
+        MapLookaheadSnapshot? mapLookahead = null,
+        int ascensionLevel = 0)
     {
+        double ascFactor = Math.Clamp(ascensionLevel / 10.0, 0.0, 1.0);
         int actNumber = Math.Max(1, actIndex + 1);
         double hpRatio = playerMaxHp > 0 ? Math.Clamp((double)playerHp / playerMaxHp, 0.0, 1.0) : 1.0;
 
@@ -108,18 +110,23 @@ public static class RestSiteAnalyzer
             }
             else if (id.Contains("HEAL") || full.Contains("休息") || full.Contains("rest"))
             {
+                double lowHpLine = 0.42 + 0.08 * ascFactor;
+                double bossHpLine = (actNumber >= 3 ? 0.74 : 0.62) + 0.08 * ascFactor;
+                double act3SafeRatio = 0.68 + 0.08 * ascFactor;
+                int act3SafeHp = (int)Math.Round(56 + 10 * ascFactor);
+                double eliteHpLine = (actNumber >= 3 ? 0.70 : 0.56) + 0.08 * ascFactor;
                 bool criticalSurvival =
-                    hpRatio < 0.42 ||
-                    (bossSoon && hpRatio < (actNumber >= 3 ? 0.74 : 0.62)) ||
-                    (actNumber >= 3 && (hpRatio < 0.68 || (playerHp < 56 && playerMaxHp - playerHp >= 18))) ||
-                    (eliteAhead && hpRatio < (actNumber >= 3 ? 0.70 : 0.56));
+                    hpRatio < lowHpLine ||
+                    (bossSoon && hpRatio < bossHpLine) ||
+                    (actNumber >= 3 && (hpRatio < act3SafeRatio || (playerHp < act3SafeHp && playerMaxHp - playerHp >= 18))) ||
+                    (eliteAhead && hpRatio < eliteHpLine);
                 if (criticalSurvival)
                 {
                     score = 86.0;
                     string ctx = bossSoon ? "Boss临近" : (eliteAhead ? "前方精英" : $"Act {actNumber} 高压");
                     reason = $"血线告急({hpRatio * 100:F0}%·{ctx})，优先回血保命防暴毙";
                 }
-                else if (hpRatio < 0.66)
+                else if (hpRatio < 0.66 + 0.06 * ascFactor)
                 {
                     score = 68.0;
                     reason = $"血量偏低({hpRatio * 100:F0}%)，若前方有精英/Boss 建议稳血";
@@ -139,9 +146,9 @@ public static class RestSiteAnalyzer
                 }
                 else
                 {
-                    double smithSafeHp = actNumber >= 3 ? 0.68 : 0.55;
+                    double smithSafeHp = actNumber >= 3 ? 0.68 + 0.08 * ascFactor : 0.55 + 0.07 * ascFactor;
                     score = hpRatio >= smithSafeHp
-                        ? (actNumber >= 3 && (eliteAhead || bossSoon) && hpRatio < 0.70 ? 78.0 : 82.0)
+                        ? (actNumber >= 3 && (eliteAhead || bossSoon) && hpRatio < smithSafeHp + 0.02 ? 78.0 : 82.0)
                         : 56.0;
                     string top = topUpgrades.Count > 0 ? $"建议优先升级【{topUpgrades[0]}】" : "稳定提升核心卡强度";
                     reason = top;

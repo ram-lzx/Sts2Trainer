@@ -35,8 +35,10 @@ public static class DraftSynergyRanker
         int playerHp,
         int playerMaxHp,
         int postCombatHeal = 0,
-        string? actBossId = null)
+        string? actBossId = null,
+        int ascensionLevel = 0)
     {
+        double ascFactor = Math.Clamp(ascensionLevel / 10.0, 0.0, 1.0);
         int actNumber = Math.Max(1, actIndex + 1);
         int deckSize = currentDeck.Count;
         int cycle2Size = currentDeck.Count(c => !c.LeavesCycleAfterFirstPlay);
@@ -63,9 +65,9 @@ public static class DraftSynergyRanker
             c.ExhaustsAllOtherHandCards ||
             c.ExhaustsNonAttackHandCards);
         int trueStrengthSources = currentDeck.Count(IsTrueStrengthSource);
+        int deckPowerCount = currentDeck.Count(c => c.Category == CardCategory.Power);
         int hasBarricadeOrUnmovable = currentDeck.Count(c =>
-            c.Id.Contains("BARRICADE", StringComparison.OrdinalIgnoreCase) ||
-            c.Id.Contains("UNMOVABLE", StringComparison.OrdinalIgnoreCase));
+            c.Id.Contains("BARRICADE", StringComparison.OrdinalIgnoreCase));
         int hasRupture = currentDeck.Count(c => c.Id.Contains("RUPTURE", StringComparison.OrdinalIgnoreCase));
         int selfHpLossCards = currentDeck.Count(c => c.SelfHpLoss > 0 || c.PerTurnSelfHpLoss > 0);
         int trueBossScalingCount = currentDeck.Count(IsTrueBossScalingEngine);
@@ -90,14 +92,28 @@ public static class DraftSynergyRanker
         double hpRatio = playerMaxHp > 0 ? (double)playerHp / playerMaxHp : 1.0;
         bool lowHp = hpRatio < 0.55;
 
-        // Disciplined Skip baseline: permissive in Act 1 thin decks, rises steeply past 19 cycle-2 cards to prevent deck bloat!
+        // Disciplined Skip baseline: permissive in Act 1 thin decks, rises past 14 cards in Act 1 & 20+ in Act 2+!
         double skipScore = cycle2Size <= 13
             ? 43.0
             : cycle2Size <= 19
                 ? 46.0 + (cycle2Size - 13) * 2.2   // 19 -> 59.2
                 : 59.2 + (cycle2Size - 19) * 2.75; // 23 -> 70.2, 26 -> 78.5
 
-        if (actNumber >= 3) skipScore += 4.0;
+        if (deckSize >= 14 && realFrontloadCount >= 4)
+        {
+            if (actNumber == 1)
+            {
+                skipScore = Math.Max(skipScore, 52.0 + Math.Max(0, deckSize - 14) * 3.0);
+            }
+            else
+            {
+                skipScore = Math.Max(skipScore, 64.0 + Math.Min(12.0, Math.Max(0, deckSize - 20) * 2.5));
+            }
+        }
+        else if (actNumber >= 3)
+        {
+            skipScore += 4.0;
+        }
         // Guard against starving on offense/scaling (e.g. STS2BENCH4 skipped 7 times and died to Kaiser Crab)
         if (actNumber == 1 && realFrontloadCount <= 2) skipScore -= 5.0;
         else if (actNumber == 2 && trueBossScalingCount == 0 && realFrontloadCount <= 4) skipScore -= 5.0;
@@ -152,6 +168,46 @@ public static class DraftSynergyRanker
                 }
             }
 
+            // PanicButton cross-turn NoBlock(2) penalty
+            if (card.AppliesSelfNoBlockTurns > 0)
+            {
+                bool hasPowerBlockSupport = hasBarricadeOrUnmovable > 0 ||
+                    currentDeck.Count(c => c.PerTurnBlock >= 4 || c.TriggerOnExhaustBlock >= 3 || c.GainsPlating >= 3) >= 2;
+                double nbPen = hasPowerBlockSupport ? 8.0 : 18.0;
+                score -= nbPen;
+                reasons.Add((nbPen, $"{card.AppliesSelfNoBlockTurns}回合无法从卡牌产甲的断防代价"));
+            }
+
+            // Anti-bloat power density cap (prevent stacking 6+ slow setup Powers in Act 2-3)
+            if (card.Category == CardCategory.Power && deckPowerCount >= 5 &&
+                !IsTrueExhaustPayoff(card) &&
+                id is not ("BARRICADE" or "CORRUPTION" or "DEMON_FORM" or "ECHO_FORM" or "WRAITH_FORM"))
+            {
+                double pPen = Math.Min(20.0, (deckPowerCount - 4) * 5.0);
+                score -= pPen;
+                reasons.Add((pPen, $"牌组能力已达{deckPowerCount}张，再抓易拖慢首轮启动"));
+            }
+
+            // High-deck Brand discipline (prevent burning core cards in thick decks)
+            if (id == "BRAND" && deckSize >= 22)
+            {
+                score -= 8.0;
+            }
+
+            // Unified Ascension scaling (smoothly boosts Act 1 frontload and Act 2-3 solid block/mitigation)
+            if (ascFactor > 0.0)
+            {
+                if (actNumber == 1 && (rawTotalDmg >= 9 || card.Roles.HasFlag(CardRoles.AoE)))
+                {
+                    score += 3.0 * ascFactor;
+                }
+                else if (actNumber >= 2 && (rawBlock >= 8 || card.AppliesWeak > 0 || card.AppliesStrengthDown > 0 ||
+                                            card.GainsPlating >= 3 || card.PerTurnBlock >= 5))
+                {
+                    score += 3.5 * ascFactor;
+                }
+            }
+
             // Immediate self-HP cost pricing on non-Power cards
             if (card.SelfHpLoss > 0 && card.Category != CardCategory.Power)
             {
@@ -189,7 +245,9 @@ public static class DraftSynergyRanker
             // -----------------------------------------------------------------
             if (IsTrueExhaustPayoff(card))
             {
-                double pBonus = 18.0 + Math.Min(10.0, exhaustEnablers * 2.2);
+                double pBonus = (id == "FEEL_NO_PAIN" && exhaustEnablers == 0 && actNumber == 1)
+                    ? 10.0
+                    : 18.0 + Math.Min(10.0, exhaustEnablers * 2.2);
                 score += pBonus;
                 reasons.Add((pBonus, "消耗体系核心发动机，支撑后期攻防循环"));
             }
@@ -495,7 +553,7 @@ public static class DraftSynergyRanker
         string id = c.Id.ToUpperInvariant();
         if (IsTrueExhaustPayoff(c) || IsTrueStrengthSource(c)) return true;
         if (id is "BARRICADE" or "CRIMSON_MANTLE" or "STONE_ARMOR" or "JUGGERNAUT" or "UNMOVABLE" or "TANK" or
-                  "CRUELTY" or "ONE_TWO_PUNCH" or "PYRE" or "FIEND_FIRE" or "BODY_SLAM" or "THRASH" or "ECHO_FORM" or
+                  "CRUELTY" or "ONE_TWO_PUNCH" or "PYRE" or "FIEND_FIRE" or "THRASH" or "ECHO_FORM" or
                   "DEFRAGMENT" or "CAPACITOR" or "LOOP" or "BIASED_COGNITION" or
                   "FOOTWORK" or "NOXIOUS_FUMES" or "ACCELERANT" or "WELL_LAID_PLANS" or "WRAITH_FORM" or "CATALYST" or
                   "FURNACE" or "REAPER_FORM")
@@ -512,7 +570,8 @@ public static class DraftSynergyRanker
     private static bool IsUniqueEngineOrClogCard(string idUpper, CardSnapshot c) =>
         idUpper is "BARRICADE" or "CORRUPTION" or "DEMON_FORM" or "BATTLE_TRANCE" or "HAVOC" or "RUPTURE" or
                   "BLOODLETTING" or "BRAND" or "ARMAMENTS" or "HEADBUTT" or "THUNDERCLAP" or "TREMBLE" or
-                  "WHIRLWIND" or "FORGOTTEN_RITUAL" or "PACTS_END" or "FIEND_FIRE" or "SECOND_WIND" ||
+                  "WHIRLWIND" or "FORGOTTEN_RITUAL" or "PACTS_END" or "FIEND_FIRE" or "SECOND_WIND" or
+                  "SWORD_BOOMERANG" or "BREAKTHROUGH" ||
         c.RandomAutoPlayTopDeckAndExhaust;
 
     private static double ScoreIconicCardAndPenalizeTraps(
@@ -557,6 +616,18 @@ public static class DraftSynergyRanker
         double attackRatio = deckSize > 0 ? (double)attackCount / deckSize : 0.4;
 
         // --- Explicit Traps & High-Conditionality Penalties ---
+        if (id == "THE_GAMBIT")
+        {
+            bool hasIntangibleEngine = currentDeck.Any(c => c.GainsIntangible > 0);
+            if (hasBarricadeOrUnmovable > 0 || hasIntangibleEngine)
+            {
+                note = "孤注一掷受未格挡攻击即暴毙，仅壁垒/无实体防御体系可谨慎考虑";
+                return -18.0;
+            }
+            note = "孤注一掷受任意1点未格挡攻击即暴毙，高危陷阱卡";
+            return -45.0;
+        }
+
         if (card.RandomAutoPlayTopDeckAndExhaust || id == "HAVOC")
         {
             if (trueExhaustPayoffs < 2)
@@ -627,10 +698,15 @@ public static class DraftSynergyRanker
             if (selfHpLossCards == 0)
             {
                 note = "当前无自损牌触发器，抓入即白板";
-                return -18.0;
+                return -22.0;
+            }
+            if (selfHpLossCards < 2)
+            {
+                note = $"可靠自损触发源仅{selfHpLossCards}张(<2)，裸抓撕裂易成白板";
+                return -16.0;
             }
             note = $"配合已有 {selfHpLossCards} 张自损牌持续叠力量";
-            return 10.0 + Math.Min(10.0, selfHpLossCards * 4.0);
+            return 10.0 + Math.Min(10.0, (selfHpLossCards - 1) * 4.5);
         }
 
         if (id == "BLOODLETTING")
@@ -763,12 +839,19 @@ public static class DraftSynergyRanker
 
         if (id == "BODY_SLAM")
         {
-            if (hasBarricadeOrUnmovable > 0 || realBlockCount >= 5)
+            bool hasEntrench = currentDeck.Any(c => c.Id.Equals("ENTRENCH", StringComparison.OrdinalIgnoreCase));
+            int highBlockBurstCards = currentDeck.Count(c =>
+                c.Id.Equals("IMPERVIOUS", StringComparison.OrdinalIgnoreCase) ||
+                c.Id.Equals("SECOND_WIND", StringComparison.OrdinalIgnoreCase) ||
+                c.Id.Equals("FEEL_NO_PAIN", StringComparison.OrdinalIgnoreCase) ||
+                c.Id.Equals("ENTRENCH", StringComparison.OrdinalIgnoreCase));
+            if (hasBarricadeOrUnmovable > 0 || hasEntrench || highBlockBurstCards >= 2)
             {
                 note = "高防/壁垒体系核心0费转化终结技";
                 return 18.0;
             }
-            return actNumber == 1 ? -8.0 : 0.0;
+            note = "无壁垒/高甲爆发引擎时裸抓全身撞击易卡手拖垮DPS";
+            return -22.0;
         }
 
         if (id == "EVIL_EYE")
@@ -787,7 +870,34 @@ public static class DraftSynergyRanker
         if (id == "IMPERVIOUS")
         {
             note = "2费30甲单卡稳吃Boss重击，自带消耗不占次轮";
-            return 18.0;
+            return existingCopies == 0 ? 20.0 : 18.0;
+        }
+
+        if (id == "BURNING_PACT")
+        {
+            if (existingCopies == 0)
+            {
+                note = "过牌+精准消耗废牌/诅咒/眩晕，铁甲高胜率润滑核心";
+                return 16.0;
+            }
+            if (existingCopies == 1)
+            {
+                note = "第二张烧牌过牌，强化循环与防污染";
+                return 7.0;
+            }
+            return 0.0;
+        }
+
+        if (id == "TRUE_GRIT" && actNumber <= 2 && existingCopies == 0)
+        {
+            note = "前中期优质滤牌兼格挡工具";
+            return 10.0;
+        }
+
+        if (id == "BLUDGEON" && existingCopies == 0)
+        {
+            note = "高额单段重击，破蜂巢与前中期斩杀利器";
+            return 11.0;
         }
 
         if (id == "FIEND_FIRE")
@@ -818,7 +928,13 @@ public static class DraftSynergyRanker
             return -4.0;
         }
 
-        if (id is "BATTLE_TRANCE" or "SHRUG_IT_OFF" or "UPPERCUT" or "FLAME_BARRIER" or "HEMOKINESIS")
+        if (id == "BATTLE_TRANCE")
+        {
+            note = "0费抽3顶级润滑循环核心";
+            return existingCopies == 0 ? 14.0 : 6.0;
+        }
+
+        if (id is "SHRUG_IT_OFF" or "UPPERCUT" or "FLAME_BARRIER" or "HEMOKINESIS")
         {
             note = "全期高费效比扎实中坚卡";
             return 9.0;

@@ -120,9 +120,12 @@ def run_single_seed(
 ) -> dict:
     run_log = log_dir / f"seed_{seed}_{character}_A{ascension}.log"
     stdout_log = log_dir / f"seed_{seed}_{character}_A{ascension}_stdout.log"
+    audit_jsonl = log_dir / f"seed_{seed}_{character}_A{ascension}_audit.jsonl"
     seed_out_jsonl = log_dir / f"_part_{idx:03d}_{seed}.jsonl"
     if seed_out_jsonl.exists():
         seed_out_jsonl.unlink()
+    if audit_jsonl.exists():
+        audit_jsonl.unlink()
 
     env = os.environ.copy()
     env["STS2TRAINER_BENCH_SEED"] = seed
@@ -131,6 +134,7 @@ def run_single_seed(
     env["STS2TRAINER_BENCH_WORKER_UID"] = str(worker_uid)
     env["STS2TRAINER_BENCH_NO_NEOW"] = "1" if no_neow else "0"
     env["STS2TRAINER_BENCH_OUT"] = str(seed_out_jsonl)
+    env["STS2TRAINER_BENCH_AUDIT"] = str(audit_jsonl)
     env["STS2TRAINER_BENCH_LOG"] = str(run_log)
     env["STS2TRAINER_BENCH_TIMESCALE"] = str(time_scale)
     env["STS2TRAINER_BENCH_MAX_TURNS"] = str(max_turns)
@@ -328,6 +332,27 @@ def main() -> int:
                 time_scale=args.timescale,
                 max_turns=args.max_turns,
             )
+            if (
+                rec.get("outcome") == "crash_or_no_result"
+                and rec.get("floor_reached", 0) == 0
+                and rec.get("wall_sec", 999) < 20.0
+            ):
+                with print_lock:
+                    print(f"[RETRY {idx+1}/{len(seeds)}] seed={seed} transient startup crash ({rec.get('wall_sec')}s), retrying once...", flush=True)
+                time.sleep(1.5)
+                rec = run_single_seed(
+                    idx=idx,
+                    game_exe=game_exe,
+                    seed=seed,
+                    character=args.character.upper(),
+                    ascension=args.ascension,
+                    no_neow=args.no_neow,
+                    worker_uid=uid,
+                    log_dir=run_dir,
+                    timeout_sec=args.timeout,
+                    time_scale=args.timescale,
+                    max_turns=args.max_turns,
+                )
             with print_lock:
                 completed_count += 1
                 status = "WIN" if rec.get("victory") else rec.get("outcome", "?")
@@ -360,6 +385,25 @@ def main() -> int:
 
     batch_wall = round(time.time() - batch_t0, 2)
     print_summary([r for r in ordered_results if r is not None], out_jsonl, batch_wall, workers)
+
+    report_script = Path(__file__).with_name("format_bench_report.py")
+    if report_script.exists():
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(report_script), str(run_dir)],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            audit_report = run_dir / "audit_report.md"
+            if proc.returncode == 0 and audit_report.exists():
+                print(f"[Bench] Audit Report: {audit_report}")
+            elif proc.stderr:
+                print(f"[Bench] Audit report warning: {proc.stderr.strip()}", file=sys.stderr)
+        except Exception as ex:
+            print(f"[Bench] Failed generating audit report: {ex}", file=sys.stderr)
     return 0
 
 

@@ -240,8 +240,24 @@ public static class BenchmarkCardSelectHooks
             chosen = scored.Take(targetCount).Select(x => x.Card).ToList();
         }
 
+        string intentLabel = isKnowledgeDemonChoice ? "KnowledgeDemonCurse" : intent.ToString();
+        BenchmarkAuditLogger.Record("card_select", new
+        {
+            intent = intentLabel,
+            source = sourceId,
+            min = minSelect,
+            max = maxSelect,
+            candidates = scored.Select(x => new
+            {
+                id = x.Card.Id.Entry,
+                cost = x.Snap.Cost,
+                score = Math.Round(x.Score, 1)
+            }).ToArray(),
+            picked = chosen.Select(c => c.Id.Entry).ToArray()
+        });
+
         string pickedNames = string.Join(",", chosen.Select(c => c.Id.Entry));
-        AutoSlayLog.Info($"[Bench.Select] intent={(isKnowledgeDemonChoice ? "KnowledgeDemonCurse" : intent.ToString())} src={sourceId} picked=[{pickedNames}]");
+        AutoSlayLog.Info($"[Bench.Select] intent={intentLabel} src={sourceId} picked=[{pickedNames}]");
         __result = Task.FromResult<IEnumerable<CardModel>>(chosen);
         return false;
     }
@@ -271,19 +287,8 @@ public static class BenchmarkCardSelectHooks
 
             case CardSelectIntent.ExhaustHand:
             {
-                // Highest priority to burn: end-of-turn damaging Status/Curses (Beckon, Regret, Burn, Toxic, Doubt, Normality)
-                if (c.EndOfTurnSelfHpLoss > 0 || c.EndOfTurnLoseHpPerHandCard || c.MaxCardsPerTurnWhileInHand > 0) return 150.0;
-                if (c.EndOfTurnSelfDamage > 0 || c.EndOfTurnDebuffPenalty > 0) return 135.0;
-                if (c.Category is CardCategory.Status or CardCategory.Curse) return 120.0;
-                if (c.Dynamics.HasFlag(CardDynamics.Unplayable)) return 105.0;
-                // Unaffordable cards this turn or basic Strikes/Defends
                 int energyNow = player?.PlayerCombatState?.Energy ?? 0;
-                bool unaffordable = !c.CostsX && c.Cost > energyNow;
-                if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)) return (c.IsUpgraded ? 62.0 : 78.0) + (unaffordable ? 10.0 : 0.0);
-                if (c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) return (c.IsUpgraded ? 56.0 : 72.0) + (unaffordable ? 10.0 : 0.0);
-                if (c.RandomAutoPlayTopDeckAndExhaust) return 68.0; // Happy to burn Havoc as fodder!
-                if (c.Category == CardCategory.Power) return 5.0;
-                return (unaffordable ? 35.0 : 18.0) - c.DrawAmount * 6.0;
+                return CardSelectionScorer.ScoreForExhaustHand(c, energyNow);
             }
 
             case CardSelectIntent.DiscardHand:
@@ -321,7 +326,8 @@ public static class BenchmarkCardSelectHooks
                     int heal = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player));
                     var summary = DraftSynergyRanker.EvaluateAll(
                         deck, new[] { c }, rs?.CurrentActIndex ?? 0,
-                        player.Creature.CurrentHp, player.Creature.MaxHp, heal);
+                        player.Creature.CurrentHp, player.Creature.MaxHp, heal,
+                        ascensionLevel: rs?.AscensionLevel ?? 0);
                     var opt = summary.RankedOptions.FirstOrDefault(o => !o.IsSkip);
                     if (opt != null) return opt.Score + (c.Cost == 0 ? 5.0 : 0.0);
                 }

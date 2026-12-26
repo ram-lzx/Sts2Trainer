@@ -73,7 +73,12 @@ public sealed record PlayerDefensePowers(
     double VulnerableDamageMult = 1.5,
     double EnemyWeakDamageMult = 0.75,
     int EchoFormRemaining = 0,
-    int FlameBarrier = 0);
+    int FlameBarrier = 0,
+    int UnmovableRemaining = 0,
+    int Artifact = 0,
+    bool HasTheGambit = false,
+    int Vulnerable = 0,
+    int CrimsonMantleSelfDamage = 0);
 
 public sealed record AttackHitGroup(int SingleDamage, int Repeats)
 {
@@ -130,7 +135,8 @@ public sealed record EnemyCombatSnapshot(
     bool IsMinion = false,
     int Artifact = 0,
     int BackAttackSide = 0,
-    bool HasDebilitate = false)
+    bool HasDebilitate = false,
+    int WitherCountdown = 0)
 {
     public IReadOnlyList<AttackHitGroup> SafeHits => AttackHits ?? Array.Empty<AttackHitGroup>();
     public IReadOnlyList<PowerInfoSnapshot> SafePowers => AllPowers ?? Array.Empty<PowerInfoSnapshot>();
@@ -243,7 +249,11 @@ public sealed record CardSnapshot(
     int ExtraReplayCount = 0,
     int GeneratesShivs = 0,
     int UpgradeDrawDelta = 0,
-    int UpgradePowerDelta = 0)
+    int UpgradePowerDelta = 0,
+    bool TargetRandomEnemy = false,
+    int GainsUnmovable = 0,
+    int AppliesSelfNoBlockTurns = 0,
+    int TaintedAmount = 0)
 {
     public bool LeavesCycleAfterFirstPlay =>
         Category == CardCategory.Power || Dynamics.HasFlag(CardDynamics.Exhaust);
@@ -337,7 +347,9 @@ public sealed record CombatSnapshot(
     int OrbCapacity = 0,
     MapLookaheadSnapshot? MapLookahead = null,
     int WuppyHp = 0,
-    int WuppyMaxHp = 0)
+    int WuppyMaxHp = 0,
+    int AscensionLevel = 0,
+    bool IsFinalAct3Boss = true)
 {
     public IReadOnlyList<PotionSnapshot> SafePotions => Potions ?? Array.Empty<PotionSnapshot>();
     public IReadOnlyList<RelicSnapshot> SafeRelics => Relics ?? Array.Empty<RelicSnapshot>();

@@ -43,10 +43,34 @@ public static partial class CardSelectionScorer
         if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)) return 65.0;
         if (c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase))
         {
-            // Keep Defends on heavy-attack turns; mulligan them on 0-incoming turns
-            return incomingDamage <= 0 ? 75.0 : 42.0;
+            // Keep healthy Defends on heavy-attack turns; allow discarding Frail-crippled (<=4 blk) or 0-incoming Defends
+            return incomingDamage <= 0 ? 75.0 : (c.EffectiveBlock <= 4 ? 60.0 : 42.0);
         }
         return 25.0 - c.DrawAmount * 5.0;
+    }
+
+    public static double ScoreForExhaustHand(CardSnapshot c, int energyNow)
+    {
+        // Highest priority to burn: end-of-turn damaging Status/Curses (Beckon, Regret, Burn, Toxic, Doubt, Normality)
+        if (c.EndOfTurnSelfHpLoss > 0 || c.EndOfTurnLoseHpPerHandCard || c.MaxCardsPerTurnWhileInHand > 0) return 150.0;
+        if (c.EndOfTurnSelfDamage > 0 || c.EndOfTurnDebuffPenalty > 0) return 135.0;
+        if (c.Category is CardCategory.Status or CardCategory.Curse) return 120.0;
+        if (c.Dynamics.HasFlag(CardDynamics.Unplayable)) return 105.0;
+
+        bool unaffordable = !c.CostsX && c.Cost > energyNow;
+        if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)) return (c.IsUpgraded ? 62.0 : 78.0) + (unaffordable ? 10.0 : 0.0);
+        if (c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) return (c.IsUpgraded ? 56.0 : 72.0) + (unaffordable ? 10.0 : 0.0);
+        if (c.RandomAutoPlayTopDeckAndExhaust) return 68.0; // Happy to burn Havoc as fodder!
+
+        // Exhausting a non-basic card permanently removes it for the ENTIRE combat; price long-term value honestly
+        double score = 22.0 + (unaffordable ? 3.0 : 0.0);
+        if (c.Category == CardCategory.Power) score -= 25.0;
+        if (c.AppliesWeak > 0 || c.AppliesVulnerable > 0 || c.AppliesStrengthDown > 0) score -= 20.0;
+        if (c.BaseDamage * Math.Max(1, c.Hits) >= 12) score -= 14.0;
+        if (c.GainsStrength > 0 || c.PerTurnStrength > 0 || c.PerTurnBlock > 0 || c.PerTurnDraw > 0 || c.PerTurnEnergy > 0) score -= 25.0;
+        if (c.EffectiveBlock >= 8) score -= 10.0;
+        if (c.DrawAmount > 0) score -= c.DrawAmount * 6.0;
+        return score;
     }
 
     public static bool IsKnowledgeDemonCurseSet(IReadOnlyList<CardSnapshot> options)

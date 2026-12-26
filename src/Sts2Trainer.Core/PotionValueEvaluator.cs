@@ -126,8 +126,8 @@ public static class PotionValueEvaluator
 
         double mRoom = snap.RoomTypeTag switch
         {
-            // Act 3 Boss is the FINAL fight of a standard StS2 run — zero reason to hoard potions past death/victory!
-            "Boss" => snap.ActIndex >= 2 ? 0.14 : 0.36,
+            // Act 3 Boss is the FINAL fight ONLY when IsFinalAct3Boss (NOT A10 DoubleBoss #1!)
+            "Boss" => (snap.ActIndex >= 2 && snap.IsFinalAct3Boss) ? 0.14 : 0.36,
             "Elite" => 0.68,
             _ => 1.15
         };
@@ -254,8 +254,14 @@ public static class PotionValueEvaluator
         int bestHpLost = plans.Count > 0 ? plans.Min(p => p.ExpectedHpLost) : baselineDefense.ExactHpLost;
         bool alreadyFullLethal = plans.Any(p => p.IsFullLethal);
         int bestDmgDealt = plans.Count > 0 ? plans.Max(p => p.TotalDamageDealt) : 0;
-        int totalEnemyHp = snap.Enemies.Sum(e => Math.Max(0, e.Hp) + Math.Max(0, e.Block));
+        bool hasNonMinionAlive = snap.Enemies.Any(e => e.Hp > 0 && !IsMinionEnemy(e));
+        var primaryEnemies = hasNonMinionAlive
+            ? snap.Enemies.Where(e => e.Hp > 0 && !IsMinionEnemy(e)).ToList()
+            : snap.Enemies.Where(e => e.Hp > 0).ToList();
+        int totalEnemyHp = primaryEnemies.Sum(e => Math.Max(0, e.Hp) + Math.Max(0, e.Block));
         int remainingEnemyHpGap = Math.Max(0, totalEnemyHp - bestDmgDealt);
+        bool hasAdaptableEnemy = primaryEnemies.Any(e =>
+            e.Hp > 0 && EnemyTacticsClassifier.Classify(e).Has(EnemyTraitFlags.MultiPhaseAdaptable));
         int netVulnerableHpLoss = Math.Max(0, bestHpLost - Math.Min(bestHpLost, snap.PostCombatHeal / 2));
         int incomingHitsThisTurn = snap.Enemies
             .Where(e => e.Hp > 0)
@@ -267,16 +273,24 @@ public static class PotionValueEvaluator
             double threshold = ComputeUseThreshold(tier, snap);
             string id = p.Id.ToUpperInvariant();
 
-            // Special Case 1: Fruit Juice when belt is full -> drink immediately to free slot & gain Max HP
+            // Special Case 1: Fruit Juice — drink on lethal save, full belt, or any missing HP (+5 Max HP & +5 Heal!)
             if (id.Contains("FRUIT_JUICE"))
             {
-                if (beltFull)
+                int maxHpGain = 5 * barkMult;
+                if (bestHpLost >= snap.PlayerHp && snap.PlayerHp + maxHpGain > bestHpLost)
                 {
-                    results.Add(new PotionDecision(p, tier, 100.0, threshold, true, $"满药水栏立刻喝【{p.Title}】永久涨上限腾格位"));
+                    results.Add(new PotionDecision(p, tier, 999.0, threshold, true,
+                        $"致命危机(预计掉{bestHpLost})：立刻喝【{p.Title}】(上限与血量+{maxHpGain})保命！"));
+                }
+                else if (beltFull || snap.PlayerHp < snap.PlayerMaxHp)
+                {
+                    string why = beltFull ? "满药水栏立刻喝" : "未满血立刻喝";
+                    results.Add(new PotionDecision(p, tier, 100.0, threshold, true,
+                        $"{why}【{p.Title}】永久+{maxHpGain}上限并腾药水格"));
                 }
                 else
                 {
-                    results.Add(new PotionDecision(p, tier, 0.0, threshold, false, "非满栏可留"));
+                    results.Add(new PotionDecision(p, tier, 0.0, threshold, false, "满血且非满栏暂留"));
                 }
                 continue;
             }
@@ -287,7 +301,7 @@ public static class PotionValueEvaluator
             {
                 int foulDmg = Math.Max(12, p.Damage);
                 bool killsSelf = snap.PlayerHp <= bestHpLost + foulDmg + 4;
-                bool cleanFinisher = !killsSelf && !alreadyFullLethal &&
+                bool cleanFinisher = !hasAdaptableEnemy && !killsSelf && !alreadyFullLethal &&
                                      remainingEnemyHpGap > 0 && remainingEnemyHpGap <= foulDmg &&
                                      snap.PlayerHp > bestHpLost + foulDmg + 12;
                 if (!cleanFinisher)
@@ -338,16 +352,20 @@ public static class PotionValueEvaluator
                 c.Dynamics.HasFlag(CardDynamics.Unplayable) ||
                 !c.IsPlayable ||
                 (!c.CostsX && c.Cost > snap.Energy) ||
-                (bestHpLost >= 10 && c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)));
+                (bestHpLost >= 10 && c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)) ||
+                (c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase) && c.EffectiveBlock <= 4));
 
             // Special Case 2: Lethal survival emergency (includes SHACKLING_POTION, BEETLE_JUICE, FORTIFIER, SPEED_POTION, GAMBLERS_BREW & SKILL_POTION!)
             if (bestHpLost >= snap.PlayerHp)
             {
+                int effectiveHeal = p.Heal > 0
+                    ? Math.Min(Math.Max(0, snap.PlayerMaxHp - snap.PlayerHp), p.Heal * barkMult)
+                    : 0;
                 bool canSave = p.GrantsIntangibleOrBuffer ||
                                (p.Block * barkMult + snap.PlayerHp > bestHpLost) ||
                                (isFortifier && fortifierAddedBlk > 0 && fortifierAddedBlk + snap.PlayerHp > bestHpLost) ||
                                (isTempDex && tempDexExtraBlk > 0 && tempDexExtraBlk + snap.PlayerHp > bestHpLost) ||
-                               (p.Heal * barkMult + snap.PlayerHp > bestHpLost) ||
+                               (effectiveHeal > 0 && effectiveHeal + snap.PlayerHp > bestHpLost) ||
                                (savedByStrDown > 0 && bestHpLost - savedByStrDown < snap.PlayerHp) ||
                                (savedByDmgRed > 0 && bestHpLost - savedByDmgRed < snap.PlayerHp) ||
                                (p.Weak > 0 && hasUnshieldedAttackingEnemy) ||
@@ -360,6 +378,7 @@ public static class PotionValueEvaluator
                         : p.GrantsIntangibleOrBuffer ? "无实体免伤"
                         : isFortifier && fortifierAddedBlk > 0 ? $"三倍护甲+{fortifierAddedBlk}甲"
                         : isTempDex && tempDexExtraBlk > 0 ? $"临时敏捷+{tempDexExtraBlk}甲"
+                        : effectiveHeal > 0 ? $"回血+{effectiveHeal}"
                         : p.Block > 0 ? $"+{p.Block * barkMult}甲"
                         : id.Contains("GAMBLERS_BREW") ? "赌徒特酿换牌找防"
                         : id.Contains("SKILL_POTION") ? "0费技能找保命牌"
@@ -506,7 +525,7 @@ public static class PotionValueEvaluator
             {
                 int potDmg = p.Damage * barkMult;
                 int totalPotDmg = p.IsAoE ? potDmg * snap.Enemies.Count : potDmg;
-                if (remainingEnemyHpGap > 0 && totalPotDmg >= remainingEnemyHpGap)
+                if (!hasAdaptableEnemy && remainingEnemyHpGap > 0 && totalPotDmg >= remainingEnemyHpGap)
                 {
                     double lethalEv = bestHpLost + Math.Min(18.0, Math.Max(6.0, estimatedRemainingTurns * 5.0)) + orniBonus;
                     if (lethalEv > ev)
@@ -523,11 +542,49 @@ public static class PotionValueEvaluator
                         .FirstOrDefault();
                     if (killable != null)
                     {
-                        double killEv = Math.Min(bestHpLost, killable.TotalRawAttackDamage) + 6.0 + orniBonus;
-                        if (killEv > ev)
+                        bool isAdaptable = EnemyTacticsClassifier.Classify(killable).Has(EnemyTraitFlags.MultiPhaseAdaptable);
+                        if (!isAdaptable)
                         {
-                            ev = killEv;
-                            reasonTag = $"直接收掉{killable.Name}免受其攻击";
+                            double killEv = Math.Min(bestHpLost, killable.TotalRawAttackDamage) + 6.0 + orniBonus;
+                            if (killEv > ev)
+                            {
+                                ev = killEv;
+                                reasonTag = $"直接收掉{killable.Name}免受其攻击";
+                            }
+                        }
+                        else if (bestHpLost >= 15 && killable.TotalRawAttackDamage >= 15)
+                        {
+                            double phaseEv = Math.Min(bestHpLost, killable.TotalRawAttackDamage) + orniBonus;
+                            if (phaseEv > ev)
+                            {
+                                ev = phaseEv;
+                                reasonTag = $"打进{killable.Name}转阶段免受重击";
+                            }
+                        }
+                    }
+                }
+
+                // Act 3 Boss race EV (BOTH F48 Boss #1 & F49 Boss #2): don't hoard 20-dmg potions to death!
+                if (snap.RoomTypeTag == "Boss" && snap.ActIndex >= 2 && !id.Contains("FOUL_POTION"))
+                {
+                    bool isHighHpRaceBoss = snap.EncounterId.Contains("AEONGLASS", StringComparison.OrdinalIgnoreCase) ||
+                                            snap.EncounterId.Contains("QUEEN", StringComparison.OrdinalIgnoreCase) ||
+                                            snap.EncounterId.Contains("TEST_SUBJECT", StringComparison.OrdinalIgnoreCase) ||
+                                            totalEnemyHp >= 150;
+                    bool bossRaceTrigger = bestHpLost >= snap.PlayerHp ||
+                                           snap.PlayerHp <= snap.PlayerMaxHp * 0.55 ||
+                                           snap.RoundNumber >= 3;
+                    if (isHighHpRaceBoss && bossRaceTrigger)
+                    {
+                        double raceEv = Math.Max(totalPotDmg * 0.28, potDmg * 0.45) + orniBonus;
+                        if (bestHpLost >= snap.PlayerHp && totalEnemyHp > 0 && totalPotDmg >= totalEnemyHp * 0.35)
+                        {
+                            raceEv = Math.Max(raceEv, 24.0 + orniBonus);
+                        }
+                        if (raceEv > ev)
+                        {
+                            ev = raceEv;
+                            reasonTag = $"Act3 Boss竞速补{potDmg}伤压缩回合";
                         }
                     }
                 }
@@ -739,7 +796,8 @@ public static class PotionValueEvaluator
             if (isTempDex && p.Dexterity > 0 && bestHpLost > 0 && affordableBlockPlays > 0)
             {
                 int rawSaved = Math.Min(bestHpLost, tempDexExtraBlk);
-                if (rawSaved >= 6)
+                int minSpeedSave = (snap.RoomTypeTag is "Boss" or "Elite" && bestHpLost >= 10) ? 4 : 6;
+                if (rawSaved >= minSpeedSave)
                 {
                     int effSaved = snap.RoomTypeTag == "Monster"
                         ? Math.Max(0, rawSaved - Math.Min(rawSaved, snap.PostCombatHeal / 2))
@@ -775,7 +833,7 @@ public static class PotionValueEvaluator
                 if (affordableAttackHits > 0)
                 {
                     int extraDmg = affordableAttackHits * p.Strength * barkMult;
-                    if (remainingEnemyHpGap > 0 && extraDmg >= remainingEnemyHpGap)
+                    if (!hasAdaptableEnemy && remainingEnemyHpGap > 0 && extraDmg >= remainingEnemyHpGap)
                     {
                         double lethalEv = bestHpLost + Math.Min(18.0, Math.Max(6.0, estimatedRemainingTurns * 5.0)) + orniBonus;
                         if (lethalEv > ev)
@@ -806,7 +864,7 @@ public static class PotionValueEvaluator
                 if (maxPlayableAttackDmg > 0)
                 {
                     int bonusDmg = maxPlayableAttackDmg * 2 * barkMult;
-                    if (remainingEnemyHpGap > 0 && bonusDmg >= remainingEnemyHpGap)
+                    if (!hasAdaptableEnemy && remainingEnemyHpGap > 0 && bonusDmg >= remainingEnemyHpGap)
                     {
                         double lethalEv = bestHpLost + Math.Min(20.0, Math.Max(8.0, estimatedRemainingTurns * 5.0)) + orniBonus;
                         if (lethalEv > ev)
@@ -1145,10 +1203,11 @@ public static class PotionValueEvaluator
                 }
             }
 
-            // L) Act 3 Final Boss Anti-Hoarding Floor — STRICTLY non-reactive potions only!
-            // NEVER dump SHACKLING_POTION / BEETLE_JUICE / FORTIFIER / BLOCK_POTION / GHOST_IN_A_JAR on Turn 1 when enemy deals 0!
+            // L) Act 3 Final Boss Anti-Hoarding Floor — STRICTLY non-reactive potions & final boss ONLY!
+            // NEVER dump GAMBLERS_BREW with 0 bad cards or dump on A10 DoubleBoss #1!
             bool cannotUseNow = (isFortifier && snap.PlayerBlock <= 0) ||
-                                (id.Contains("LIQUID_MEMORIES") && snap.DiscardPile.Count == 0);
+                                (id.Contains("LIQUID_MEMORIES") && snap.DiscardPile.Count == 0) ||
+                                (id.Contains("GAMBLERS_BREW") && badHandCards == 0);
             bool isReactiveDefensive =
                 p.GrantsIntangibleOrBuffer || p.StrengthDown > 0 || p.DamageReductionPercent > 0 ||
                 p.Block > 0 || p.Weak > 0 || p.Heal > 0 || isFortifier ||
@@ -1156,19 +1215,26 @@ public static class PotionValueEvaluator
                 id.Contains("BLOCK_POTION") || id.Contains("WEAK_POTION") || id.Contains("SPEED_POTION") ||
                 id.Contains("LUCKY_TONIC") || id.Contains("FOUL_POTION");
             if (!alreadyFullLethal && !cannotUseNow && !isReactiveDefensive &&
-                snap.RoomTypeTag == "Boss" && snap.ActIndex >= 2 &&
+                snap.RoomTypeTag == "Boss" && snap.ActIndex >= 2 && snap.IsFinalAct3Boss &&
                 snap.RoundNumber >= 2 && snap.RoundNumber <= 5 && ev <= orniBonus + 0.5)
             {
                 ev = Math.Max(ev, threshold + 1.0);
                 reasonTag = "Act 3 终局Boss战不再囤药";
             }
 
-            bool shouldUse = ev >= threshold && ev > orniBonus + 0.5;
-            string reason = shouldUse
-                ? $"建议交【{p.Title}】({reasonTag} | EV {ev:F0}>=阈值{threshold:F0})"
-                : $"保留【{p.Title}】(EV {ev:F0}<阈值{threshold:F0})";
+            // Guard Tier-S reactive defensive potions on Act 3 Boss Round 1-2 against cheap chip-damage dumps (e.g. Shackling for 7 HP)
+            bool isBossOpeningChipGuard =
+                snap.RoomTypeTag == "Boss" && snap.ActIndex >= 2 && snap.RoundNumber <= 2 &&
+                bestHpLost < snap.PlayerHp &&
+                (id.Contains("SHACKLING") || id.Contains("GHOST_IN_A_JAR") || id.Contains("BEETLE_JUICE"));
+            double effectiveThreshold = isBossOpeningChipGuard ? Math.Max(threshold, 12.0) : threshold;
 
-            results.Add(new PotionDecision(p, tier, Math.Round(ev, 1), Math.Round(threshold, 1), shouldUse, reason));
+            bool shouldUse = ev >= effectiveThreshold && ev > orniBonus + 0.5;
+            string reason = shouldUse
+                ? $"建议交【{p.Title}】({reasonTag} | EV {ev:F0}>=阈值{effectiveThreshold:F0})"
+                : $"保留【{p.Title}】(EV {ev:F0}<阈值{effectiveThreshold:F0})";
+
+            results.Add(new PotionDecision(p, tier, Math.Round(ev, 1), Math.Round(effectiveThreshold, 1), shouldUse, reason));
         }
 
         return results
@@ -1178,6 +1244,9 @@ public static class PotionValueEvaluator
             .ThenByDescending(r => r.EstimatedHpSavedEv - r.Threshold)
             .ToList();
     }
+
+    private static bool IsMinionEnemy(EnemyCombatSnapshot e) =>
+        e.IsMinion || e.SafePowers.Any(p => p.Id.Contains("MINION", StringComparison.OrdinalIgnoreCase));
 
     public static List<string> BuildSuggestions(
         CombatSnapshot snap,

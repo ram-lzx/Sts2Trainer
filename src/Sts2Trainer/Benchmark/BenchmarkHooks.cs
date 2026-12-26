@@ -162,6 +162,16 @@ public static class BenchmarkHooks
             {
                 progress.ObtainEpochOverride(EpochModel.GetId<NeowEpoch>(), EpochState.Revealed);
             }
+            if (BenchmarkConfig.AscensionLevel > 0)
+            {
+                // StartRunLobby.IsAscensionEpochRevealed disables Ascension on fresh profiles unless <Char>4Epoch is revealed!
+                progress.ObtainEpochOverride(EpochModel.GetId<Ironclad4Epoch>(), EpochState.Revealed);
+                progress.ObtainEpochOverride(EpochModel.GetId<Silent4Epoch>(), EpochState.Revealed);
+                progress.ObtainEpochOverride(EpochModel.GetId<Regent4Epoch>(), EpochState.Revealed);
+                progress.ObtainEpochOverride(EpochModel.GetId<Defect4Epoch>(), EpochState.Revealed);
+                progress.ObtainEpochOverride(EpochModel.GetId<Necrobinder4Epoch>(), EpochState.Revealed);
+                progress.ObtainEpochOverride(EpochModel.GetId<Fool4Epoch>(), EpochState.Revealed);
+            }
         }
         catch (Exception ex)
         {
@@ -212,6 +222,7 @@ public static class BenchmarkHooks
                 {
                     stats.MaxAscension = Math.Max(15, targetAsc);
                 }
+                stats.PreferredAscension = targetAsc;
             }
             catch (Exception ex)
             {
@@ -368,10 +379,37 @@ public static class BenchmarkHooks
             IOverlayScreen? topOverlay = NOverlayStack.Instance?.Peek();
             if (topOverlay != null && topOverlay != screen)
             {
+                BenchmarkAuditLogger.CheckAndRecordRelicDelta(StateReader.GetLocalPlayer(), "rewards");
                 AutoSlayLog.ExitScreen("NRewardsScreen");
                 return;
             }
         }
+
+        // Record any potions left behind due to full potion belt
+        try
+        {
+            RunState? rsAfter = RunManager.Instance.DebugOnlyGetState();
+            Player? pAfter = rsAfter != null ? LocalContext.GetMe(rsAfter) : StateReader.GetLocalPlayer();
+            bool hasPotionSlotsAfter = pAfter?.HasOpenPotionSlots ?? false;
+            if (!hasPotionSlotsAfter && pAfter != null)
+            {
+                string[] curPots = pAfter.Potions.Where(p => p != null).Select(p => p.Id.Entry).ToArray();
+                foreach (NRewardButton btn in UiHelper.FindAll<NRewardButton>(screen))
+                {
+                    if (btn.IsEnabled && btn.Reward is PotionReward pr)
+                    {
+                        string potId = pr.Potion?.Id.Entry ?? "UNKNOWN";
+                        BenchmarkAuditLogger.Record("potion_missed", new
+                        {
+                            id = potId,
+                            current_potions = curPots
+                        });
+                    }
+                }
+            }
+            BenchmarkAuditLogger.CheckAndRecordRelicDelta(pAfter, "rewards");
+        }
+        catch { }
 
         NProceedButton? proceedBtn = UiHelper.FindFirst<NProceedButton>(screen);
         if (proceedBtn != null)
@@ -432,7 +470,8 @@ public static class BenchmarkHooks
                 playerHp: player.Creature.CurrentHp,
                 playerMaxHp: player.Creature.MaxHp,
                 postCombatHeal: postCombatHeal,
-                actBossId: StateReader.ReadBossId(rs));
+                actBossId: StateReader.ReadBossId(rs),
+                ascensionLevel: rs?.AscensionLevel ?? 0);
 
             var top = lastEval.RankedOptions.FirstOrDefault();
             if (top != null && top.IsSkip)
@@ -450,12 +489,49 @@ public static class BenchmarkHooks
             ? string.Join(" | ", lastEval.RankedOptions.Select(r => r.IsSkip ? $"跳过={r.Score}" : $"{r.Title}({r.CardId})={r.Score}"))
             : string.Join(" | ", offered.Select(c => $"{c.Title}({c.Id})"));
 
+        int draftSkipScore = lastEval?.RankedOptions.FirstOrDefault(r => r.IsSkip)?.Score ?? 0;
+        var draftOffersAudit = lastEval != null
+            ? lastEval.RankedOptions
+                .Where(r => !r.IsSkip)
+                .Select(r =>
+                {
+                    CardSnapshot? snapMatch = offered.FirstOrDefault(o =>
+                        string.Equals(o.Id, r.CardId, StringComparison.OrdinalIgnoreCase));
+                    return (object)new
+                    {
+                        id = r.CardId,
+                        up = snapMatch?.IsUpgraded ?? false,
+                        score = r.Score,
+                        reason = r.OneLineReason
+                    };
+                })
+                .ToArray()
+            : offered.Select(o => (object)new
+            {
+                id = o.Id,
+                up = o.IsUpgraded,
+                score = 0,
+                reason = ""
+            }).ToArray();
+        string draftBossId = StateReader.ReadBossId(rs) ?? "";
+
         if (wantSkip)
         {
             List<NCardRewardAlternativeButton> altBtns = UiHelper.FindAll<NCardRewardAlternativeButton>(screen);
             NCardRewardAlternativeButton? skipBtn = altBtns.LastOrDefault(b => b.Visible && b.IsEnabled);
             if (skipBtn != null)
             {
+                BenchmarkAuditLogger.Record("draft", new
+                {
+                    boss_id = draftBossId,
+                    hp = player?.Creature.CurrentHp ?? 0,
+                    max_hp = player?.Creature.MaxHp ?? 0,
+                    deck_size = lastEval?.DeckSize ?? 0,
+                    cycle2_size = lastEval?.Cycle2Size ?? 0,
+                    skip_score = draftSkipScore,
+                    offers = draftOffersAudit,
+                    chosen = "SKIP"
+                });
                 AutoSlayLog.Action($"[Bench] DraftOffers: [{offersLog}] -> 跳过(SKIP)");
                 await UiHelper.Click(skipBtn);
                 await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "Card reward screen did not close after skip");
@@ -475,6 +551,20 @@ public static class BenchmarkHooks
         }
 
         chosenHolder ??= holders[0];
+        string chosenIdWithUp = chosenHolder.CardModel != null
+            ? chosenHolder.CardModel.Id.Entry + (chosenHolder.CardModel.IsUpgraded ? "+" : "")
+            : "?";
+        BenchmarkAuditLogger.Record("draft", new
+        {
+            boss_id = draftBossId,
+            hp = player?.Creature.CurrentHp ?? 0,
+            max_hp = player?.Creature.MaxHp ?? 0,
+            deck_size = lastEval?.DeckSize ?? 0,
+            cycle2_size = lastEval?.Cycle2Size ?? 0,
+            skip_score = draftSkipScore,
+            offers = draftOffersAudit,
+            chosen = chosenIdWithUp
+        });
         string chosenTitle = SafeLoc(() => chosenHolder.CardModel!.Title, chosenHolder.CardModel?.Id.Entry ?? "?");
         AutoSlayLog.Action($"[Bench] DraftOffers: [{offersLog}] -> 抓:{chosenTitle}({chosenHolder.CardModel?.Id.Entry})");
         chosenHolder.EmitSignal(NCardHolder.SignalName.Pressed, chosenHolder);
@@ -510,6 +600,9 @@ public static class BenchmarkHooks
 
             RunState? rs = RunManager.Instance.DebugOnlyGetState();
             Player? player = StateReader.GetLocalPlayer();
+            BenchmarkAuditLogger.FlushPendingRest("");
+            BenchmarkAuditLogger.InitRelicsIfNeeded(player);
+            BenchmarkAuditLogger.CheckAndRecordRelicDelta(player, "map_route");
             if (rs == null || player == null || rs.Map is NullActMap)
             {
                 __result = travelable[0];
@@ -540,7 +633,8 @@ public static class BenchmarkHooks
                 playerMaxHp: player.Creature.MaxHp,
                 gold: player.Gold,
                 currentDeck: deck,
-                relicCount: player.Relics.Count);
+                relicCount: player.Relics.Count,
+                ascensionLevel: rs.AscensionLevel);
 
             RouteBranchRecommendation? best = summary.Branches.FirstOrDefault();
             if (best != null)
@@ -549,6 +643,24 @@ public static class BenchmarkHooks
                     mp.Point.coord.col == best.NextCol && mp.Point.coord.row == best.NextRow);
                 if (targetUi != null)
                 {
+                    BenchmarkAuditLogger.Record("route", new
+                    {
+                        hp = player.Creature.CurrentHp,
+                        max_hp = player.Creature.MaxHp,
+                        gold = player.Gold,
+                        elite_readiness = summary.EliteReadiness,
+                        branches = summary.Branches.Select(b => new
+                        {
+                            col = b.NextCol,
+                            row = b.NextRow,
+                            kind = b.NextKind.ToString(),
+                            score = b.Score,
+                            bal_e = b.BalancedElites,
+                            bal_r = b.BalancedRests,
+                            bal_s = b.BalancedShops
+                        }).ToArray(),
+                        chosen = $"{best.NextCol},{best.NextRow}:{best.NextKind}"
+                    });
                     AutoSlayLog.Info($"[Bench] RouteAnalyzer chose ({best.NextCol},{best.NextRow}) [{best.NextKind}] score={best.Score}");
                     __result = targetUi;
                     return false;
@@ -596,6 +708,8 @@ public static class BenchmarkHooks
         NRestSiteButton chosen = buttons[0];
         Player? player = StateReader.GetLocalPlayer();
         RunState? rs = player?.RunState as RunState;
+        bool bossSoon = false;
+        object[] restOptionsAudit = Array.Empty<object>();
         if (player != null && rs != null)
         {
             var optSnaps = buttons.Select(b => new RestSiteOptionSnapshot(
@@ -609,7 +723,7 @@ public static class BenchmarkHooks
                 .Select(c => StateReader.ToCardSnapshot(c, computeUpgradeDelta: true))
                 .ToList();
 
-            bool bossSoon = rs.CurrentMapPoint != null && rs.CurrentMapPoint.coord.row >= 12;
+            bossSoon = rs.CurrentMapPoint != null && rs.CurrentMapPoint.coord.row >= 12;
             MapLookaheadSnapshot? mapLookahead = StateReader.ReadMapLookahead(rs);
             bool hasWuppy = StateReader.TryReadWuppyRelicHp(player, out int wuppyHp, out int wuppyMaxHp, out string wuppyTitle);
 
@@ -623,7 +737,12 @@ public static class BenchmarkHooks
                 petHp: hasWuppy ? wuppyHp : -1,
                 petMaxHp: hasWuppy ? wuppyMaxHp : 0,
                 petName: wuppyTitle,
-                mapLookahead: mapLookahead);
+                mapLookahead: mapLookahead,
+                ascensionLevel: rs.AscensionLevel);
+
+            restOptionsAudit = summary.RankedOptions
+                .Select(o => (object)new { id = o.OptionId, score = o.Score })
+                .ToArray();
 
             RestSiteOptionEvaluation? top = summary.RankedOptions.FirstOrDefault();
             if (top != null)
@@ -644,8 +763,40 @@ public static class BenchmarkHooks
 
         if (NOverlayStack.Instance != null && NOverlayStack.Instance.ScreenCount > 0)
         {
+            if (string.Equals(chosen.Option.OptionId, "SMITH", StringComparison.OrdinalIgnoreCase))
+            {
+                BenchmarkAuditLogger.SetPendingRest(
+                    player?.Creature.CurrentHp ?? 0,
+                    player?.Creature.MaxHp ?? 0,
+                    bossSoon,
+                    restOptionsAudit,
+                    chosen.Option.OptionId);
+            }
+            else
+            {
+                BenchmarkAuditLogger.Record("rest", new
+                {
+                    hp = player?.Creature.CurrentHp ?? 0,
+                    max_hp = player?.Creature.MaxHp ?? 0,
+                    boss_soon = bossSoon,
+                    options = restOptionsAudit,
+                    chosen = chosen.Option.OptionId,
+                    upgraded_card = ""
+                });
+            }
             return;
         }
+
+        BenchmarkAuditLogger.Record("rest", new
+        {
+            hp = player?.Creature.CurrentHp ?? 0,
+            max_hp = player?.Creature.MaxHp ?? 0,
+            boss_soon = bossSoon,
+            options = restOptionsAudit,
+            chosen = chosen.Option.OptionId,
+            upgraded_card = ""
+        });
+        BenchmarkAuditLogger.CheckAndRecordRelicDelta(StateReader.GetLocalPlayer(), "rest_site");
 
         await UiHelper.Click(proceedButton);
     }
@@ -673,6 +824,7 @@ public static class BenchmarkHooks
         if (cards.Count == 0) return;
 
         int maxSelections = Math.Min(cards.Count, 5);
+        var upgradedIds = new List<string>();
         for (int i = 0; i < maxSelections; i++)
         {
             if (!GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree()) break;
@@ -681,6 +833,7 @@ public static class BenchmarkHooks
             if ((singlePrev != null && singlePrev.Visible) || (multiPrev != null && multiPrev.Visible)) break;
 
             NGridCardHolder best = cards[0];
+            if (best.CardModel != null) upgradedIds.Add(best.CardModel.Id.Entry);
             string upTitle = SafeLoc(() => best.CardModel!.Title, best.CardModel?.Id.Entry ?? "?");
             AutoSlayLog.Action($"[Bench] Upgrading top card: {upTitle}({best.CardModel?.Id.Entry})");
             best.EmitSignal(NCardHolder.SignalName.Pressed, best);
@@ -700,6 +853,7 @@ public static class BenchmarkHooks
 
         if (!GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree())
         {
+            BenchmarkAuditLogger.FlushPendingRest(string.Join(",", upgradedIds));
             AutoSlayLog.ExitScreen("NDeckUpgradeSelectScreen");
             return;
         }
@@ -711,6 +865,7 @@ public static class BenchmarkHooks
             await UiHelper.Click(confirmButton);
             await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "Upgrade screen did not close");
         }
+        BenchmarkAuditLogger.FlushPendingRest(string.Join(",", upgradedIds));
         AutoSlayLog.ExitScreen("NDeckUpgradeSelectScreen");
     }
 
@@ -862,6 +1017,7 @@ public static class BenchmarkHooks
         const string roomPath = "/root/Game/RootSceneContainer/Run/RoomContainer/EventRoom";
         Node root = ((SceneTree)Engine.GetMainLoop()).Root;
         Node eventRoom = await WaitHelper.ForNode<Node>(root, roomPath, ct);
+        BenchmarkAuditLogger.InitRelicsIfNeeded(StateReader.GetLocalPlayer());
 
         // Handle Ancient dialogue / FakeMerchant via original helper via reflection or direct check
         NAncientEventLayout? ancientLayout = UiHelper.FindFirst<NAncientEventLayout>(eventRoom);
@@ -944,6 +1100,7 @@ public static class BenchmarkHooks
 
             if (choice.Option.IsProceed)
             {
+                BenchmarkAuditLogger.CheckAndRecordRelicDelta(StateReader.GetLocalPlayer(), $"event:{choice.Event.Id.Entry}");
                 if (player != null && !player.Creature.IsDead &&
                     string.Equals(choice.Event?.Id.Entry, "THE_ARCHITECT", StringComparison.OrdinalIgnoreCase))
                 {
@@ -963,6 +1120,7 @@ public static class BenchmarkHooks
                 return cur.Count == 0 || !previousButtons.SetEquals(cur);
             }, ct, TimeSpan.FromSeconds(5), "Event options did not change after choice");
 
+            BenchmarkAuditLogger.CheckAndRecordRelicDelta(StateReader.GetLocalPlayer(), $"event:{choice.Event.Id.Entry}");
             if (NOverlayStack.Instance != null && NOverlayStack.Instance.ScreenCount > 0) break;
 
             if (CombatManager.Instance.IsInProgress)
@@ -1017,7 +1175,8 @@ public static class BenchmarkHooks
             deckSize: player.Deck.Cards.Count,
             actIndex: rs.CurrentActIndex,
             currentDeck: deck,
-            postCombatHeal: postCombatHeal);
+            postCombatHeal: postCombatHeal,
+            currentMaxEnergy: player.MaxEnergy);
 
         string eventOptionsLog = string.Join(" | ", analysis.RankedOptions.Select(o =>
         {
@@ -1031,17 +1190,41 @@ public static class BenchmarkHooks
         AutoSlayLog.Info($"[Bench] EventOffers [{evTitle}]: {eventOptionsLog}");
 
         EventOptionEvaluation? top = analysis.RankedOptions.FirstOrDefault();
+        NEventOptionButton selectedBtn = proceed ?? buttons[0];
         if (top != null && top.OptionIndex >= 0 && top.OptionIndex < buttons.Count)
         {
             // If even the best non-proceed option has very negative EV (< 38) and Proceed is available, leave cleanly
             if (proceed != null && top.Score < 38)
             {
-                return proceed;
+                selectedBtn = proceed;
             }
-            return buttons[top.OptionIndex];
+            else
+            {
+                selectedBtn = buttons[top.OptionIndex];
+            }
         }
 
-        return proceed ?? buttons[0];
+        BenchmarkAuditLogger.Record("event", new
+        {
+            event_id = buttons[0].Event.Id.Entry,
+            hp = player.Creature.CurrentHp,
+            max_hp = player.Creature.MaxHp,
+            gold = player.Gold,
+            options = analysis.RankedOptions.Select(o =>
+            {
+                EventOptionSnapshot? s = (o.OptionIndex >= 0 && o.OptionIndex < snapshots.Count) ? snapshots[o.OptionIndex] : null;
+                return new
+                {
+                    title = o.Title,
+                    score = o.Score,
+                    lost_relic = s?.LostRelicId ?? "",
+                    gain_relic = s?.RelicId ?? ""
+                };
+            }).ToArray(),
+            chosen = SafeLoc(() => selectedBtn.Option.Title.GetFormattedText(), "opt")
+        });
+
+        return selectedBtn;
     }
 
     // -------------------------------------------------------------------------
@@ -1064,6 +1247,8 @@ public static class BenchmarkHooks
 
         // StS2 mechanic: Throwing FoulPotion(s) at the Merchant BEFORE opening inventory awards +100 Gold per potion!
         Player? prePlayer = StateReader.GetLocalPlayer();
+        int goldBefore = prePlayer?.Gold ?? 0;
+        BenchmarkAuditLogger.InitRelicsIfNeeded(prePlayer);
         if (prePlayer != null)
         {
             List<PotionModel> foulPotions = prePlayer.Potions
@@ -1082,6 +1267,7 @@ public static class BenchmarkHooks
         await Task.Delay(250, ct);
 
         var drainFn = ShopDrainField?.GetValue(handler) as Func<Task, CancellationToken, Task>;
+        var shelfLedger = new Dictionary<NMerchantSlot, (string Kind, string Id, int Cost, int Score, bool Affordable, bool Bought)>();
 
         for (int attempts = 0; attempts < 12; attempts++)
         {
@@ -1090,15 +1276,15 @@ public static class BenchmarkHooks
             RunState? rs = player?.RunState as RunState;
             if (player == null || rs == null) break;
 
-            List<NMerchantSlot> allSlots = room.Inventory.GetAllSlots()
-                .Where(s => s.Entry != null && s.Entry.IsStocked && s.Entry.EnoughGold)
+            List<NMerchantSlot> allStocked = room.Inventory.GetAllSlots()
+                .Where(s => s.Entry != null && s.Entry.IsStocked)
                 .ToList();
-            if (allSlots.Count == 0) break;
+            if (allStocked.Count == 0) break;
 
-            var candidates = new List<ShopItemCandidate>(allSlots.Count);
-            for (int i = 0; i < allSlots.Count; i++)
+            var candidates = new List<ShopItemCandidate>(allStocked.Count);
+            for (int i = 0; i < allStocked.Count; i++)
             {
-                NMerchantSlot slot = allSlots[i];
+                NMerchantSlot slot = allStocked[i];
                 MerchantEntry entry = slot.Entry;
                 if (slot is NMerchantCardRemoval)
                 {
@@ -1117,7 +1303,7 @@ public static class BenchmarkHooks
                 }
                 else if (entry is MerchantPotionEntry pe && pe.Model != null)
                 {
-                    PotionSnapshot ps = StateReader.ToPotionSnapshot(pe.Model);
+                    PotionSnapshot ps = StateReader.ToPotionSnapshot(pe.Model, player.Creature.MaxHp);
                     candidates.Add(new ShopItemCandidate(i, ShopItemKind.Potion, ps.Id, ps.Title, entry.Cost, entry.EnoughGold, Potion: ps));
                 }
             }
@@ -1126,7 +1312,7 @@ public static class BenchmarkHooks
             int postCombatHeal = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player));
             int maxPots = Math.Max(1, player.MaxPotionCount);
 
-            ShopPurchaseDecision? decision = ShopAnalyzer.PickNextPurchase(
+            IReadOnlyList<ShopItemEvaluation> evals = ShopAnalyzer.EvaluateAllCandidates(
                 items: candidates,
                 currentDeck: deck,
                 gold: player.Gold,
@@ -1136,16 +1322,36 @@ public static class BenchmarkHooks
                 currentPotionCount: player.Potions.Count(),
                 maxPotionSlots: maxPots,
                 postCombatHeal: postCombatHeal,
-                actBossId: StateReader.ReadBossId(rs));
+                actBossId: StateReader.ReadBossId(rs),
+                ascensionLevel: rs.AscensionLevel);
 
-            if (decision == null || decision.Index < 0 || decision.Index >= allSlots.Count)
+            foreach (ShopItemEvaluation ev in evals)
+            {
+                if (ev.Index >= 0 && ev.Index < allStocked.Count)
+                {
+                    NMerchantSlot slotRef = allStocked[ev.Index];
+                    bool alreadyBought = shelfLedger.TryGetValue(slotRef, out var prev) && prev.Bought;
+                    shelfLedger[slotRef] = (ev.Kind.ToString(), ev.Id, ev.Cost, ev.Score, ev.IsAffordable, alreadyBought);
+                }
+            }
+
+            ShopItemEvaluation? bestEval = evals
+                .Where(e => e.IsAffordable && e.Cost <= player.Gold && e.Score >= 66)
+                .OrderByDescending(e => e.Score)
+                .FirstOrDefault();
+
+            if (bestEval == null || bestEval.Index < 0 || bestEval.Index >= allStocked.Count)
             {
                 AutoSlayLog.Action("[Bench] ShopAnalyzer finished buying (saving remaining gold)");
                 break;
             }
 
-            NMerchantSlot buySlot = allSlots[decision.Index];
-            AutoSlayLog.Action($"[Bench] ShopAnalyzer buying {decision.Kind}: {decision.Title} ({decision.Cost}g) - {decision.Reason}");
+            NMerchantSlot buySlot = allStocked[bestEval.Index];
+            if (shelfLedger.TryGetValue(buySlot, out var curLedger))
+            {
+                shelfLedger[buySlot] = curLedger with { Bought = true };
+            }
+            AutoSlayLog.Action($"[Bench] ShopAnalyzer buying {bestEval.Kind}: {bestEval.Title} ({bestEval.Cost}g) - {bestEval.Reason}");
             Task purchaseTask = buySlot.Entry.OnTryPurchaseUnsynchronized(room.Inventory.Inventory);
             if (drainFn != null)
             {
@@ -1157,6 +1363,23 @@ public static class BenchmarkHooks
             }
             await Task.Delay(150, ct);
         }
+
+        int goldAfter = StateReader.GetLocalPlayer()?.Gold ?? goldBefore;
+        BenchmarkAuditLogger.Record("shop", new
+        {
+            gold_before = goldBefore,
+            gold_after = goldAfter,
+            items = shelfLedger.Values.Select(v => new
+            {
+                kind = v.Kind,
+                id = v.Id,
+                cost = v.Cost,
+                score = v.Score,
+                affordable = v.Affordable,
+                bought = v.Bought
+            }).ToArray()
+        });
+        BenchmarkAuditLogger.CheckAndRecordRelicDelta(StateReader.GetLocalPlayer(), "shop");
 
         NBackButton? backBtn = UiHelper.FindFirst<NBackButton>(room);
         if (backBtn != null)
@@ -1215,7 +1438,8 @@ public static class BenchmarkHooks
                     rs?.CurrentActIndex ?? 0,
                     player?.Creature.CurrentHp ?? 80,
                     player?.Creature.MaxHp ?? 80,
-                    heal);
+                    heal,
+                    player?.MaxEnergy ?? 3);
                 return (Holder: h, Model: rm, Score: score);
             })
             .OrderByDescending(x => x.Score)
@@ -1224,6 +1448,7 @@ public static class BenchmarkHooks
         AutoSlayLog.Action($"[Bench] RelicEvaluator picked {best.Model.Id.Entry} (score={best.Score})");
         await UiHelper.Click(best.Holder);
         await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(), ct, TimeSpan.FromSeconds(10), "ChooseARelic screen did not close");
+        BenchmarkAuditLogger.CheckAndRecordRelicDelta(StateReader.GetLocalPlayer(), "choose_relic");
         AutoSlayLog.ExitScreen("NChooseARelicSelection");
     }
 

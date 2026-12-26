@@ -116,7 +116,8 @@ public static class RestSiteHooks
             petHp: hasWuppy ? wuppyHp : -1,
             petMaxHp: hasWuppy ? wuppyMaxHp : 0,
             petName: wuppyTitle,
-            mapLookahead: mapLookahead);
+            mapLookahead: mapLookahead,
+            ascensionLevel: rs.AscensionLevel);
 
         if (_overlay == null || !_overlay.IsValid)
         {

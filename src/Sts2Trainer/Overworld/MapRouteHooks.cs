@@ -117,7 +117,8 @@ public static class MapRouteHooks
             playerMaxHp: player.Creature.MaxHp,
             gold: player.Gold,
             currentDeck: deck,
-            relicCount: player.Relics.Count);
+            relicCount: player.Relics.Count,
+            ascensionLevel: rs.AscensionLevel);
         _lastSummary = summary;
 
         if (_overlay == null || !_overlay.IsValid)

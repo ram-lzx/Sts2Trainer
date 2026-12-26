@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Combat.History.Entries;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
@@ -675,6 +676,7 @@ public static class StateReader
         bool requiresStarsOnly = false;
         bool isBound = false;
         int galvanizedDamage = 0;
+        int taintedAmount = 0;
         int extraReplayCount = 0;
         try
         {
@@ -683,6 +685,16 @@ public static class StateReader
             {
                 galvanizedDamage = Math.Max(0, galv.Amount);
             }
+            if (card.Affliction is MegaCrit.Sts2.Core.Models.Afflictions.Tainted tainted)
+            {
+                taintedAmount = Math.Max(0, tainted.Amount);
+                if (taintedAmount == 0 && combatState != null)
+                {
+                    taintedAmount = combatState.Enemies
+                        .Where(e => e.IsAlive)
+                        .Sum(e => SafePowerAmount<VitalSparkPower>(e));
+                }
+            }
         }
         catch { }
         try
@@ -690,6 +702,14 @@ public static class StateReader
             extraReplayCount = Math.Max(0, card.GetEnchantedReplayCount());
         }
         catch { }
+        bool targetRandomEnemy = card.TargetType == TargetType.RandomEnemy;
+        int gainsUnmovable = cardIdUpper == "UNMOVABLE" ? 1 : 0;
+        int appliesSelfNoBlockTurns = 0;
+        if (cardIdUpper == "PANIC_BUTTON")
+        {
+            try { appliesSelfNoBlockTurns = card.DynamicVars["Turns"].IntValue; }
+            catch { appliesSelfNoBlockTurns = 2; }
+        }
         bool damageEqualsCurrentBlock = cardIdUpper == "BODY_SLAM";
         bool costReducedPerAttackPlayed = cardIdUpper == "STOMP";
         bool hitsEqualRemainingHand = cardIdUpper == "FIEND_FIRE";
@@ -820,7 +840,11 @@ public static class StateReader
             ExtraReplayCount: extraReplayCount,
             GeneratesShivs: generatesShivs,
             UpgradeDrawDelta: upgradeDrawDelta,
-            UpgradePowerDelta: upgradePowerDelta);
+            UpgradePowerDelta: upgradePowerDelta,
+            TargetRandomEnemy: targetRandomEnemy,
+            GainsUnmovable: gainsUnmovable,
+            AppliesSelfNoBlockTurns: appliesSelfNoBlockTurns,
+            TaintedAmount: taintedAmount);
     }
 
     private static void ExtractStatusCurseEndOfTurnMechanics(
@@ -1101,6 +1125,9 @@ public static class StateReader
                 hardToKillCap = Math.Max(0, htk.Amount);
             }
 
+            WitheringPresencePower? witherPow = enemy.Powers.OfType<WitheringPresencePower>().FirstOrDefault();
+            int witherCountdown = witherPow != null ? Math.Max(0, witherPow.DisplayAmount) : 0;
+
             enemies.Add(new EnemyCombatSnapshot(
                 Index: item.OrigIdx,
                 Id: enemy.Monster.Id.Entry,
@@ -1124,7 +1151,8 @@ public static class StateReader
                 IsMinion: enemy.HasPower<MinionPower>(),
                 Artifact: SafePowerAmount<ArtifactPower>(enemy),
                 BackAttackSide: enemy.HasPower<BackAttackLeftPower>() ? -1 : (enemy.HasPower<BackAttackRightPower>() ? 1 : 0),
-                HasDebilitate: enemy.HasPower<DebilitatePower>()));
+                HasDebilitate: enemy.HasPower<DebilitatePower>(),
+                WitherCountdown: witherCountdown));
         }
 
         RunState? rs = combatState.RunState as RunState;
@@ -1190,6 +1218,20 @@ public static class StateReader
 
         IReadOnlyList<OrbSnapshot> orbs = ReadOrbs(pcs, out int orbCapacity);
         MapLookaheadSnapshot? mapLookahead = ReadMapLookahead(rs);
+        int ascensionLevel = rs?.AscensionLevel ?? 0;
+        bool isFinalAct3Boss = true;
+        try
+        {
+            if (roomTypeTag == "Boss" && actIndex >= 2 && rs?.Act != null && rs.Act.HasSecondBoss)
+            {
+                if (rs.Act.SecondBossEncounter != null && combatState.Encounter != null &&
+                    combatState.Encounter.Id != rs.Act.SecondBossEncounter.Id)
+                {
+                    isFinalAct3Boss = false;
+                }
+            }
+        }
+        catch { }
 
         return new CombatSnapshot(
             EncounterId: encounterId,
@@ -1224,7 +1266,9 @@ public static class StateReader
             OrbCapacity: orbCapacity,
             MapLookahead: mapLookahead,
             WuppyHp: wuppyHp,
-            WuppyMaxHp: wuppyMaxHp);
+            WuppyMaxHp: wuppyMaxHp,
+            AscensionLevel: ascensionLevel,
+            IsFinalAct3Boss: isFinalAct3Boss);
     }
 
     private static string SummarizeNonAttackIntent(AbstractIntent intent) => intent switch
@@ -1451,9 +1495,10 @@ public static class StateReader
         var list = new List<PotionSnapshot>();
         try
         {
+            int maxHp = player.Creature.MaxHp;
             foreach (PotionModel p in player.Potions)
             {
-                list.Add(ToPotionSnapshot(p));
+                list.Add(ToPotionSnapshot(p, maxHp));
             }
         }
         catch { }
@@ -1461,8 +1506,17 @@ public static class StateReader
         return list;
     }
 
-    public static PotionSnapshot ToPotionSnapshot(PotionModel p)
+    public static PotionSnapshot ToPotionSnapshot(PotionModel p, int playerMaxHp = 0)
     {
+        int effectiveMaxHp = playerMaxHp > 0 ? playerMaxHp : 80;
+        if (playerMaxHp <= 0)
+        {
+            try
+            {
+                if (p.Owner?.Creature?.MaxHp > 0) effectiveMaxHp = p.Owner.Creature.MaxHp;
+            }
+            catch { }
+        }
         string title;
         try { title = p.Title.GetFormattedText(); } catch { title = p.Id.Entry; }
         string desc;
@@ -1510,7 +1564,12 @@ public static class StateReader
                         intangOrBuf = true;
                         break;
                     default:
-                        if (string.Equals(dv.Name, "DamageDecrease", StringComparison.OrdinalIgnoreCase) && v > 0)
+                        if (string.Equals(dv.Name, "HealPercent", StringComparison.OrdinalIgnoreCase) && dv.BaseValue > 0)
+                        {
+                            int pctHeal = Math.Max(1, (int)Math.Floor(effectiveMaxHp * (double)dv.BaseValue / 100.0));
+                            heal = Math.Max(heal, pctHeal);
+                        }
+                        else if (string.Equals(dv.Name, "DamageDecrease", StringComparison.OrdinalIgnoreCase) && v > 0)
                         {
                             dmgRedPct = Math.Max(dmgRedPct, v);
                         }
@@ -1554,6 +1613,10 @@ public static class StateReader
         {
             int parsedDown = CardTextSemanticParser.Parse(desc).EstimatedStrengthDown;
             if (parsedDown > 0) strDown = parsedDown;
+        }
+        if (heal == 0 && idUpper == "BLOOD_POTION")
+        {
+            heal = Math.Max(1, (int)Math.Floor(effectiveMaxHp * 0.20));
         }
         if (dmgRedPct == 0 && idUpper.Contains("BEETLE_JUICE"))
         {
@@ -1717,6 +1780,34 @@ public static class StateReader
         double vulnMult = 1.5 + (hasPaperPhrog ? 0.25 : 0.0) + SafePowerAmount<CrueltyPower>(c) / 100.0;
         double enemyWeakMult = 0.75 - (hasPaperKrane ? 0.15 : 0.0);
 
+        int unmovableRemaining = 0;
+        try
+        {
+            if (c.GetPower<UnmovablePower>() is UnmovablePower unmov && unmov.Amount > 0)
+            {
+                int used = CombatManager.Instance.History.Entries.OfType<BlockGainedEntry>()
+                    .Where(e => e.HappenedThisTurn(combatState) && e.CardPlay != null &&
+                                e.CardPlay.Player.Creature == c && e.Props.IsCardOrMonsterMove())
+                    .DistinctBy(e => e.CardPlay)
+                    .Count();
+                unmovableRemaining = Math.Max(0, unmov.Amount - used);
+            }
+        }
+        catch { }
+
+        int crimsonMantleSelfDmg = 0;
+        try
+        {
+            if (c.GetPower<CrimsonMantlePower>() is CrimsonMantlePower cm)
+            {
+                crimsonMantleSelfDmg = Math.Max(1, cm.DynamicVars["SelfDamage"].IntValue);
+            }
+        }
+        catch
+        {
+            if (c.HasPower<CrimsonMantlePower>()) crimsonMantleSelfDmg = 1;
+        }
+
         return new PlayerDefensePowers(
             Plating: SafePowerAmount<PlatingPower>(c),
             FrostOrbBlock: frostBlock,
@@ -1740,7 +1831,12 @@ public static class StateReader
             VulnerableDamageMult: vulnMult,
             EnemyWeakDamageMult: enemyWeakMult,
             EchoFormRemaining: echoFormRemaining,
-            FlameBarrier: SafePowerAmount<FlameBarrierPower>(c));
+            FlameBarrier: SafePowerAmount<FlameBarrierPower>(c),
+            UnmovableRemaining: unmovableRemaining,
+            Artifact: SafePowerAmount<ArtifactPower>(c),
+            HasTheGambit: c.HasPower<TheGambitPower>(),
+            Vulnerable: SafePowerAmount<VulnerablePower>(c),
+            CrimsonMantleSelfDamage: crimsonMantleSelfDmg);
     }
 
     public static bool TryReadWuppyRelicHp(Player? player, out int currentHp, out int maxHp, out string title)

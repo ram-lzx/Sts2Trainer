@@ -43,6 +43,9 @@ public static class BenchmarkCombatDriver
         CombatSnapshot? initialSnap = StateReader.TryReadCombat(initialState);
         int combatStartHp = player.Creature.CurrentHp;
 
+        BenchmarkAuditLogger.InitRelicsIfNeeded(player);
+        BenchmarkAuditLogger.CheckAndRecordRelicDelta(player, "combat_start");
+
         BenchmarkConfig.CombatsEntered++;
         if (initialSnap != null)
         {
@@ -51,6 +54,10 @@ public static class BenchmarkCombatDriver
             BenchmarkConfig.LastRoomType = initialSnap.RoomTypeTag;
             BenchmarkConfig.LastActIndex = initialSnap.ActIndex;
             BenchmarkConfig.LastFloor = initialSnap.Floor;
+            if (string.Equals(initialSnap.RoomTypeTag, "Boss", StringComparison.OrdinalIgnoreCase))
+            {
+                BenchmarkAuditLogger.RecordActBoss(initialSnap.EncounterId);
+            }
         }
         else if (runState != null)
         {
@@ -62,6 +69,7 @@ public static class BenchmarkCombatDriver
         int lastRecordedRound = -1;
         int turnCount = 0;
         int lastPlayedTurnNumber = 0;
+        PendingTurnAudit? pendingTurn = null;
 
         while (CombatManager.Instance.IsInProgress && !player.Creature.IsDead && turnCount < BenchmarkConfig.MaxTurnsPerCombat)
         {
@@ -91,6 +99,19 @@ public static class BenchmarkCombatDriver
             int actionsThisTurn = 0;
             string lastEndReason = "";
 
+            bool turnStartRecorded = false;
+            int turnStartHp = Math.Max(0, player.Creature.CurrentHp);
+            int turnPostCombatHeal = 0;
+            string turnEncounter = BenchmarkConfig.LastEncounterId;
+            var turnActions = new List<string>();
+            var turnUsedPotions = new List<string>();
+            var turnPotionEvalRecords = new List<object>();
+            var turnPotionEvalIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            bool turnHadPotions = false;
+            CombatSolutionSummary? lastSol = null;
+            bool solStaleAfterAction = false;
+            string lastPredTag = "none";
+
             while (actionsThisTurn < 45)
             {
                 ct.ThrowIfCancellationRequested();
@@ -116,6 +137,8 @@ public static class BenchmarkCombatDriver
                 if (snap == null) break;
 
                 CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+                lastSol = sol;
+                solStaleAfterAction = false;
 
                 // 1. Check quantitative 4-tier PotionValueEvaluator
                 IReadOnlyList<PotionDecision> potionDecisions = PotionValueEvaluator.EvaluateAll(
@@ -123,6 +146,38 @@ public static class BenchmarkCombatDriver
                     sol.RecommendedPlans,
                     sol.CurrentDefenseIfEndNow,
                     sol.EstimatedRemainingTurns);
+
+                if (!turnStartRecorded)
+                {
+                    turnStartRecorded = true;
+                    turnStartHp = Math.Max(0, player.Creature.CurrentHp);
+                    turnPostCombatHeal = snap.PostCombatHeal;
+                    turnEncounter = snap.EncounterId;
+                    turnHadPotions = snap.Potions != null && snap.Potions.Count > 0;
+
+                    if (pendingTurn != null)
+                    {
+                        ResolvePendingTurn(pendingTurn, turnStartHp, combatWon: false, playerDied: false);
+                        pendingTurn = null;
+                    }
+
+                    RecordTurnStart(snap, cs, player, playingTurnNumber, turnStartHp);
+                    foreach (PotionDecision d in potionDecisions)
+                    {
+                        if (!turnPotionEvalIndex.ContainsKey(d.Potion.Id))
+                        {
+                            turnPotionEvalIndex[d.Potion.Id] = turnPotionEvalRecords.Count;
+                            turnPotionEvalRecords.Add(new
+                            {
+                                id = d.Potion.Id,
+                                ev = Math.Round(d.EstimatedHpSavedEv, 1),
+                                th = Math.Round(d.Threshold, 1),
+                                used = false,
+                                reason = d.Reason
+                            });
+                        }
+                    }
+                }
 
                 PotionDecision? usePotion = potionDecisions
                     .Where(d => d.ShouldUse)
@@ -142,7 +197,27 @@ public static class BenchmarkCombatDriver
                         if (potionTarget != null || !livePotion.TargetType.IsSingleTarget())
                         {
                             AutoSlayLog.Info($"[Bench] Using potion {livePotion.Id.Entry} ({usePotion.Reason})");
+                            var usedEntry = new
+                            {
+                                id = usePotion.Potion.Id,
+                                ev = Math.Round(usePotion.EstimatedHpSavedEv, 1),
+                                th = Math.Round(usePotion.Threshold, 1),
+                                used = true,
+                                reason = usePotion.Reason
+                            };
+                            if (turnPotionEvalIndex.TryGetValue(usePotion.Potion.Id, out int existingIdx))
+                            {
+                                turnPotionEvalRecords[existingIdx] = usedEntry;
+                            }
+                            else
+                            {
+                                turnPotionEvalIndex[usePotion.Potion.Id] = turnPotionEvalRecords.Count;
+                                turnPotionEvalRecords.Add(usedEntry);
+                            }
                             livePotion.EnqueueManualUse(potionTarget);
+                            turnUsedPotions.Add(livePotion.Id.Entry);
+                            turnActions.Add($"POTION:{livePotion.Id.Entry}");
+                            solStaleAfterAction = true;
                             BenchmarkConfig.PotionsUsed++;
                             actionsThisTurn++;
                             await Task.Delay(60, ct);
@@ -153,6 +228,10 @@ public static class BenchmarkCombatDriver
 
                 // 2. Pick top recommended plan (#1 = Lethal or Defensive-Optimal; falls back to #2 if #1 is empty hold)
                 TurnPlanOption? chosenPlan = sol.RecommendedPlans.FirstOrDefault();
+                if (chosenPlan != null)
+                {
+                    lastPredTag = chosenPlan.Tag;
+                }
                 if (chosenPlan == null || chosenPlan.Steps.Count == 0)
                 {
                     lastEndReason = $"emptyPlan(count={sol.RecommendedPlans.Count},tag={chosenPlan?.Tag ?? "null"})";
@@ -193,6 +272,8 @@ public static class BenchmarkCombatDriver
                 {
                     AutoSlayLog.Info($"[Bench] T{playingTurnNumber} Play {cardToPlay.Id.Entry}{(target != null ? " -> " + target.Monster?.Id.Entry : "")}");
                     await CardCmd.AutoPlay(new BlockingPlayerChoiceContext(), cardToPlay, target);
+                    turnActions.Add($"{cardToPlay.Id.Entry}{(cardToPlay.IsUpgraded ? "+" : "")}{(target != null ? "->" + (target.Monster?.Id.Entry ?? "?") : "")}");
+                    solStaleAfterAction = true;
                     BenchmarkConfig.CardsPlayedTotal++;
                     actionsThisTurn++;
                 }
@@ -203,6 +284,60 @@ public static class BenchmarkCombatDriver
                 }
 
                 await Task.Delay(25, ct);
+            }
+
+            if (turnStartRecorded)
+            {
+                int endHp = Math.Max(0, player.Creature.CurrentHp);
+                int endBlock = player.Creature.Block;
+                int endEnergy = player.PlayerCombatState?.Energy ?? 0;
+                int predEnemyHpLost = 0;
+
+                if (CombatManager.Instance.IsInProgress && !player.Creature.IsDead)
+                {
+                    if (solStaleAfterAction || lastSol == null)
+                    {
+                        CombatState? endCs = CombatManager.Instance.DebugOnlyGetState();
+                        CombatSnapshot? endSnap = endCs != null ? ReadSnapshotWithHistory(endCs, enemyIntentHistory, ref lastRecordedRound) : null;
+                        if (endSnap != null)
+                        {
+                            lastSol = TurnPlanSolver.Solve(endSnap);
+                        }
+                    }
+                    predEnemyHpLost = lastSol?.CurrentDefenseIfEndNow.ExactHpLost ?? 0;
+                }
+
+                int predHpLost = (turnStartHp - endHp) + predEnemyHpLost;
+                string[] actionsArr = turnActions.ToArray();
+                string[] usedPotionsArr = turnUsedPotions.ToArray();
+
+                BenchmarkAuditLogger.Record("turn_end", new
+                {
+                    encounter = turnEncounter,
+                    turn = playingTurnNumber,
+                    pred_hp_lost = predHpLost,
+                    pred_enemy_hp_lost = predEnemyHpLost,
+                    pred_tag = lastPredTag,
+                    actions_played = actionsArr,
+                    used_potions = usedPotionsArr,
+                    end_energy = endEnergy,
+                    end_block = endBlock,
+                    end_hp = endHp
+                });
+
+                pendingTurn = new PendingTurnAudit(
+                    Encounter: turnEncounter,
+                    Turn: playingTurnNumber,
+                    StartHp: turnStartHp,
+                    EndHp: endHp,
+                    PlayerMaxHp: player.Creature.MaxHp,
+                    PredHpLost: predHpLost,
+                    PredEnemyHpLost: predEnemyHpLost,
+                    Actions: actionsArr,
+                    PostCombatHeal: turnPostCombatHeal,
+                    HadPotions: turnHadPotions,
+                    UsedAnyPotion: usedPotionsArr.Length > 0,
+                    PotionsEval: turnPotionEvalRecords.ToArray());
             }
 
             if (!CombatManager.Instance.IsInProgress || player.Creature.IsDead)
@@ -239,16 +374,59 @@ public static class BenchmarkCombatDriver
             TimeSpan.FromSeconds(28),
             () => $"Combat did not end after {turnCount} turns");
 
-        int endHp = Math.Max(0, player.Creature.CurrentHp);
-        int hpLost = Math.Max(0, combatStartHp - endHp);
+        int finalCombatHp = Math.Max(0, player.Creature.CurrentHp);
+        int hpLost = Math.Max(0, combatStartHp - finalCombatHp);
         BenchmarkConfig.TotalCombatHpLost += hpLost;
+
+        bool won = !player.Creature.IsDead && !(runState?.IsGameOver ?? false);
+        if (pendingTurn != null)
+        {
+            ResolvePendingTurn(pendingTurn, finalCombatHp, combatWon: won, playerDied: !won);
+            pendingTurn = null;
+        }
+
+        var enemiesRemainingHp = new Dictionary<string, string>();
+        if (!won)
+        {
+            CombatState? finalCs = CombatManager.Instance.DebugOnlyGetState();
+            if (finalCs != null)
+            {
+                for (int i = 0; i < finalCs.Enemies.Count; i++)
+                {
+                    var enemy = finalCs.Enemies[i];
+                    if (enemy.IsAlive)
+                    {
+                        string id = enemy.Monster?.Id.Entry ?? "UNKNOWN";
+                        enemiesRemainingHp[$"{id}#{i}"] = $"{enemy.CurrentHp}/{enemy.MaxHp}";
+                    }
+                }
+            }
+        }
+        string[] unusedPotionIds = player.Potions
+            .Where(p => p != null)
+            .Select(p => p.Id.Entry)
+            .ToArray();
+
+        BenchmarkAuditLogger.Record("combat_end", new
+        {
+            encounter = BenchmarkConfig.LastEncounterId,
+            room_type = BenchmarkConfig.LastRoomType,
+            result = won ? "win" : "defeat",
+            start_hp = combatStartHp,
+            end_hp = finalCombatHp,
+            hp_lost = hpLost,
+            turns = turnCount,
+            enemies_remaining_hp = enemiesRemainingHp,
+            unused_potions = unusedPotionIds
+        });
+        BenchmarkAuditLogger.CheckAndRecordRelicDelta(player, "combat_end");
 
         string encDisplay = !string.IsNullOrWhiteSpace(BenchmarkConfig.LastEncounterTitle) &&
                             BenchmarkConfig.LastEncounterTitle != BenchmarkConfig.LastEncounterId
             ? $"{BenchmarkConfig.LastEncounterTitle}/{BenchmarkConfig.LastEncounterId}"
             : BenchmarkConfig.LastEncounterId;
 
-        if (!player.Creature.IsDead && !(runState?.IsGameOver ?? false))
+        if (won)
         {
             BenchmarkConfig.CombatsWon++;
             string unusedPotInfo = "";
@@ -264,13 +442,170 @@ public static class BenchmarkCombatDriver
                 }
                 catch { }
             }
-            AutoSlayLog.Action($"[Bench] Combat WON ({encDisplay}, HP {combatStartHp}->{endHp}, -{hpLost}){unusedPotInfo}");
+            AutoSlayLog.Action($"[Bench] Combat WON ({encDisplay}, HP {combatStartHp}->{finalCombatHp}, -{hpLost}){unusedPotInfo}");
         }
         else
         {
             AutoSlayLog.Action($"[Bench] Player DIED in {encDisplay} (Act {BenchmarkConfig.LastActIndex + 1}, Floor {BenchmarkConfig.LastFloor})");
             BenchmarkConfig.WriteRunResult(runState, victory: false, outcome: "defeat");
         }
+    }
+
+    private sealed record PendingTurnAudit(
+        string Encounter,
+        int Turn,
+        int StartHp,
+        int EndHp,
+        int PlayerMaxHp,
+        int PredHpLost,
+        int PredEnemyHpLost,
+        string[] Actions,
+        int PostCombatHeal,
+        bool HadPotions,
+        bool UsedAnyPotion,
+        object[] PotionsEval);
+
+    private static void RecordTurnStart(
+        CombatSnapshot snap,
+        CombatState cs,
+        Player player,
+        int turnNumber,
+        int startHp)
+    {
+        try
+        {
+            var playerPowers = player.Creature.Powers
+                .Select(p => new { id = p.Id.Entry, amt = p.Amount, disp = p.DisplayAmount })
+                .ToArray();
+
+            var playerFlags = new
+            {
+                facing = snap.PlayerPowers.SurroundedFacing,
+                unmovable_rem = snap.PlayerPowers.UnmovableRemaining,
+                paels_ready = snap.PlayerPowers.PaelsLegionReady,
+                no_block = snap.PlayerPowers.NoBlock,
+                no_draw = snap.PlayerPowers.NoDraw
+            };
+
+            var hand = PileType.Hand.GetPile(player).Cards
+                .Select(c =>
+                {
+                    CardSnapshot cSnap = StateReader.ToCardSnapshot(c, cs, player, inHand: true);
+                    return new
+                    {
+                        id = c.Id.Entry,
+                        up = c.IsUpgraded,
+                        cost = cSnap.Cost,
+                        playable = cSnap.IsPlayable,
+                        aff = FormatAffliction(c)
+                    };
+                })
+                .ToArray();
+
+            var enemies = snap.Enemies
+                .Select(e =>
+                {
+                    var powers = (e.Index >= 0 && e.Index < cs.Enemies.Count)
+                        ? cs.Enemies[e.Index].Powers.Select(p => new { id = p.Id.Entry, amt = p.Amount }).ToArray()
+                        : Array.Empty<object>();
+                    return new
+                    {
+                        idx = e.Index,
+                        id = e.Id,
+                        hp = e.Hp,
+                        max_hp = e.MaxHp,
+                        block = e.Block,
+                        intent = e.IntentSummary,
+                        artifact = e.Artifact,
+                        powers
+                    };
+                })
+                .ToArray();
+
+            var potions = player.Potions
+                .Where(p => p != null)
+                .Select(p => p.Id.Entry)
+                .ToArray();
+
+            BenchmarkAuditLogger.Record("turn_start", new
+            {
+                encounter = snap.EncounterId,
+                room_type = snap.RoomTypeTag,
+                round = snap.RoundNumber,
+                turn = turnNumber,
+                hp = startHp,
+                max_hp = snap.PlayerMaxHp,
+                block = snap.PlayerBlock,
+                energy = snap.Energy,
+                max_energy = snap.MaxEnergy,
+                stars = snap.Stars,
+                player_powers = playerPowers,
+                player_flags = playerFlags,
+                hand,
+                enemies,
+                potions
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[Sts2Trainer.Bench.Audit] RecordTurnStart failed: {ex.Message}");
+        }
+    }
+
+    private static string FormatAffliction(CardModel card)
+    {
+        if (card.Affliction == null) return "";
+        string id = card.Affliction.Id.Entry;
+        if (id.Contains("GALVAN", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"Galvanized:{card.Affliction.Amount}";
+        }
+        return id;
+    }
+
+    private static void ResolvePendingTurn(PendingTurnAudit pending, int currentHp, bool combatWon, bool playerDied)
+    {
+        int actualHpLost = pending.StartHp - currentHp;
+        int adjPredHpLost = playerDied && pending.PredEnemyHpLost > pending.EndHp
+            ? (pending.StartHp - pending.EndHp) + Math.Min(pending.EndHp, pending.PredEnemyHpLost)
+            : pending.PredHpLost;
+
+        int effectiveActual = actualHpLost;
+        if (combatWon && pending.PostCombatHeal > 0)
+        {
+            if (currentHp < pending.PlayerMaxHp)
+            {
+                // Uncapped post-combat heal: exact pre-heal HP = currentHp - PostCombatHeal
+                effectiveActual = actualHpLost + pending.PostCombatHeal;
+            }
+            else
+            {
+                // Capped at MaxHp: true pre-heal HP loss lies in [actualHpLost, actualHpLost + PostCombatHeal]
+                effectiveActual = Math.Clamp(adjPredHpLost, actualHpLost, actualHpLost + pending.PostCombatHeal);
+            }
+        }
+
+        int hpErr = effectiveActual - adjPredHpLost;
+        bool countAsPredErr = Math.Abs(hpErr) >= 3;
+        if (countAsPredErr)
+        {
+            BenchmarkConfig.PredErrorTurnCount++;
+            AutoSlayLog.Warn($"[Bench.PredErr] {pending.Encounter} T{pending.Turn} pred={adjPredHpLost} actual={effectiveActual} err={hpErr:+#;-#;0} actions=[{string.Join(",", pending.Actions)}]");
+        }
+
+        bool includePotionsEval = pending.HadPotions && (effectiveActual >= 8 || pending.UsedAnyPotion);
+        BenchmarkAuditLogger.Record("turn_resolve", new
+        {
+            encounter = pending.Encounter,
+            turn = pending.Turn,
+            pred_hp_lost = adjPredHpLost,
+            actual_hp_lost = effectiveActual,
+            raw_actual_hp_lost = actualHpLost,
+            hp_err = hpErr,
+            counted_err = countAsPredErr,
+            actions = pending.Actions,
+            potions_eval = includePotionsEval ? pending.PotionsEval : Array.Empty<object>()
+        });
     }
 
     private static bool IsPlayableTurnAfter(Player player, int lastPlayedTurnNumber)

@@ -27,7 +27,8 @@ public enum EnemyTraitFlags
     DeathExplosion = 1 << 12,      // STEAM_ERUPTION / EXPLOSIVE (on-death blast damage)
     EnemyIntangible = 1 << 13,     // INTANGIBLE (caps every incoming hit to 1)
     CrabRage = 1 << 14,            // CRAB_RAGE (King Crab: killing companion enrages +99 Block)
-    DazedOnHit = 1 << 15           // PERSONAL_HIVE (Entomancer: every hit taken shuffles Dazed into draw pile)
+    DazedOnHit = 1 << 15,          // PERSONAL_HIVE (Entomancer: every hit taken shuffles Dazed into draw pile)
+    PriorityCaster = 1 << 16       // MAGI_KNIGHT (Dampen deck downgrade + 35/40 bomb)
 }
 
 public sealed record EnemyTacticsProfile(
@@ -175,7 +176,7 @@ public static class EnemyTacticsClassifier
             if (norm == "REATTACH" || norm.Contains("REATTACH"))
             {
                 traits |= EnemyTraitFlags.Reattach;
-                alerts.Add($"{enemy.Name}重连(禁单独击杀，均压血同回合全收)");
+                alerts.Add($"{enemy.Name}重连(单杀可控2回合并半血复活，优先速杀减伤并在复活窗内全收)");
                 continue;
             }
 
@@ -214,13 +215,22 @@ public static class EnemyTacticsClassifier
                 continue;
             }
 
-            // 16. Personal Hive (Entomancer: every attack hit shuffles Dazed into player draw pile)
+            // 16. Personal Hive (Entomancer: every attack hit shuffles Dazed into player draw pile; also scales Str + Hive every 3 turns)
             if (norm == "PERSONAL_HIVE" || norm.Contains("PERSONAL_HIVE"))
             {
-                traits |= EnemyTraitFlags.DazedOnHit;
+                traits |= EnemyTraitFlags.DazedOnHit | EnemyTraitFlags.FastScalingRace;
                 int hive = amt > 0 ? amt : 1;
                 personalHiveAmt = Math.Max(personalHiveAmt, hive);
+                scalingIntensity += 2;
                 alerts.Add($"{enemy.Name}个人蜂巢(每受1段攻击往抽牌堆塞{hive}张眩晕，避低伤多段)");
+                continue;
+            }
+
+            // 17. Vital Spark (Infested Prism: Skills gain Tainted, adding TaintedPower dmg per enemy hit!)
+            if (norm == "VITAL_SPARK" || norm.Contains("VITAL_SPARK"))
+            {
+                int spark = amt > 0 ? amt : 3;
+                alerts.Add($"{enemy.Name}污浊火花(每打技能敌人每段攻击+{spark}伤，多段或易伤时慎打低甲技能)");
                 continue;
             }
         }
@@ -230,6 +240,20 @@ public static class EnemyTacticsClassifier
             traits |= EnemyTraitFlags.FastScalingRace;
             scalingIntensity += 2;
             alerts.Add($"{enemy.Name}高频5段+装弹叠力(优先速杀或虚弱/降力)");
+        }
+        if (enemy.Id.Contains("MAGI_KNIGHT", StringComparison.OrdinalIgnoreCase))
+        {
+            traits |= EnemyTraitFlags.PriorityCaster;
+            alerts.Add($"{enemy.Name}法术骑士(降级全牌库+高伤炸弹，最高优集火击杀)");
+        }
+        if (enemy.Id.Contains("AEONGLASS", StringComparison.OrdinalIgnoreCase) || enemy.WitherCountdown > 0)
+        {
+            traits |= EnemyTraitFlags.FastScalingRace;
+            scalingIntensity += 3;
+            if (enemy.WitherCountdown > 0)
+            {
+                alerts.Add($"{enemy.Name}枯萎倒计时{enemy.WitherCountdown}牌");
+            }
         }
 
         return new EnemyTacticsProfile(
@@ -317,7 +341,7 @@ public static class EnemyTacticsClassifier
                 if (!hasReattach)
                 {
                     hasReattach = true;
-                    alerts.Add("重连群怪(禁单杀，均压血同回合全收)");
+                    alerts.Add("重连(单杀可控2回合并半血复活，优先速杀减伤并在复活窗内全收)");
                 }
             }
 
