@@ -89,6 +89,8 @@ public static class TurnPlanSolver
         public bool HasChemicalX;
         public int SandpitStacks;
         public int EstimatedWitherDamage;
+        public int NonHandDamageCards;
+        public bool PlayerHasPassiveDamagePower;
     }
 
     private sealed class EnemySimState
@@ -554,7 +556,15 @@ public static class TurnPlanSolver
                 !r.Id.StartsWith("FAKE_", StringComparison.OrdinalIgnoreCase) &&
                 r.Id.Contains("CHEMICAL_X", StringComparison.OrdinalIgnoreCase)),
             SandpitStacks = sandpitStacks,
-            EstimatedWitherDamage = estimatedWitherDmg
+            EstimatedWitherDamage = estimatedWitherDmg,
+            NonHandDamageCards = snapshot.DrawPile.Concat(snapshot.DiscardPile).Count(CardSelectionScorer.IsCombatDamageSource),
+            PlayerHasPassiveDamagePower = snapshot.SafeOrbs.Count > 0 || snapshot.SafePlayerPowers.Any(p =>
+            {
+                string u = p.Id.ToUpperInvariant();
+                return u.Contains("COMBUST") || u.Contains("THORNS") || u.Contains("NOXIOUS_FUMES") ||
+                       u.Contains("JUGGERNAUT") || u.Contains("THOUSAND_CUTS") || u.Contains("OMEGA") ||
+                       u.Contains("CALTROPS");
+            })
         };
 
         if (playableHand.Count == 0 || snapshot.Enemies.Count == 0)
@@ -2184,6 +2194,71 @@ public static class TurnPlanSolver
                 {
                     child.GeneratedWitherInHandCount++;
                     child.WitherCountdown = 6;
+                }
+            }
+        }
+
+        // Prevent Burning Pact / True Grit / Fiend Fire / Stoke from exhausting the sole remaining damage source
+        // across the combat deck while enemies are still alive (prevents infinite-loop softlocks).
+        if (!child.AllTrulyDead && !ctx.PlayerHasPassiveDamagePower &&
+            (card.ExhaustsSelectedHandCards > 0 || card.ExhaustsAllOtherHandCards))
+        {
+            int alreadyPlayedNonExhaustDamage = 0;
+            int otherHandDamage = 0;
+            int otherHandNonDamage = 0;
+
+            foreach (CardSnapshot uc in ctx.UnplayableHand)
+            {
+                if (CardSelectionScorer.IsCombatDamageSource(uc)) otherHandDamage++;
+                else otherHandNonDamage++;
+            }
+
+            for (int j = 0; j < playableHand.Count; j++)
+            {
+                if (j == handIdx) continue;
+                CardSnapshot hc = playableHand[j];
+                bool isDmg = CardSelectionScorer.IsCombatDamageSource(hc);
+                if ((parent.PlayedMask & (1UL << j)) != 0)
+                {
+                    if (isDmg &&
+                        !hc.Dynamics.HasFlag(CardDynamics.Exhaust) &&
+                        (!parent.ExhaustedNonAttacksInSim || hc.Category == CardCategory.Attack))
+                    {
+                        alreadyPlayedNonExhaustDamage++;
+                    }
+                }
+                else
+                {
+                    if (isDmg) otherHandDamage++;
+                    else otherHandNonDamage++;
+                }
+            }
+
+            int safeDamageOutsideRemainingHand = ctx.NonHandDamageCards + alreadyPlayedNonExhaustDamage +
+                (CardSelectionScorer.IsCombatDamageSource(card) && !card.Dynamics.HasFlag(CardDynamics.Exhaust) ? 1 : 0);
+
+            if (card.ExhaustsAllOtherHandCards)
+            {
+                if (safeDamageOutsideRemainingHand == 0)
+                {
+                    child.TacticalBonus -= 1000.0;
+                }
+            }
+            else if (card.ExhaustsSelectedHandCards > 0)
+            {
+                int forcedDamageExhaust = Math.Min(otherHandDamage, Math.Max(0, card.ExhaustsSelectedHandCards - otherHandNonDamage));
+                int remainingDamageAfterPlay = safeDamageOutsideRemainingHand + otherHandDamage - forcedDamageExhaust;
+                if (forcedDamageExhaust > 0 && remainingDamageAfterPlay <= 0)
+                {
+                    child.TacticalBonus -= 1000.0;
+                }
+                else if (!card.IsUpgraded &&
+                         card.Id.Equals("TRUE_GRIT", StringComparison.OrdinalIgnoreCase) &&
+                         safeDamageOutsideRemainingHand == 0 &&
+                         otherHandDamage == 1 &&
+                         otherHandNonDamage >= 1)
+                {
+                    child.TacticalBonus -= 250.0;
                 }
             }
         }

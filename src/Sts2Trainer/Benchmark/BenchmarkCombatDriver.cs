@@ -102,6 +102,7 @@ public static class BenchmarkCombatDriver
             bool turnStartRecorded = false;
             int turnStartHp = Math.Max(0, player.Creature.CurrentHp);
             int turnPostCombatHeal = 0;
+            IReadOnlyList<RelicSnapshot> turnRelics = Array.Empty<RelicSnapshot>();
             string turnEncounter = BenchmarkConfig.LastEncounterId;
             var turnActions = new List<string>();
             var turnUsedPotions = new List<string>();
@@ -152,6 +153,7 @@ public static class BenchmarkCombatDriver
                     turnStartRecorded = true;
                     turnStartHp = Math.Max(0, player.Creature.CurrentHp);
                     turnPostCombatHeal = snap.PostCombatHeal;
+                    turnRelics = snap.SafeRelics;
                     turnEncounter = snap.EncounterId;
                     turnHadPotions = snap.Potions != null && snap.Potions.Count > 0;
 
@@ -335,6 +337,7 @@ public static class BenchmarkCombatDriver
                     PredEnemyHpLost: predEnemyHpLost,
                     Actions: actionsArr,
                     PostCombatHeal: turnPostCombatHeal,
+                    Relics: turnRelics,
                     HadPotions: turnHadPotions,
                     UsedAnyPotion: usedPotionsArr.Length > 0,
                     PotionsEval: turnPotionEvalRecords.ToArray());
@@ -461,6 +464,7 @@ public static class BenchmarkCombatDriver
         int PredEnemyHpLost,
         string[] Actions,
         int PostCombatHeal,
+        IReadOnlyList<RelicSnapshot> Relics,
         bool HadPotions,
         bool UsedAnyPotion,
         object[] PotionsEval);
@@ -571,17 +575,26 @@ public static class BenchmarkCombatDriver
             : pending.PredHpLost;
 
         int effectiveActual = actualHpLost;
-        if (combatWon && pending.PostCombatHeal > 0)
+        if (combatWon)
         {
-            if (currentHp < pending.PlayerMaxHp)
+            int predictedPreHealHp = Math.Max(0, pending.StartHp - adjPredHpLost);
+            int appliedPostCombatHeal = pending.Relics.Count > 0
+                ? CombatDamageCalculator.ResolveEffectivePostCombatHealOnWin(
+                    pending.Relics, currentHp, pending.PlayerMaxHp, predictedPreHealHp)
+                : pending.PostCombatHeal;
+
+            if (appliedPostCombatHeal > 0)
             {
-                // Uncapped post-combat heal: exact pre-heal HP = currentHp - PostCombatHeal
-                effectiveActual = actualHpLost + pending.PostCombatHeal;
-            }
-            else
-            {
-                // Capped at MaxHp: true pre-heal HP loss lies in [actualHpLost, actualHpLost + PostCombatHeal]
-                effectiveActual = Math.Clamp(adjPredHpLost, actualHpLost, actualHpLost + pending.PostCombatHeal);
+                if (currentHp < pending.PlayerMaxHp)
+                {
+                    // Uncapped post-combat heal: exact pre-heal HP = currentHp - appliedPostCombatHeal
+                    effectiveActual = actualHpLost + appliedPostCombatHeal;
+                }
+                else
+                {
+                    // Capped at MaxHp: true pre-heal HP loss lies in [actualHpLost, actualHpLost + appliedPostCombatHeal]
+                    effectiveActual = Math.Clamp(adjPredHpLost, actualHpLost, actualHpLost + appliedPostCombatHeal);
+                }
             }
         }
 

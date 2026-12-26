@@ -49,7 +49,24 @@ public static partial class CardSelectionScorer
         return 25.0 - c.DrawAmount * 5.0;
     }
 
-    public static double ScoreForExhaustHand(CardSnapshot c, int energyNow)
+    public static bool IsCombatDamageSource(CardSnapshot c)
+    {
+        if (c.Category is CardCategory.Status or CardCategory.Curse) return false;
+        if (c.Dynamics.HasFlag(CardDynamics.Unplayable)) return false;
+        return c.Category == CardCategory.Attack ||
+               c.BaseDamage > 0 ||
+               c.AppliesPoison > 0 ||
+               c.PerTurnDamage > 0 ||
+               c.TriggerOnCardPlayDamage > 0 ||
+               c.GainsFlameBarrier > 0 ||
+               c.GeneratesShivs > 0;
+    }
+
+    public static double ScoreForExhaustHand(
+        CardSnapshot c,
+        int energyNow,
+        int totalCombatDamageCards = -1,
+        bool enemiesAlive = true)
     {
         // Highest priority to burn: end-of-turn damaging Status/Curses (Beckon, Regret, Burn, Toxic, Doubt, Normality)
         if (c.EndOfTurnSelfHpLoss > 0 || c.EndOfTurnLoseHpPerHandCard || c.MaxCardsPerTurnWhileInHand > 0) return 150.0;
@@ -57,13 +74,20 @@ public static partial class CardSelectionScorer
         if (c.Category is CardCategory.Status or CardCategory.Curse) return 120.0;
         if (c.Dynamics.HasFlag(CardDynamics.Unplayable)) return 105.0;
 
+        double lowDamageProtection = 0.0;
+        if (enemiesAlive && totalCombatDamageCards >= 0 && IsCombatDamageSource(c))
+        {
+            if (totalCombatDamageCards <= 1) return -1000.0;
+            if (totalCombatDamageCards == 2) lowDamageProtection = -28.0;
+        }
+
         bool unaffordable = !c.CostsX && c.Cost > energyNow;
-        if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)) return (c.IsUpgraded ? 62.0 : 78.0) + (unaffordable ? 10.0 : 0.0);
+        if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)) return (c.IsUpgraded ? 62.0 : 78.0) + (unaffordable ? 10.0 : 0.0) + lowDamageProtection;
         if (c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) return (c.IsUpgraded ? 56.0 : 72.0) + (unaffordable ? 10.0 : 0.0);
         if (c.RandomAutoPlayTopDeckAndExhaust) return 68.0; // Happy to burn Havoc as fodder!
 
         // Exhausting a non-basic card permanently removes it for the ENTIRE combat; price long-term value honestly
-        double score = 22.0 + (unaffordable ? 3.0 : 0.0);
+        double score = 22.0 + (unaffordable ? 3.0 : 0.0) + lowDamageProtection;
         if (c.Category == CardCategory.Power) score -= 25.0;
         if (c.AppliesWeak > 0 || c.AppliesVulnerable > 0 || c.AppliesStrengthDown > 0) score -= 20.0;
         if (c.BaseDamage * Math.Max(1, c.Hits) >= 12) score -= 14.0;

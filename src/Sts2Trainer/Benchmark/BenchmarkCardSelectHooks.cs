@@ -195,13 +195,24 @@ public static class BenchmarkCardSelectHooks
             ? StateReader.TryReadCombat(cs)?.Enemies.Sum(e => e.TotalRawAttackDamage) ?? 0
             : 0;
 
+        bool enemiesAliveNow = cs == null || cs.Enemies.Any(e => e.IsAlive);
+        int totalCombatDamageCards = -1;
+        if (intent == CardSelectIntent.ExhaustHand && cs != null && player?.PlayerCombatState != null)
+        {
+            var pcs = player.PlayerCombatState;
+            totalCombatDamageCards =
+                StateReader.ReadPile(pcs.Hand, cs, player, inHand: true).Count(CardSelectionScorer.IsCombatDamageSource) +
+                StateReader.ReadPile(pcs.DrawPile).Count(CardSelectionScorer.IsCombatDamageSource) +
+                StateReader.ReadPile(pcs.DiscardPile).Count(CardSelectionScorer.IsCombatDamageSource);
+        }
+
         List<(CardModel Card, CardSnapshot Snap, double Score)> scored = list
             .Select((c, idx) =>
             {
                 CardSnapshot snap = snaps[idx];
                 double sc = isKnowledgeDemonChoice
                     ? CardSelectionScorer.ScoreKnowledgeDemonCurse(snap, playerDeckForKd, kdMaxEnergy, kdHasBarricadeOrBuffer)
-                    : ScoreForIntent(snap, intent, cs, player, incomingDamageNow);
+                    : ScoreForIntent(snap, intent, cs, player, incomingDamageNow, totalCombatDamageCards, enemiesAliveNow);
                 return (Card: c, Snap: snap, Score: sc);
             })
             .OrderByDescending(x => x.Score)
@@ -262,7 +273,14 @@ public static class BenchmarkCardSelectHooks
         return false;
     }
 
-    private static double ScoreForIntent(CardSnapshot c, CardSelectIntent intent, CombatState? cs, Player? player, int incomingDamageNow = 0)
+    private static double ScoreForIntent(
+        CardSnapshot c,
+        CardSelectIntent intent,
+        CombatState? cs,
+        Player? player,
+        int incomingDamageNow = 0,
+        int totalCombatDamageCards = -1,
+        bool enemiesAliveNow = true)
     {
         switch (intent)
         {
@@ -288,7 +306,7 @@ public static class BenchmarkCardSelectHooks
             case CardSelectIntent.ExhaustHand:
             {
                 int energyNow = player?.PlayerCombatState?.Energy ?? 0;
-                return CardSelectionScorer.ScoreForExhaustHand(c, energyNow);
+                return CardSelectionScorer.ScoreForExhaustHand(c, energyNow, totalCombatDamageCards, enemiesAliveNow);
             }
 
             case CardSelectIntent.DiscardHand:

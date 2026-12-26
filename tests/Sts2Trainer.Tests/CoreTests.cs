@@ -2669,7 +2669,7 @@ public class CoreTests
                 RequiresEnemyTarget: true, BaseDamage: 10, Hits: 2, ExhaustsAllOtherHandCards: true, HitsEqualRemainingHand: true)
         };
         var ffSol = TurnPlanSolver.Solve(new CombatSnapshot("FF", 1, 20, 1, 1, 60, 80, 0, 3, 3, 0, 5,
-            new PlayerDefensePowers(), new[] { e100 }, Array.Empty<CardSnapshot>(), ffHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>()));
+            new PlayerDefensePowers(), new[] { e100 }, new[] { ffHand[0] }, ffHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>()));
         Assert.Equal("FIEND_FIRE", ffSol.RecommendedPlans[0].Steps[0].CardId);
         Assert.Equal(20, ffSol.RecommendedPlans[0].TotalDamageDealt);
 
@@ -3303,7 +3303,15 @@ public class CoreTests
         var fiendFire = new CardSnapshot("FIEND_FIRE", "恶魔之焰", CardCategory.Attack, 2, false, 0, false,
             CardRoles.FrontloadDamage, Dynamics: CardDynamics.Exhaust, RequiresEnemyTarget: true,
             BaseDamage: 7, Hits: 3, HitsEqualRemainingHand: true, ExhaustsAllOtherHandCards: true);
-        var ffSnap = snap with { Hand = new[] { fiendFire, dazed1, dazed2, bane } };
+        var ffSnap = snap with
+        {
+            DrawPile = new[]
+            {
+                new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+                    CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6)
+            },
+            Hand = new[] { fiendFire, dazed1, dazed2, bane }
+        };
         CombatSolutionSummary ffSol = TurnPlanSolver.Solve(ffSnap);
         // Playing FiendFire exhausts 3 hand cards + itself = 4 cards -> 16 block (NOT 16 + 12 = 28!)
         Assert.Equal(4, ffSol.RecommendedPlans[0].ExpectedHpLost);
@@ -3494,5 +3502,104 @@ public class CoreTests
         var lethalDetail = CombatDamageCalculator.SimulateEndOfTurnDefenseDetailed(
             0, new PlayerDefensePowers(CrimsonMantleSelfDamage: 3), new[] { enemy with { Hp = 0 } });
         Assert.Equal(0, lethalDetail.Outcome.ExactHpLost);
+    }
+
+    [Fact]
+    public void V53_ExhaustHand_VetoesBurningLastDamageCardInCombat()
+    {
+        var pommelStrike = new CardSnapshot(
+            "POMMEL_STRIKE", "剑柄打击+", CardCategory.Attack, 1, false, 0, true,
+            CardRoles.FrontloadDamage | CardRoles.Draw, RequiresEnemyTarget: true, BaseDamage: 10, DrawAmount: 2);
+        var defend = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+        var burningPact = new CardSnapshot(
+            "BURNING_PACT", "燃烧契约+", CardCategory.Skill, 1, false, 0, true,
+            CardRoles.Draw, DrawAmount: 3, ExhaustsSelectedHandCards: 1);
+
+        // Hard veto when exhausting the sole remaining damage source while enemies are alive
+        double lastAtkScore = CardSelectionScorer.ScoreForExhaustHand(
+            pommelStrike, energyNow: 1, totalCombatDamageCards: 1, enemiesAlive: true);
+        double defendScore = CardSelectionScorer.ScoreForExhaustHand(
+            defend, energyNow: 1, totalCombatDamageCards: 1, enemiesAlive: true);
+        Assert.True(lastAtkScore <= -900.0, $"Expected last damage card veto <= -900, got {lastAtkScore}");
+        Assert.True(defendScore > lastAtkScore, $"Expected DEFEND ({defendScore}) > last attack ({lastAtkScore})");
+
+        // Solver must NOT play BURNING_PACT+ when POMMEL_STRIKE+ is the only damage source in combat and enemy lives
+        var enemy = new EnemyCombatSnapshot(0, "KAISER_CRAB", "帝皇蟹", Hp: 16, MaxHp: 219, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+        var snap = new CombatSnapshot(
+            "KAISER_CRAB_BOSS", ActIndex: 1, Floor: 33, RoundNumber: 3, TurnNumber: 3,
+            PlayerHp: 90, PlayerMaxHp: 97, PlayerBlock: 0, Energy: 1, MaxEnergy: 3, Stars: 0,
+            BaseDrawPerTurn: 5, PlayerPowers: new PlayerDefensePowers(),
+            Enemies: new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { burningPact, pommelStrike },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss");
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var topPlan = sol.RecommendedPlans.FirstOrDefault();
+        Assert.NotNull(topPlan);
+        Assert.DoesNotContain(topPlan!.Steps, s => s.CardId == "BURNING_PACT");
+    }
+
+    [Fact]
+    public void V53_MeatOnTheBone_GatesPostCombatHealAtHalfMaxHp()
+    {
+        var relics = new[]
+        {
+            new RelicSnapshot("BURNING_BLOOD", "燃烧之血", "战斗结束时回复6点生命。"),
+            new RelicSnapshot("MEAT_ON_THE_BONE", "带骨肉", "若战斗结束时你的生命值低于或等于50%，回复12点生命。")
+        };
+
+        // threshold = (int)(85 * 0.50m) = 42
+        Assert.Equal(6, CombatDamageCalculator.EstimatePostCombatHeal(relics, currentHp: 75, maxHp: 85));
+        Assert.Equal(6, CombatDamageCalculator.EstimatePostCombatHeal(relics, currentHp: 43, maxHp: 85));
+        Assert.Equal(18, CombatDamageCalculator.EstimatePostCombatHeal(relics, currentHp: 42, maxHp: 85));
+        Assert.Equal(18, CombatDamageCalculator.EstimatePostCombatHeal(relics, currentHp: 10, maxHp: 85));
+
+        // Exact post-combat win resolution
+        Assert.Equal(6, CombatDamageCalculator.ResolveEffectivePostCombatHealOnWin(relics, currentHpAfterCombat: 81, playerMaxHp: 85, predictedPreHealHp: 75));
+        Assert.Equal(18, CombatDamageCalculator.ResolveEffectivePostCombatHealOnWin(relics, currentHpAfterCombat: 52, playerMaxHp: 85, predictedPreHealHp: 34));
+        // Ambiguous band: preHealNoMeat = 50 (>42), preHealWithMeat = 38 (<=42) -> tie-break via predictedPreHealHp
+        Assert.Equal(18, CombatDamageCalculator.ResolveEffectivePostCombatHealOnWin(relics, currentHpAfterCombat: 56, playerMaxHp: 85, predictedPreHealHp: 38));
+        Assert.Equal(6, CombatDamageCalculator.ResolveEffectivePostCombatHealOnWin(relics, currentHpAfterCombat: 56, playerMaxHp: 85, predictedPreHealHp: 50));
+    }
+
+    [Fact]
+    public void V53_MeatOnTheBone_NoFakeFreeHealBufferAboveHalfHp()
+    {
+        var meatOnly = new[]
+        {
+            new RelicSnapshot("MEAT_ON_THE_BONE", "带骨肉", "若战斗结束时你的生命值低于或等于50%，回复12点生命。")
+        };
+        int healAboveHalf = CombatDamageCalculator.EstimatePostCombatHeal(meatOnly, currentHp: 75, maxHp: 85);
+        Assert.Equal(0, healAboveHalf);
+
+        var defend = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, true,
+            CardRoles.Block, EffectiveBlock: 5);
+        var enemy = new EnemyCombatSnapshot(0, "CULTIST", "邪教徒", Hp: 5, MaxHp: 50, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(5, 1) });
+        var snap = new CombatSnapshot(
+            "CULTIST_NORMAL", ActIndex: 0, Floor: 5, RoundNumber: 3, TurnNumber: 3,
+            PlayerHp: 75, PlayerMaxHp: 85, PlayerBlock: 0, Energy: 1, MaxEnergy: 3, Stars: 0,
+            BaseDrawPerTurn: 5, PlayerPowers: new PlayerDefensePowers(),
+            Enemies: new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { defend },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Monster",
+            Relics: meatOnly,
+            PostCombatHeal: healAboveHalf);
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var topPlan = sol.RecommendedPlans.FirstOrDefault();
+        Assert.NotNull(topPlan);
+        Assert.Contains(topPlan!.Steps, s => s.CardId == "DEFEND_IRONCLAD");
+        Assert.Equal(0, topPlan.ExpectedHpLost);
     }
 }

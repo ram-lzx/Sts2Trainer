@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Sts2Trainer.Core;
 
@@ -541,5 +542,76 @@ public static class CombatDamageCalculator
         }
 
         return totalHpRemoved;
+    }
+
+    /// <summary>
+    /// Computes expected end-of-combat relic healing.
+    /// Verified against sts2.dll MeatOnTheBone.WillHealOnCombatFinished():
+    /// threshold = (int)((decimal)maxHp * 0.50m); heals 12 iff currentHp &lt;= threshold, before BurningBlood.
+    /// </summary>
+    public static int EstimatePostCombatHeal(
+        IReadOnlyList<RelicSnapshot> relics,
+        int currentHp = -1,
+        int maxHp = -1,
+        bool includeConditionalRelics = true)
+    {
+        int heal = 0;
+        foreach (RelicSnapshot r in relics)
+        {
+            string id = r.Id.ToUpperInvariant();
+            if (id.StartsWith("FAKE_", StringComparison.Ordinal)) continue;
+            if (id == "BURNING_BLOOD" || id.Contains("BURNING_BLOOD")) { heal += 6; continue; }
+            if (id == "BLACK_BLOOD" || id.Contains("BLACK_BLOOD")) { heal += 12; continue; }
+            if (id.Contains("MEAT_ON_THE_BONE"))
+            {
+                if (includeConditionalRelics)
+                {
+                    if (currentHp >= 0 && maxHp > 0)
+                    {
+                        int threshold = (int)((decimal)maxHp * 0.50m);
+                        if (currentHp <= threshold) heal += 12;
+                    }
+                    else
+                    {
+                        heal += 6;
+                    }
+                }
+                continue;
+            }
+            string d = r.DescriptionText;
+            if (d.Contains("战斗结束") && (d.Contains("回复") || d.Contains("恢复")) &&
+                !d.Contains("50%") && !d.Contains("低于") && !d.Contains("below", StringComparison.OrdinalIgnoreCase))
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(d, @"(?:回复|恢复)\s*(\d+)");
+                if (m.Success && int.TryParse(m.Groups[1].Value, out int v)) heal += v;
+            }
+        }
+        return heal;
+    }
+
+    /// <summary>
+    /// Resolves exact post-combat healing actually applied on victory for audit error accounting,
+    /// handling MeatOnTheBone's 50% MaxHP threshold cleanly even when only post-heal HP is observed.
+    /// </summary>
+    public static int ResolveEffectivePostCombatHealOnWin(
+        IReadOnlyList<RelicSnapshot> relics,
+        int currentHpAfterCombat,
+        int playerMaxHp,
+        int predictedPreHealHp)
+    {
+        int unconditional = EstimatePostCombatHeal(relics, includeConditionalRelics: false);
+        bool hasMeat = relics.Any(r =>
+        {
+            string id = r.Id.ToUpperInvariant();
+            return !id.StartsWith("FAKE_", StringComparison.Ordinal) && id.Contains("MEAT_ON_THE_BONE");
+        });
+        if (!hasMeat || playerMaxHp <= 0) return unconditional;
+
+        int threshold = (int)((decimal)playerMaxHp * 0.50m);
+        int preHealNoMeat = currentHpAfterCombat - unconditional;
+        int preHealWithMeat = currentHpAfterCombat - unconditional - 12;
+        if (preHealWithMeat > threshold) return unconditional;
+        if (preHealNoMeat <= threshold) return unconditional + 12;
+        return predictedPreHealHp <= threshold ? unconditional + 12 : unconditional;
     }
 }

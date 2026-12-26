@@ -1183,7 +1183,7 @@ public static class StateReader
         };
 
         IReadOnlyList<RelicSnapshot> relics = ReadRelics(player);
-        int postCombatHeal = EstimatePostCombatHeal(relics);
+        int postCombatHeal = EstimatePostCombatHeal(relics, playerCreature.CurrentHp, playerCreature.MaxHp);
         int maxPotionSlots = 3;
         try { maxPotionSlots = Math.Max(1, player.MaxPotionCount); } catch { maxPotionSlots = 3; }
 
@@ -1441,24 +1441,8 @@ public static class StateReader
         return list;
     }
 
-    public static int EstimatePostCombatHeal(IReadOnlyList<RelicSnapshot> relics)
-    {
-        int heal = 0;
-        foreach (RelicSnapshot r in relics)
-        {
-            string id = r.Id.ToUpperInvariant();
-            if (id.StartsWith("FAKE_", StringComparison.Ordinal)) continue;
-            if (id == "BURNING_BLOOD" || id.Contains("BURNING_BLOOD")) { heal += 6; continue; }
-            if (id == "BLACK_BLOOD" || id.Contains("BLACK_BLOOD")) { heal += 12; continue; }
-            string d = r.DescriptionText;
-            if (d.Contains("战斗结束") && (d.Contains("回复") || d.Contains("恢复")))
-            {
-                var m = System.Text.RegularExpressions.Regex.Match(d, @"(?:回复|恢复)\s*(\d+)");
-                if (m.Success && int.TryParse(m.Groups[1].Value, out int v)) heal += v;
-            }
-        }
-        return heal;
-    }
+    public static int EstimatePostCombatHeal(IReadOnlyList<RelicSnapshot> relics, int currentHp = -1, int maxHp = -1)
+        => CombatDamageCalculator.EstimatePostCombatHeal(relics, currentHp, maxHp);
 
     public static IReadOnlyList<PowerInfoSnapshot> ReadAllPowers(Creature creature)
     {
