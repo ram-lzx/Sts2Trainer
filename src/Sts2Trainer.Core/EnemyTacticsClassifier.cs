@@ -212,6 +212,13 @@ public static class EnemyTacticsClassifier
             }
         }
 
+        if (enemy.Id.Contains("TURRET_OPERATOR", StringComparison.OrdinalIgnoreCase))
+        {
+            traits |= EnemyTraitFlags.FastScalingRace;
+            scalingIntensity += 2;
+            alerts.Add($"{enemy.Name}高频5段+装弹叠力(优先速杀或虚弱/降力)");
+        }
+
         return new EnemyTacticsProfile(
             Traits: traits,
             ThornsDamage: thornsDamage,

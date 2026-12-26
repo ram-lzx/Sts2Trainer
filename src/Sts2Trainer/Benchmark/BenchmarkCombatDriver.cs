@@ -89,6 +89,7 @@ public static class BenchmarkCombatDriver
             var triedPotionsThisTurn = new HashSet<PotionModel>();
             var failedCardAttempts = new Dictionary<CardModel, int>();
             int actionsThisTurn = 0;
+            string lastEndReason = "";
 
             while (actionsThisTurn < 45)
             {
@@ -154,6 +155,7 @@ public static class BenchmarkCombatDriver
                 TurnPlanOption? chosenPlan = sol.RecommendedPlans.FirstOrDefault();
                 if (chosenPlan == null || chosenPlan.Steps.Count == 0)
                 {
+                    lastEndReason = $"emptyPlan(count={sol.RecommendedPlans.Count},tag={chosenPlan?.Tag ?? "null"})";
                     break;
                 }
 
@@ -175,12 +177,14 @@ public static class BenchmarkCombatDriver
                 if (cardToPlay == null || matchedStep == null)
                 {
                     // Solver's recommended step couldn't be matched to a currently playable card; stop to avoid infinite loops.
+                    lastEndReason = $"unmatchedPlan({string.Join("->", chosenPlan.Steps.Select(s => s.CardId))})";
                     break;
                 }
 
                 Creature? target = ResolveCardTarget(cardToPlay, matchedStep, cs);
                 if (cardToPlay.TargetType == TargetType.AnyEnemy && target == null)
                 {
+                    lastEndReason = $"noEnemyTarget({cardToPlay.Id.Entry})";
                     failedCardAttempts[cardToPlay] = failedCardAttempts.GetValueOrDefault(cardToPlay) + 1;
                     break;
                 }
@@ -209,6 +213,21 @@ public static class BenchmarkCombatDriver
             pcs = player.PlayerCombatState;
             if (pcs != null && pcs.Phase == PlayerTurnPhase.Play && pcs.TurnNumber == playingTurnNumber)
             {
+                if (actionsThisTurn == 0)
+                {
+                    try
+                    {
+                        var csDiag = CombatManager.Instance.DebugOnlyGetState();
+                        var handDesc = PileType.Hand.GetPile(player).Cards
+                            .Select(c =>
+                            {
+                                bool playable = csDiag == null || StateReader.ToCardSnapshot(c, csDiag, player, inHand: true).IsPlayable;
+                                return c.Id.Entry + (playable ? "" : "[X]");
+                            });
+                        AutoSlayLog.Info($"[Bench] T{playingTurnNumber} EndTurn 0-actions (E={pcs.Energy}, reason={lastEndReason}, hand={string.Join(",", handDesc)})");
+                    }
+                    catch { }
+                }
                 PlayerCmd.EndTurn(player, canBackOut: false);
             }
         }

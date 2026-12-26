@@ -363,8 +363,18 @@ public static class TurnPlanSolver
             ? 6
             : 0;
 
+        // Enthralled ("受惑"): while it sits in hand, Enthralled.ShouldPlay() marks every other card
+        // IsPlayable=false until Enthralled is played first. Include normal Attack/Skill/Power cards
+        // in playableHand so the solver sees the full turn unlocked by playing Enthralled first
+        // (FindForcedMustPlayIndex still enforces playing Enthralled before anything else).
+        bool hasPlayableMustPlayFirst = snapshot.Hand.Any(c =>
+            c.MustPlayFirst && c.IsPlayable && !c.Dynamics.HasFlag(CardDynamics.Unplayable));
+
         List<CardSnapshot> playableHand = snapshot.Hand
-            .Where(c => c.IsPlayable && !c.Dynamics.HasFlag(CardDynamics.Unplayable))
+            .Where(c => !c.Dynamics.HasFlag(CardDynamics.Unplayable) &&
+                        (c.IsPlayable ||
+                         (hasPlayableMustPlayFirst && !c.MustPlayFirst && !c.IsBound &&
+                          c.Category is CardCategory.Attack or CardCategory.Skill or CardCategory.Power)))
             .Take(12)
             .ToList();
         var playableSet = new HashSet<CardSnapshot>(playableHand, ReferenceEqualityComparer.Instance);
@@ -1175,6 +1185,19 @@ public static class TurnPlanSolver
             immediateGainsEnergy = 0;
             effectiveDrawAmount = 0;
             wastedOnlyCardInHand = true;
+        }
+        // ChainsOfBinding (Queen): playing a Bound card locks out all further Bound plays this turn,
+        // and any newly drawn cards auto-afflicted by Bound become unplayable!
+        if (card.IsBound && effectiveDrawAmount > 0)
+        {
+            int chainsAmt = root.SafePlayerPowers
+                .Where(p => EnemyTacticsClassifier.NormalizePowerId(p.Id).Contains("CHAINS_OF_BINDING"))
+                .Sum(p => Math.Max(0, p.Amount));
+            if (chainsAmt > 0)
+            {
+                int remainingAutoBinds = Math.Max(0, chainsAmt - root.Hand.Count);
+                effectiveDrawAmount = Math.Max(0, effectiveDrawAmount - remainingAutoBinds);
+            }
         }
 
         int cardsExhaustedByPlay = (card.Dynamics.HasFlag(CardDynamics.Exhaust) ? 1 : 0)

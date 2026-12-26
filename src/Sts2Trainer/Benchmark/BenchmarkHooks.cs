@@ -944,6 +944,11 @@ public static class BenchmarkHooks
 
             if (choice.Option.IsProceed)
             {
+                if (player != null && !player.Creature.IsDead &&
+                    string.Equals(choice.Event?.Id.Entry, "THE_ARCHITECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    BenchmarkConfig.WriteRunResult(rs, victory: true, outcome: "victory");
+                }
                 await WaitHelper.Until(() => !GodotObject.IsInstanceValid(eventRoom) || !eventRoom.IsInsideTree() || (NMapScreen.Instance?.IsOpen ?? false), ct, TimeSpan.FromSeconds(5), "Event room did not close after proceed");
                 break;
             }

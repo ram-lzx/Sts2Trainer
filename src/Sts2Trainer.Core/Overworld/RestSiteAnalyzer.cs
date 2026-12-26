@@ -56,6 +56,9 @@ public static class RestSiteAnalyzer
             .ToList();
 
         var scored = new List<(RestSiteOptionSnapshot Opt, double Score, string Reason)>();
+        bool eliteAhead = actNumber >= 3
+            ? mapLookahead?.StepsToNearestElite is >= 1 and <= 3
+            : mapLookahead?.StepsToNearestElite is >= 1 and <= 2;
         foreach (RestSiteOptionSnapshot opt in options)
         {
             if (!opt.IsEnabled) continue;
@@ -75,7 +78,6 @@ public static class RestSiteAnalyzer
                 {
                     int missingPetHp = Math.Max(0, petMaxHp - petHp);
                     double petRatio = (double)petHp / petMaxHp;
-                    bool eliteAhead = mapLookahead?.StepsToNearestElite is >= 1 and <= 2;
                     bool anotherRestSoon = mapLookahead?.StepsToNearestRest is >= 1 and <= 3;
 
                     if (missingPetHp <= 8)
@@ -106,12 +108,18 @@ public static class RestSiteAnalyzer
             }
             else if (id.Contains("HEAL") || full.Contains("休息") || full.Contains("rest"))
             {
-                if (hpRatio < 0.40 || (bossSoon && hpRatio < 0.58))
+                bool criticalSurvival =
+                    hpRatio < 0.42 ||
+                    (bossSoon && hpRatio < (actNumber >= 3 ? 0.74 : 0.62)) ||
+                    (actNumber >= 3 && (hpRatio < 0.68 || (playerHp < 56 && playerMaxHp - playerHp >= 18))) ||
+                    (eliteAhead && hpRatio < (actNumber >= 3 ? 0.70 : 0.56));
+                if (criticalSurvival)
                 {
                     score = 86.0;
-                    reason = $"血线告急({hpRatio * 100:F0}%)，优先回血保命防暴毙";
+                    string ctx = bossSoon ? "Boss临近" : (eliteAhead ? "前方精英" : $"Act {actNumber} 高压");
+                    reason = $"血线告急({hpRatio * 100:F0}%·{ctx})，优先回血保命防暴毙";
                 }
-                else if (hpRatio < 0.62)
+                else if (hpRatio < 0.66)
                 {
                     score = 68.0;
                     reason = $"血量偏低({hpRatio * 100:F0}%)，若前方有精英/Boss 建议稳血";
@@ -131,7 +139,10 @@ public static class RestSiteAnalyzer
                 }
                 else
                 {
-                    score = hpRatio >= 0.55 ? 82.0 : 56.0;
+                    double smithSafeHp = actNumber >= 3 ? 0.68 : 0.55;
+                    score = hpRatio >= smithSafeHp
+                        ? (actNumber >= 3 && (eliteAhead || bossSoon) && hpRatio < 0.70 ? 78.0 : 82.0)
+                        : 56.0;
                     string top = topUpgrades.Count > 0 ? $"建议优先升级【{topUpgrades[0]}】" : "稳定提升核心卡强度";
                     reason = top;
                 }

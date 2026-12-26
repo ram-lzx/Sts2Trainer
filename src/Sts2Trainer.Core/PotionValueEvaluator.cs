@@ -134,7 +134,7 @@ public static class PotionValueEvaluator
 
         int maxSlots = Math.Max(1, snap.MaxPotionSlots);
         bool beltFull = snap.SafePotions.Count >= maxSlots;
-        double mSlot = beltFull ? 0.55 : 1.0;
+        double mSlot = beltFull ? (tier == PotionTier.S ? 0.78 : (tier == PotionTier.A ? 0.65 : 0.55)) : 1.0;
 
         double hpRatio = snap.PlayerMaxHp > 0 ? (double)snap.PlayerHp / snap.PlayerMaxHp : 1.0;
         double mHp = hpRatio < 0.30 ? 0.55
@@ -301,13 +301,43 @@ public static class PotionValueEvaluator
             int savedByDmgRed = EstimateDamageReductionHpSaved(snap, p, barkMult, bestHpLost);
             bool isFortifier = id.Contains("FORTIFIER");
             int fortifierAddedBlk = isFortifier ? snap.PlayerBlock * 2 * barkMult : 0;
+            bool isTempStrength = id.Contains("FLEX_POTION");
+            bool isTempDex = id.Contains("SPEED_POTION");
 
-            // Special Case 2: Lethal survival emergency (includes SHACKLING_POTION, BEETLE_JUICE, FORTIFIER & SKILL_POTION!)
+            // Estimate affordable block-granting plays in hand (used by SPEED_POTION)
+            int affordableBlockPlays = 0;
+            if (isTempDex && p.Dexterity > 0)
+            {
+                int budget = Math.Max(0, snap.Energy);
+                foreach (CardSnapshot c in snap.Hand
+                    .Where(c => c.IsPlayable && c.EffectiveBlock > 0 &&
+                                (c.Category == CardCategory.Skill || c.Category == CardCategory.Attack))
+                    .OrderBy(c => Math.Max(0, c.Cost)))
+                {
+                    int cCost = Math.Max(0, c.Cost);
+                    if (c.CostsX)
+                    {
+                        if (budget > 0) { affordableBlockPlays++; budget = 0; }
+                        continue;
+                    }
+                    if (cCost <= budget)
+                    {
+                        affordableBlockPlays++;
+                        budget -= cCost;
+                    }
+                }
+            }
+            int tempDexExtraBlk = isTempDex && affordableBlockPlays > 0
+                ? (int)Math.Floor(affordableBlockPlays * p.Dexterity * barkMult * (snap.PlayerPowers.Frail > 0 ? 0.75 : 1.0))
+                : 0;
+
+            // Special Case 2: Lethal survival emergency (includes SHACKLING_POTION, BEETLE_JUICE, FORTIFIER, SPEED_POTION & SKILL_POTION!)
             if (bestHpLost >= snap.PlayerHp)
             {
                 bool canSave = p.GrantsIntangibleOrBuffer ||
                                (p.Block * barkMult + snap.PlayerHp > bestHpLost) ||
                                (isFortifier && fortifierAddedBlk > 0 && fortifierAddedBlk + snap.PlayerHp > bestHpLost) ||
+                               (isTempDex && tempDexExtraBlk > 0 && tempDexExtraBlk + snap.PlayerHp > bestHpLost) ||
                                (p.Heal * barkMult + snap.PlayerHp > bestHpLost) ||
                                (savedByStrDown > 0 && bestHpLost - savedByStrDown < snap.PlayerHp) ||
                                (savedByDmgRed > 0 && bestHpLost - savedByDmgRed < snap.PlayerHp) ||
@@ -319,6 +349,7 @@ public static class PotionValueEvaluator
                         : savedByDmgRed > 0 ? $"减伤省{savedByDmgRed}血"
                         : p.GrantsIntangibleOrBuffer ? "无实体免伤"
                         : isFortifier && fortifierAddedBlk > 0 ? $"三倍护甲+{fortifierAddedBlk}甲"
+                        : isTempDex && tempDexExtraBlk > 0 ? $"临时敏捷+{tempDexExtraBlk}甲"
                         : p.Block > 0 ? $"+{p.Block * barkMult}甲"
                         : id.Contains("SKILL_POTION") ? "0费技能找保命牌"
                         : "保命";
@@ -512,7 +543,7 @@ public static class PotionValueEvaluator
                 }
                 else
                 {
-                    thornsEv = thornsStacks * Math.Min(3.0, estimatedRemainingTurns) * 1.2 + orniBonus;
+                    thornsEv = thornsStacks * Math.Min(2.0, estimatedRemainingTurns) * 0.70 + orniBonus;
                     thornsReason = $"反伤{thornsStacks}(敌方段数少)";
                 }
 
@@ -652,38 +683,172 @@ public static class PotionValueEvaluator
                 }
             }
 
+            // E.7b) Orobic Acid — 1 Attack + 1 Skill + 1 Power all costing 0 this turn!
+            if (!alreadyFullLethal && id.Contains("OROBIC_ACID"))
+            {
+                if (snap.RoomTypeTag == "Boss" && 30.0 + orniBonus > ev)
+                {
+                    ev = 30.0 + orniBonus;
+                    reasonTag = "白嫖0费攻/技/能各1张打穿Boss";
+                }
+                else if (snap.RoomTypeTag == "Elite" && 24.0 + orniBonus > ev)
+                {
+                    ev = 24.0 + orniBonus;
+                    reasonTag = "白嫖0费攻/技/能各1张强破精英";
+                }
+                else if (netVulnerableHpLoss >= 14 && 18.0 + orniBonus > ev)
+                {
+                    ev = 18.0 + orniBonus;
+                    reasonTag = "白嫖0费攻/技/能各1张化解高压";
+                }
+            }
+
+            // E.7c) Soldiers Stew — +1 Replay to all Strike cards in combat
+            if (!alreadyFullLethal && id.Contains("SOLDIERS_STEW") &&
+                snap.RoundNumber <= 2 && snap.RoomTypeTag is "Boss" or "Elite")
+            {
+                int strikeCount = snap.Hand.Concat(snap.DrawPile).Concat(snap.DiscardPile)
+                    .Count(c => c.Id.Contains("STRIKE", StringComparison.OrdinalIgnoreCase));
+                if (strikeCount >= 2)
+                {
+                    double stewEv = Math.Min(30.0, strikeCount * 4.5 * Math.Min(4.0, estimatedRemainingTurns) * 0.45) +
+                                    (snap.RoomTypeTag == "Boss" ? 4.0 : 0.0) + orniBonus;
+                    if (stewEv > ev)
+                    {
+                        ev = stewEv;
+                        reasonTag = $"全体{strikeCount}张打击牌本场重放+1";
+                    }
+                }
+            }
+
+            // E.8) Temporary 1-turn Buff Potions (SPEED_POTION, FLEX_POTION) & GIGANTIFICATION_POTION
+            // NEVER treat 1-turn temporary Strength/Dexterity as multi-turn permanent scaling!
+            if (isTempDex && p.Dexterity > 0 && bestHpLost > 0 && affordableBlockPlays > 0)
+            {
+                int rawSaved = Math.Min(bestHpLost, tempDexExtraBlk);
+                if (rawSaved >= 6)
+                {
+                    int effSaved = snap.RoomTypeTag == "Monster"
+                        ? Math.Max(0, rawSaved - Math.Min(rawSaved, snap.PostCombatHeal / 2))
+                        : rawSaved;
+                    if (effSaved > 0 && effSaved + orniBonus > ev)
+                    {
+                        ev = effSaved + orniBonus;
+                        reasonTag = $"当轮+{p.Dexterity * barkMult}临时敏×{affordableBlockPlays}防牌约省{rawSaved}血";
+                    }
+                }
+            }
+
+            if (isTempStrength && p.Strength > 0 && !alreadyFullLethal)
+            {
+                int affordableAttackHits = 0;
+                int budget = Math.Max(0, snap.Energy);
+                foreach (CardSnapshot c in snap.Hand
+                    .Where(c => c.IsPlayable && c.Category == CardCategory.Attack && c.BaseDamage > 0)
+                    .OrderByDescending(c => Math.Max(1, c.Hits) / Math.Max(0.5, Math.Max(0, c.Cost))))
+                {
+                    int cCost = Math.Max(0, c.Cost);
+                    if (c.CostsX)
+                    {
+                        if (budget > 0) { affordableAttackHits += Math.Max(1, budget); budget = 0; }
+                        continue;
+                    }
+                    if (cCost <= budget)
+                    {
+                        affordableAttackHits += Math.Max(1, c.Hits);
+                        budget -= cCost;
+                    }
+                }
+                if (affordableAttackHits > 0)
+                {
+                    int extraDmg = affordableAttackHits * p.Strength * barkMult;
+                    if (remainingEnemyHpGap > 0 && extraDmg >= remainingEnemyHpGap)
+                    {
+                        double lethalEv = bestHpLost + Math.Min(18.0, Math.Max(6.0, estimatedRemainingTurns * 5.0)) + orniBonus;
+                        if (lethalEv > ev)
+                        {
+                            ev = lethalEv;
+                            reasonTag = $"当轮+{p.Strength * barkMult}临时力×{affordableAttackHits}段直接斩杀";
+                        }
+                    }
+                    else if (affordableAttackHits >= 2 && (snap.RoomTypeTag is "Boss" or "Elite" || netVulnerableHpLoss >= 10))
+                    {
+                        double flexEv = extraDmg * 0.45 + orniBonus;
+                        if (flexEv > ev)
+                        {
+                            ev = flexEv;
+                            reasonTag = $"当轮+{p.Strength * barkMult}临时力×{affordableAttackHits}段爆发+{extraDmg}伤";
+                        }
+                    }
+                }
+            }
+
+            if (!alreadyFullLethal && id.Contains("GIGANTIFICATION"))
+            {
+                int maxPlayableAttackDmg = snap.Hand
+                    .Where(c => c.IsPlayable && c.Category == CardCategory.Attack && c.Cost <= snap.Energy && c.BaseDamage > 0)
+                    .Select(c => c.BaseDamage * Math.Max(1, c.Hits))
+                    .DefaultIfEmpty(0)
+                    .Max();
+                if (maxPlayableAttackDmg > 0)
+                {
+                    int bonusDmg = maxPlayableAttackDmg * 2 * barkMult;
+                    if (remainingEnemyHpGap > 0 && bonusDmg >= remainingEnemyHpGap)
+                    {
+                        double lethalEv = bestHpLost + Math.Min(20.0, Math.Max(8.0, estimatedRemainingTurns * 5.0)) + orniBonus;
+                        if (lethalEv > ev)
+                        {
+                            ev = lethalEv;
+                            reasonTag = $"超巨化三倍重击+{bonusDmg}伤直接斩杀";
+                        }
+                    }
+                    else if (maxPlayableAttackDmg >= 12 && (snap.RoomTypeTag is "Boss" or "Elite" || netVulnerableHpLoss >= 10))
+                    {
+                        double gigEv = bonusDmg * 0.50 + orniBonus;
+                        if (gigEv > ev)
+                        {
+                            ev = gigEv;
+                            reasonTag = $"超巨化三倍爆发+{bonusDmg}伤";
+                        }
+                    }
+                }
+            }
+
             if (snap.RoundNumber <= 2 && !alreadyFullLethal)
             {
+                int permStr = isTempStrength ? 0 : p.Strength;
+                int permDex = isTempDex ? 0 : p.Dexterity;
+
                 // Combined Str+Dex (e.g. Fysh Oil) — sum instead of taking max!
-                if (p.Strength > 0 && p.Dexterity > 0)
+                if (permStr > 0 && permDex > 0)
                 {
                     double combinedStatEv =
-                        p.Strength * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.1 +
-                        p.Dexterity * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.3;
+                        permStr * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.1 +
+                        permDex * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.3;
                     if (combinedStatEv + orniBonus > ev)
                     {
                         ev = combinedStatEv + orniBonus;
-                        reasonTag = $"+{p.Strength * barkMult}力+{p.Dexterity * barkMult}敏吃满长战";
+                        reasonTag = $"+{permStr * barkMult}力+{permDex * barkMult}敏吃满长战";
                     }
                 }
                 else
                 {
-                    if (p.Strength > 0)
+                    if (permStr > 0)
                     {
-                        double scaleEv = p.Strength * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.1;
+                        double scaleEv = permStr * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.1;
                         if (scaleEv + orniBonus > ev)
                         {
                             ev = scaleEv + orniBonus;
-                            reasonTag = $"+{p.Strength * barkMult}力吃满长战";
+                            reasonTag = $"+{permStr * barkMult}力吃满长战";
                         }
                     }
-                    if (p.Dexterity > 0)
+                    if (permDex > 0)
                     {
-                        double scaleEv = p.Dexterity * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.3;
+                        double scaleEv = permDex * barkMult * Math.Min(5.0, estimatedRemainingTurns) * 2.3;
                         if (scaleEv + orniBonus > ev)
                         {
                             ev = scaleEv + orniBonus;
-                            reasonTag = $"+{p.Dexterity * barkMult}敏吃满长战";
+                            reasonTag = $"+{permDex * barkMult}敏吃满长战";
                         }
                     }
                 }
@@ -887,7 +1052,7 @@ public static class PotionValueEvaluator
                 p.GrantsIntangibleOrBuffer || p.StrengthDown > 0 || p.DamageReductionPercent > 0 ||
                 p.Block > 0 || p.Weak > 0 || p.Heal > 0 || isFortifier ||
                 id.Contains("SHACKLING") || id.Contains("BEETLE_JUICE") || id.Contains("GHOST_IN_A_JAR") ||
-                id.Contains("BLOCK_POTION") || id.Contains("WEAK_POTION") ||
+                id.Contains("BLOCK_POTION") || id.Contains("WEAK_POTION") || id.Contains("SPEED_POTION") ||
                 id.Contains("LUCKY_TONIC") || id.Contains("STABLE_SERUM") || id.Contains("FOUL_POTION");
             if (!alreadyFullLethal && !cannotUseNow && !isReactiveDefensive &&
                 snap.RoomTypeTag == "Boss" && snap.ActIndex >= 2 &&

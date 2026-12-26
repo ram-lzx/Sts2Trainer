@@ -2116,4 +2116,224 @@ public class CoreTests
         CombatSolutionSummary runawaySol = TurnPlanSolver.Solve(runawaySnap);
         Assert.Equal(1, runawaySol.RecommendedPlans[0].Steps[0].TargetEnemyIndex);
     }
+
+    [Fact]
+    public void V44_SpeedPotion_HeldWithNoBlockOrZeroDamage_UsedWithPlayableBlocksVsHeavyHit()
+    {
+        var speed = new PotionSnapshot("SPEED_POTION", "速度药水", "获得5点敏捷。回合结束时失去5点敏捷。", true, false, Dexterity: 5, Rarity: "Common");
+        var boss = new EnemyCombatSnapshot(0, "TEST_SUBJECT", "实验体", Hp: 250, MaxHp: 250, Block: 0);
+        var zeroDef = CombatDamageCalculator.SimulateEndOfTurnDefense(0, new PlayerDefensePowers(), new[] { boss });
+
+        // T1 with 0 incoming damage -> MUST NOT dump Speed Potion!
+        var snapZero = new CombatSnapshot(
+            "TEST_SUBJECT_BOSS", 2, 48, 1, 1, 70, 90, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { boss },
+            Array.Empty<CardSnapshot>(),
+            new[] { new CardSnapshot("DEFEND", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5) },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss", Potions: new[] { speed });
+        Assert.False(PotionValueEvaluator.EvaluateAll(snapZero, Array.Empty<TurnPlanOption>(), zeroDef, 5.0)[0].ShouldUse);
+
+        // Heavy incoming 30 with 0 block cards -> MUST NOT waste Speed Potion!
+        var heavyBoss = boss with { AttackHits = new[] { new AttackHitGroup(30, 1) } };
+        var heavyDef = CombatDamageCalculator.SimulateEndOfTurnDefense(0, new PlayerDefensePowers(), new[] { heavyBoss });
+        var snapNoBlock = snapZero with
+        {
+            Enemies = new[] { heavyBoss },
+            Hand = new[] { new CardSnapshot("STRIKE", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6) }
+        };
+        Assert.False(PotionValueEvaluator.EvaluateAll(snapNoBlock, Array.Empty<TurnPlanOption>(), heavyDef, 5.0)[0].ShouldUse);
+
+        // Heavy incoming 30 with 2 playable Block cards -> MUST use Speed Potion (+10 block)!
+        var snapTwoBlocks = snapNoBlock with
+        {
+            Hand = new[]
+            {
+                new CardSnapshot("DEFEND", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5),
+                new CardSnapshot("DEFEND", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5)
+            }
+        };
+        Assert.True(PotionValueEvaluator.EvaluateAll(snapTwoBlocks, Array.Empty<TurnPlanOption>(), heavyDef, 5.0)[0].ShouldUse);
+    }
+
+    [Fact]
+    public void V44_FlexPotion_HeldOnLowHits_UsedOnBossMultiHitOrLethal()
+    {
+        var flex = new PotionSnapshot("FLEX_POTION", "肌肉药水", "获得5点力量。回合结束时失去5点力量。", true, false, Strength: 5, Rarity: "Common");
+        var mob = new EnemyCombatSnapshot(0, "SLIME", "史莱姆", Hp: 45, MaxHp: 45, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+        var baseDef = CombatDamageCalculator.SimulateEndOfTurnDefense(0, new PlayerDefensePowers(), new[] { mob });
+
+        // Normal fight T1 with only 1 single-hit attack -> MUST NOT dump Flex Potion!
+        var snapOneHit = new CombatSnapshot(
+            "SLIME", 0, 5, 1, 1, 70, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { mob },
+            Array.Empty<CardSnapshot>(),
+            new[] { new CardSnapshot("STRIKE", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6, Hits: 1) },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Monster", Potions: new[] { flex });
+        Assert.False(PotionValueEvaluator.EvaluateAll(snapOneHit, Array.Empty<TurnPlanOption>(), baseDef, 3.0)[0].ShouldUse);
+
+        // Act 3 Boss with 5 affordable attack hits (Sword Boomerang + Twin Strike) -> MUST use Flex Potion!
+        var boss = mob with { Id = "QUEEN", Name = "女王", Hp = 300, MaxHp = 400 };
+        var snapBossBurst = snapOneHit with
+        {
+            EncounterId = "QUEEN_BOSS", ActIndex = 2, RoomTypeTag = "Boss", Enemies = new[] { boss },
+            Hand = new[]
+            {
+                new CardSnapshot("SWORD_BOOMERANG", "飞剑回旋镖", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 3, Hits: 3),
+                new CardSnapshot("TWIN_STRIKE", "双重打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 5, Hits: 2)
+            }
+        };
+        Assert.True(PotionValueEvaluator.EvaluateAll(snapBossBurst, Array.Empty<TurnPlanOption>(), baseDef, 6.0)[0].ShouldUse);
+    }
+
+    [Fact]
+    public void V44_GigantificationPotion_TriggersOnHighDamageAttackInBoss()
+    {
+        var gig = new PotionSnapshot("GIGANTIFICATION_POTION", "超巨化药水", "本回合打出的下一张攻击牌伤害变为三倍。", true, false, Rarity: "Rare");
+        var boss = new EnemyCombatSnapshot(0, "QUEEN", "女王", Hp: 250, MaxHp: 400, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(18, 1) });
+        var baseDef = CombatDamageCalculator.SimulateEndOfTurnDefense(0, new PlayerDefensePowers(), new[] { boss });
+        var snap = new CombatSnapshot(
+            "QUEEN_BOSS", 2, 48, 2, 2, 70, 90, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { boss },
+            Array.Empty<CardSnapshot>(),
+            new[] { new CardSnapshot("BLUDGEON", "重锤", CardCategory.Attack, 3, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 32, Hits: 1) },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss", Potions: new[] { gig });
+        Assert.True(PotionValueEvaluator.EvaluateAll(snap, Array.Empty<TurnPlanOption>(), baseDef, 5.0)[0].ShouldUse);
+    }
+
+    [Fact]
+    public void V44_RestSiteAnalyzer_HealsAt55PctInAct3WithEliteAhead_SmithsAt75PctInAct1()
+    {
+        var opts = new[]
+        {
+            new RestSiteOptionSnapshot("HEAL", "休息", "回复30%最大生命值。", true),
+            new RestSiteOptionSnapshot("SMITH", "锻造", "升级牌组中的一张牌。", true)
+        };
+        var upgradable = new[] { new CardSnapshot("BASH", "痛击", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage | CardRoles.Vulnerable, BaseDamage: 8, UpgradeDamageDelta: 2) };
+        var eliteSoon = new MapLookaheadSnapshot("女王", StepsToNearestElite: 1);
+
+        RestSiteAnalysisSummary act3Res = RestSiteAnalyzer.Analyze(opts, upgradable, 49, 90, actIndex: 2, bossSoon: false, mapLookahead: eliteSoon);
+        Assert.Equal("HEAL", act3Res.RankedOptions[0].OptionId);
+
+        RestSiteAnalysisSummary act1Res = RestSiteAnalyzer.Analyze(opts, upgradable, 60, 80, actIndex: 0, bossSoon: false);
+        Assert.Equal("SMITH", act1Res.RankedOptions[0].OptionId);
+    }
+
+    [Fact]
+    public void V44_ChainsOfBindingHighAmount_PrefersImpactBoundOverBoundPureDraw()
+    {
+        var queen = new EnemyCombatSnapshot(0, "QUEEN", "女王", Hp: 250, MaxHp: 400, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(15, 1) });
+        var boundDraw = new CardSnapshot("MASTER_OF_STRATEGY", "战略大师", CardCategory.Skill, 0, false, 0, false,
+            CardRoles.Draw, DrawAmount: 3, IsBound: true);
+        var boundBludgeon = new CardSnapshot("BLUDGEON", "重锤", CardCategory.Attack, 3, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 32, IsBound: true);
+
+        var snap = new CombatSnapshot(
+            "QUEEN_BOSS", 2, 48, 2, 2, 60, 90, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { queen },
+            new[] { new CardSnapshot("STRIKE", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6) },
+            new[] { boundDraw, boundBludgeon },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss",
+            AllPlayerPowers: new[] { new PowerInfoSnapshot("CHAINS_OF_BINDING_POWER", "束缚锁链", 10, true) });
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.Equal("BLUDGEON", sol.RecommendedPlans[0].Steps[0].CardId);
+    }
+
+    [Fact]
+    public void V45_Enthralled_UnlocksPlayableHandCards_PlaysEnthralledThenImpervious()
+    {
+        var queen = new EnemyCombatSnapshot(0, "QUEEN", "女王", Hp: 200, MaxHp: 400, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(30, 1) });
+        var enthralled = new CardSnapshot("ENTHRALLED", "受惑", CardCategory.Curse, 2, false, 0, false,
+            CardRoles.None, IsPlayable: true, MustPlayFirst: true);
+        var impervious = new CardSnapshot("IMPERVIOUS", "岿然不动", CardCategory.Skill, 2, false, 0, false,
+            CardRoles.Block, IsPlayable: false, EffectiveBlock: 30);
+        var anger = new CardSnapshot("ANGER", "愤怒", CardCategory.Attack, 0, false, 0, false,
+            CardRoles.FrontloadDamage, IsPlayable: false, RequiresEnemyTarget: true, BaseDamage: 6);
+
+        var snap = new CombatSnapshot(
+            "QUEEN_BOSS", 2, 48, 9, 9, 40, 90, 0, 4, 4, 0, 5,
+            new PlayerDefensePowers(), new[] { queen },
+            Array.Empty<CardSnapshot>(), new[] { enthralled, impervious, anger },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss");
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        Assert.Equal("ENTHRALLED", sol.RecommendedPlans[0].Steps[0].CardId);
+        Assert.Contains(sol.RecommendedPlans[0].Steps, s => s.CardId == "IMPERVIOUS");
+    }
+
+    [Fact]
+    public void V45_OrobicAcid_TriggersInEliteAndBoss_LiquidBronzeHeldVsSingleHitMob()
+    {
+        var orobic = new PotionSnapshot("OROBIC_ACID", "欧洛巴斯之酸", "加入攻击/技能/能力各1张且本回合0费。", true, false, Rarity: "Rare");
+        var bronze = new PotionSnapshot("LIQUID_BRONZE", "流动铜液", "获得3层荆棘。", true, false, Thorns: 3, Rarity: "Uncommon");
+
+        var soulNexus = new EnemyCombatSnapshot(0, "SOUL_NEXUS", "灵魂枢纽", Hp: 234, MaxHp: 234, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(29, 1) });
+        var baseDef = CombatDamageCalculator.SimulateEndOfTurnDefense(0, new PlayerDefensePowers(), new[] { soulNexus });
+
+        var eliteSnap = new CombatSnapshot(
+            "SOUL_NEXUS_ELITE", 2, 42, 1, 1, 60, 90, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { soulNexus },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Elite", MaxPotionSlots: 3,
+            Potions: new[] { orobic, bronze, new PotionSnapshot("BLOCK_POTION", "格挡药水", "+12甲", true, false, Block: 12) });
+
+        IReadOnlyList<PotionDecision> eliteDec = PotionValueEvaluator.EvaluateAll(eliteSnap, Array.Empty<TurnPlanOption>(), baseDef, 5.0);
+        Assert.True(eliteDec.First(d => d.Potion.Id == "OROBIC_ACID").ShouldUse, "Expected OROBIC_ACID used in SoulNexus Elite");
+        Assert.False(eliteDec.First(d => d.Potion.Id == "LIQUID_BRONZE").ShouldUse, "Expected LIQUID_BRONZE held vs 1-hit SoulNexus even when belt is full");
+
+        var queenSnap = eliteSnap with { EncounterId = "QUEEN_BOSS", RoomTypeTag = "Boss", Potions = new[] { orobic } };
+        Assert.True(PotionValueEvaluator.EvaluateAll(queenSnap, Array.Empty<TurnPlanOption>(), baseDef, 6.0)[0].ShouldUse);
+    }
+
+    [Fact]
+    public void V45_RestSiteAnalyzer_HealsAt49Of76InAct3()
+    {
+        var opts = new[]
+        {
+            new RestSiteOptionSnapshot("HEAL", "休息", "回复30%最大生命值。", true),
+            new RestSiteOptionSnapshot("SMITH", "锻造", "升级牌组中的一张牌。", true)
+        };
+        var upgradable = new[] { new CardSnapshot("BASH", "痛击", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage | CardRoles.Vulnerable, BaseDamage: 8, UpgradeDamageDelta: 2) };
+        RestSiteAnalysisSummary res = RestSiteAnalyzer.Analyze(opts, upgradable, 49, 76, actIndex: 2, bossSoon: false);
+        Assert.Equal("HEAL", res.RankedOptions[0].OptionId);
+    }
+
+    [Fact]
+    public void V46_SpeedPotion_DoesNotMicroDumpForTinyChipDamage()
+    {
+        var speed = new PotionSnapshot("SPEED_POTION", "速度药水", "获得5点敏捷。回合结束时失去5点敏捷。", true, false, Dexterity: 5, Rarity: "Common");
+        var hand = new[]
+        {
+            new CardSnapshot("DEFEND", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5),
+            new CardSnapshot("DEFEND", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5)
+        };
+
+        // Act 3 Boss, tiny 4 HP chip damage -> MUST NOT burn Speed Potion!
+        var chipBoss = new EnemyCombatSnapshot(0, "AEONGLASS", "永世沙漏", Hp: 200, MaxHp: 350, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(14, 1) });
+        var chipDef = CombatDamageCalculator.SimulateEndOfTurnDefense(10, new PlayerDefensePowers(), new[] { chipBoss });
+        var chipSnap = new CombatSnapshot(
+            "AEONGLASS_BOSS", 2, 48, 3, 3, 70, 90, 10, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { chipBoss },
+            Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss", Potions: new[] { speed });
+        Assert.False(PotionValueEvaluator.EvaluateAll(chipSnap, Array.Empty<TurnPlanOption>(), chipDef, 4.0)[0].ShouldUse);
+
+        // Same fight, heavy 12 HP hit -> MUST use Speed Potion!
+        var heavyBoss = chipBoss with { AttackHits = new[] { new AttackHitGroup(22, 1) } };
+        var heavyDef = CombatDamageCalculator.SimulateEndOfTurnDefense(10, new PlayerDefensePowers(), new[] { heavyBoss });
+        var heavySnap = chipSnap with { Enemies = new[] { heavyBoss } };
+        Assert.True(PotionValueEvaluator.EvaluateAll(heavySnap, Array.Empty<TurnPlanOption>(), heavyDef, 4.0)[0].ShouldUse);
+    }
 }
