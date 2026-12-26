@@ -376,14 +376,15 @@ public static class BenchmarkCombatDriver
                 List<Creature> hittable = cs.HittableEnemies.Where(e => e.IsAlive).ToList();
                 if (hittable.Count == 0) return null;
 
-                // For vulnerable potions, target highest-HP alive enemy that isn't already Vulnerable!
+                // For vulnerable potions, target highest-HP alive enemy without Artifact that isn't already Vulnerable!
                 if (potion.Id.Entry.Contains("VULNERABLE", StringComparison.OrdinalIgnoreCase) ||
                     potion.Id.Entry.Contains("FEAR", StringComparison.OrdinalIgnoreCase))
                 {
                     EnemyCombatSnapshot? unvulnTarget = snap.Enemies
-                        .Where(e => e.Hp > 0 && e.Vulnerable == 0)
+                        .Where(e => e.Hp > 0 && e.Artifact == 0 && e.Vulnerable == 0)
                         .OrderByDescending(e => e.Hp + e.Block)
                         .FirstOrDefault()
+                        ?? snap.Enemies.Where(e => e.Hp > 0 && e.Vulnerable == 0).OrderByDescending(e => e.Hp + e.Block).FirstOrDefault()
                         ?? snap.Enemies.Where(e => e.Hp > 0).OrderByDescending(e => e.Hp + e.Block).FirstOrDefault();
                     if (unvulnTarget != null && unvulnTarget.Index >= 0 && unvulnTarget.Index < cs.Enemies.Count)
                     {
@@ -392,13 +393,18 @@ public static class BenchmarkCombatDriver
                     }
                 }
 
-                // For debuff/weak/damage-reduction potions, target the highest attacking threat!
+                // For debuff/weak/damage-reduction potions, prefer highest attacking threat without Artifact!
                 bool isDefensiveDebuff = potion.Id.Entry.Contains("WEAK", StringComparison.OrdinalIgnoreCase) ||
                                          potion.Id.Entry.Contains("BEETLE", StringComparison.OrdinalIgnoreCase) ||
                                          potion.Id.Entry.Contains("SHACKL", StringComparison.OrdinalIgnoreCase);
                 if (isDefensiveDebuff)
                 {
                     EnemyCombatSnapshot? topThreat = snap.Enemies
+                        .Where(e => e.Hp > 0 && e.Artifact == 0)
+                        .OrderByDescending(e => e.TotalRawAttackDamage)
+                        .ThenByDescending(e => e.Hp)
+                        .FirstOrDefault()
+                        ?? snap.Enemies
                         .OrderByDescending(e => e.TotalRawAttackDamage)
                         .ThenByDescending(e => e.Hp)
                         .FirstOrDefault();

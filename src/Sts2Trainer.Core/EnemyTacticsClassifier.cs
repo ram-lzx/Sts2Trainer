@@ -26,7 +26,8 @@ public enum EnemyTraitFlags
     MultiPhaseAdaptable = 1 << 11, // ADAPTABLE (Test Subject #C177: fake death / phase transition)
     DeathExplosion = 1 << 12,      // STEAM_ERUPTION / EXPLOSIVE (on-death blast damage)
     EnemyIntangible = 1 << 13,     // INTANGIBLE (caps every incoming hit to 1)
-    CrabRage = 1 << 14             // CRAB_RAGE (King Crab: killing companion enrages +99 Block)
+    CrabRage = 1 << 14,            // CRAB_RAGE (King Crab: killing companion enrages +99 Block)
+    DazedOnHit = 1 << 15           // PERSONAL_HIVE (Entomancer: every hit taken shuffles Dazed into draw pile)
 }
 
 public sealed record EnemyTacticsProfile(
@@ -38,7 +39,8 @@ public sealed record EnemyTacticsProfile(
     int DeathExplosionDamage = 0,
     int PlowThreshold = 0,
     int ScalingIntensity = 0,
-    IReadOnlyList<string>? Alerts = null)
+    IReadOnlyList<string>? Alerts = null,
+    int PersonalHiveAmount = 0)
 {
     public IReadOnlyList<string> SafeAlerts => Alerts ?? Array.Empty<string>();
     public bool Has(EnemyTraitFlags flag) => (Traits & flag) != 0;
@@ -67,6 +69,7 @@ public static class EnemyTacticsClassifier
         int deathExplosionDmg = 0;
         int plowThreshold = 0;
         int scalingIntensity = 0;
+        int personalHiveAmt = 0;
         var alerts = new List<string>();
 
         foreach (PowerInfoSnapshot p in enemy.SafePowers)
@@ -210,6 +213,16 @@ public static class EnemyTacticsClassifier
                 alerts.Add($"{enemy.Name}蟹怒(队友死后暴怒+99甲，先压主怪或控击杀时机)");
                 continue;
             }
+
+            // 16. Personal Hive (Entomancer: every attack hit shuffles Dazed into player draw pile)
+            if (norm == "PERSONAL_HIVE" || norm.Contains("PERSONAL_HIVE"))
+            {
+                traits |= EnemyTraitFlags.DazedOnHit;
+                int hive = amt > 0 ? amt : 1;
+                personalHiveAmt = Math.Max(personalHiveAmt, hive);
+                alerts.Add($"{enemy.Name}个人蜂巢(每受1段攻击往抽牌堆塞{hive}张眩晕，避低伤多段)");
+                continue;
+            }
         }
 
         if (enemy.Id.Contains("TURRET_OPERATOR", StringComparison.OrdinalIgnoreCase))
@@ -228,7 +241,8 @@ public static class EnemyTacticsClassifier
             DeathExplosionDamage: deathExplosionDmg,
             PlowThreshold: plowThreshold,
             ScalingIntensity: scalingIntensity,
-            Alerts: alerts);
+            Alerts: alerts,
+            PersonalHiveAmount: personalHiveAmt);
     }
 
     /// <summary>

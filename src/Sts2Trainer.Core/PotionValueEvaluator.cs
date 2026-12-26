@@ -171,7 +171,7 @@ public static class PotionValueEvaluator
         {
             foreach (EnemyCombatSnapshot e in snap.Enemies)
             {
-                if (e.Hp <= 0 || CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison)) continue;
+                if (e.Hp <= 0 || CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison) || e.Artifact > 0) continue;
                 foreach (AttackHitGroup h in e.SafeHits)
                 {
                     if (h.Repeats > 0 && h.SingleDamage > 0)
@@ -186,7 +186,7 @@ public static class PotionValueEvaluator
             int bestSingleEnemyReduced = 0;
             foreach (EnemyCombatSnapshot e in snap.Enemies)
             {
-                if (e.Hp <= 0 || CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison)) continue;
+                if (e.Hp <= 0 || CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison) || e.Artifact > 0) continue;
                 int red = 0;
                 foreach (AttackHitGroup h in e.SafeHits)
                 {
@@ -210,13 +210,13 @@ public static class PotionValueEvaluator
 
         if (p.IsAoE)
         {
-            int totalRaw = snap.Enemies.Sum(e => e.Hp > 0 ? e.TotalRawAttackDamage : 0);
+            int totalRaw = snap.Enemies.Sum(e => e.Hp > 0 && e.Artifact == 0 ? e.TotalRawAttackDamage : 0);
             return Math.Min(bestHpLost, (int)Math.Floor(totalRaw * (pct / 100.0)));
         }
 
-        // Single-target damage reduction (e.g. Beetle Juice -30% on highest attacking enemy)
+        // Single-target damage reduction (e.g. Beetle Juice -30% on highest attacking enemy without Artifact)
         int maxEnemyRaw = snap.Enemies
-            .Where(e => e.Hp > 0 && !CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison))
+            .Where(e => e.Hp > 0 && e.Artifact == 0 && !CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison))
             .Select(e => e.TotalRawAttackDamage)
             .DefaultIfEmpty(0)
             .Max();
@@ -330,8 +330,17 @@ public static class PotionValueEvaluator
             int tempDexExtraBlk = isTempDex && affordableBlockPlays > 0
                 ? (int)Math.Floor(affordableBlockPlays * p.Dexterity * barkMult * (snap.PlayerPowers.Frail > 0 ? 0.75 : 1.0))
                 : 0;
+            bool hasUnshieldedAttackingEnemy = snap.Enemies.Any(e =>
+                e.Hp > 0 && !CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison) &&
+                e.TotalRawAttackDamage > 0 && e.Artifact == 0);
+            int badHandCards = snap.Hand.Count(c =>
+                c.Category is CardCategory.Status or CardCategory.Curse ||
+                c.Dynamics.HasFlag(CardDynamics.Unplayable) ||
+                !c.IsPlayable ||
+                (!c.CostsX && c.Cost > snap.Energy) ||
+                (bestHpLost >= 10 && c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)));
 
-            // Special Case 2: Lethal survival emergency (includes SHACKLING_POTION, BEETLE_JUICE, FORTIFIER, SPEED_POTION & SKILL_POTION!)
+            // Special Case 2: Lethal survival emergency (includes SHACKLING_POTION, BEETLE_JUICE, FORTIFIER, SPEED_POTION, GAMBLERS_BREW & SKILL_POTION!)
             if (bestHpLost >= snap.PlayerHp)
             {
                 bool canSave = p.GrantsIntangibleOrBuffer ||
@@ -341,7 +350,8 @@ public static class PotionValueEvaluator
                                (p.Heal * barkMult + snap.PlayerHp > bestHpLost) ||
                                (savedByStrDown > 0 && bestHpLost - savedByStrDown < snap.PlayerHp) ||
                                (savedByDmgRed > 0 && bestHpLost - savedByDmgRed < snap.PlayerHp) ||
-                               p.Weak > 0 ||
+                               (p.Weak > 0 && hasUnshieldedAttackingEnemy) ||
+                               (id.Contains("GAMBLERS_BREW") && badHandCards >= 1) ||
                                id.Contains("SKILL_POTION");
                 if (canSave)
                 {
@@ -351,6 +361,7 @@ public static class PotionValueEvaluator
                         : isFortifier && fortifierAddedBlk > 0 ? $"三倍护甲+{fortifierAddedBlk}甲"
                         : isTempDex && tempDexExtraBlk > 0 ? $"临时敏捷+{tempDexExtraBlk}甲"
                         : p.Block > 0 ? $"+{p.Block * barkMult}甲"
+                        : id.Contains("GAMBLERS_BREW") ? "赌徒特酿换牌找防"
                         : id.Contains("SKILL_POTION") ? "0费技能找保命牌"
                         : "保命";
                     results.Add(new PotionDecision(p, tier, 999.0, threshold, true,
@@ -476,9 +487,11 @@ public static class PotionValueEvaluator
                 }
             }
 
-            if (p.Weak > 0 && bestHpLost > 0)
+            if (p.Weak > 0 && bestHpLost > 0 && hasUnshieldedAttackingEnemy)
             {
-                int incoming = Math.Max(bestHpLost, baselineDefense.TotalIncomingRaw);
+                int incoming = snap.Enemies
+                    .Where(e => e.Hp > 0 && e.Artifact == 0 && !CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison))
+                    .Sum(e => e.TotalRawAttackDamage);
                 int saved = Math.Min(bestHpLost, (int)Math.Floor(incoming * 0.25)) + (estimatedRemainingTurns >= 3.0 ? 4 : 0);
                 double wkEv = saved + orniBonus;
                 if (wkEv > ev)
@@ -905,10 +918,10 @@ public static class PotionValueEvaluator
                 }
             }
 
-            // G) Vulnerable Potion / Fear Potion — reserve for Elites/Bosses or heavy damage turns
+            // G) Vulnerable Potion / Fear Potion — reserve for Elites/Bosses or heavy damage turns, skip Artifact!
             if (!alreadyFullLethal && p.Vulnerable > 0 &&
                 (snap.RoomTypeTag is "Boss" or "Elite" || netVulnerableHpLoss >= 10) &&
-                snap.Enemies.Any(e => e.Hp > 0 && e.Vulnerable == 0))
+                snap.Enemies.Any(e => e.Hp > 0 && e.Vulnerable == 0 && e.Artifact == 0))
             {
                 double vulnTurns = Math.Min(p.Vulnerable * barkMult, Math.Max(1.0, estimatedRemainingTurns));
                 double perTurnAmp = snap.RoomTypeTag == "Boss" ? 4.5 : (snap.RoomTypeTag == "Elite" ? 3.2 : 1.5);
@@ -1044,6 +1057,94 @@ public static class PotionValueEvaluator
                 }
             }
 
+            // K.1) Gambler's Brew — mulligan dead/status/unaffordable/basic-strike hand cards on heavy turns
+            if (!alreadyFullLethal && id.Contains("GAMBLERS_BREW") && badHandCards >= 2 &&
+                (bestHpLost >= 14 || (snap.RoomTypeTag is "Boss" or "Elite" && bestHpLost >= 8) || (beltFull && bestHpLost >= 6)))
+            {
+                double brewEv = Math.Min(Math.Max(bestHpLost, 14), badHandCards * 6.5) + (beltFull ? 6.0 : 0.0) + orniBonus;
+                if (brewEv > ev)
+                {
+                    ev = brewEv;
+                    reasonTag = $"换掉{badHandCards}张废牌重抽找解";
+                }
+            }
+
+            // K.2) Entropic Brew — fill all open slots (including the slot it vacates) in high-leverage fights
+            if (id.Contains("ENTROPIC_BREW"))
+            {
+                int openSlots = Math.Max(0, maxSlots - snap.SafePotions.Count) + 1;
+                if (openSlots >= 2 && (snap.RoomTypeTag is "Boss" or "Elite" || bestHpLost >= 15))
+                {
+                    double entEv = openSlots * 14.0 + orniBonus;
+                    if (entEv > ev)
+                    {
+                        ev = entEv;
+                        reasonTag = $"混沌填满{openSlots}格药水栏打开上限";
+                    }
+                }
+            }
+
+            // K.3) Snecko Oil — draw 5 & randomize costs when hand is bricked or high-cost deck faces Boss
+            if (!alreadyFullLethal && id.Contains("SNECKO_OIL"))
+            {
+                int playableNormal = snap.Hand.Count(c =>
+                    c.IsPlayable && c.Category is not (CardCategory.Status or CardCategory.Curse) &&
+                    (c.CostsX || c.Cost <= snap.Energy));
+                int highCostDeck = snap.Hand.Concat(snap.DrawPile).Concat(snap.DiscardPile)
+                    .Count(c => !c.CostsX && c.Cost >= 2);
+                if ((playableNormal <= 2 && bestHpLost >= 12) ||
+                    (snap.RoomTypeTag == "Boss" && snap.RoundNumber <= 2 && highCostDeck >= 4) ||
+                    (snap.RoomTypeTag == "Elite" && bestHpLost >= 14))
+                {
+                    double sneckoEv = 22.0 + (bestHpLost >= 15 ? 8.0 : 0.0) + orniBonus;
+                    if (sneckoEv > ev)
+                    {
+                        ev = sneckoEv;
+                        reasonTag = "异蛇之油抽5洗费打破卡手/降高费";
+                    }
+                }
+            }
+
+            // K.4) Radiant Tincture — immediate Energy + RadiancePower per-turn Energy
+            int effRadiance = p.Radiance > 0 ? p.Radiance : (id.Contains("RADIANT_TINCTURE") ? 3 : 0);
+            if (effRadiance > 0 && !alreadyFullLethal && snap.RoundNumber <= 3)
+            {
+                double radTurns = Math.Min(effRadiance, Math.Max(1.0, estimatedRemainingTurns - 1.0));
+                double radEv = (Math.Max(1, p.Energy) + radTurns) * barkMult * 5.2 + orniBonus;
+                if (radEv > ev)
+                {
+                    ev = radEv;
+                    reasonTag = $"立即+{Math.Max(1, p.Energy) * barkMult}费+后续{effRadiance}轮光辉产费";
+                }
+            }
+
+            // K.5) Stable Serum — retain hand for 2 turns when high-value cards are stranded by Energy
+            if (!alreadyFullLethal && id.Contains("STABLE_SERUM") && snap.RoomTypeTag is "Boss" or "Elite")
+            {
+                var highValHand = snap.Hand
+                    .Where(c => c.Category is not (CardCategory.Status or CardCategory.Curse) &&
+                                (c.Cost >= 2 || c.Category == CardCategory.Power || c.EffectiveBlock >= 10 || c.BaseDamage >= 12))
+                    .OrderBy(c => c.CostsX ? Math.Max(1, snap.Energy) : Math.Max(0, c.Cost))
+                    .ToList();
+                int budgetLeft = Math.Max(0, snap.Energy);
+                int strandedHighVal = 0;
+                foreach (CardSnapshot hc in highValHand)
+                {
+                    int cCost = hc.CostsX ? 1 : Math.Max(0, hc.Cost);
+                    if (cCost <= budgetLeft) budgetLeft -= cCost;
+                    else strandedHighVal++;
+                }
+                if (strandedHighVal >= 1 || (snap.Hand.Count >= 4 && snap.Energy == 0))
+                {
+                    double serumEv = (strandedHighVal >= 2 ? 19.0 : 14.0) + (snap.RoomTypeTag == "Boss" ? 4.0 : 0.0) + orniBonus;
+                    if (serumEv > ev)
+                    {
+                        ev = serumEv;
+                        reasonTag = $"保留{Math.Max(1, strandedHighVal)}张高价值滞留牌下轮打出";
+                    }
+                }
+            }
+
             // L) Act 3 Final Boss Anti-Hoarding Floor — STRICTLY non-reactive potions only!
             // NEVER dump SHACKLING_POTION / BEETLE_JUICE / FORTIFIER / BLOCK_POTION / GHOST_IN_A_JAR on Turn 1 when enemy deals 0!
             bool cannotUseNow = (isFortifier && snap.PlayerBlock <= 0) ||
@@ -1053,7 +1154,7 @@ public static class PotionValueEvaluator
                 p.Block > 0 || p.Weak > 0 || p.Heal > 0 || isFortifier ||
                 id.Contains("SHACKLING") || id.Contains("BEETLE_JUICE") || id.Contains("GHOST_IN_A_JAR") ||
                 id.Contains("BLOCK_POTION") || id.Contains("WEAK_POTION") || id.Contains("SPEED_POTION") ||
-                id.Contains("LUCKY_TONIC") || id.Contains("STABLE_SERUM") || id.Contains("FOUL_POTION");
+                id.Contains("LUCKY_TONIC") || id.Contains("FOUL_POTION");
             if (!alreadyFullLethal && !cannotUseNow && !isReactiveDefensive &&
                 snap.RoomTypeTag == "Boss" && snap.ActIndex >= 2 &&
                 snap.RoundNumber >= 2 && snap.RoundNumber <= 5 && ev <= orniBonus + 0.5)

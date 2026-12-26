@@ -49,6 +49,12 @@ public static partial class CardTextSemanticParser
     [GeneratedRegex(@"(?:失去|降低)\s*(\d+)\s*点?力量|loses?\s*(\d+)\s*strength", RegexOptions.IgnoreCase)]
     private static partial Regex StrengthDownAmountRegex();
 
+    [GeneratedRegex(@"(?:给予|施加)(?:所有敌人|全体敌人|目标|敌人)?\s*(\d+)?\s*层?易伤|apply\s*(\d+)?\s*vulnerable", RegexOptions.IgnoreCase)]
+    private static partial Regex ApplyVulnerableRegex();
+
+    [GeneratedRegex(@"(?:给予|施加)(?:所有敌人|全体敌人|目标|敌人)?\s*(\d+)?\s*层?虚弱|apply\s*(\d+)?\s*weak", RegexOptions.IgnoreCase)]
+    private static partial Regex ApplyWeakRegex();
+
     [GeneratedRegex(@"(?:抽|抽取)\s*(\d+)\s*张|draw\s*(\d+)\s*card", RegexOptions.IgnoreCase)]
     private static partial Regex DrawAmountRegex();
 
@@ -151,12 +157,17 @@ public static partial class CardTextSemanticParser
         }
 
         // Strength down (e.g., Piercing Wail / Malaise / Disarm)
-        int strDown = ExtractNum(StrengthDownAmountRegex().Match(text));
+        // Exclude self-targeted temporary Strength buffs ("获得...力量。回合结束时失去...力量")
+        bool isSelfTempStrength =
+            (text.Contains("获得") && text.Contains("力量") && text.Contains("回合结束时") && text.Contains("失去")) ||
+            (lower.Contains("gain") && lower.Contains("strength") && lower.Contains("end of your turn") && lower.Contains("lose"));
+        int strDown = isSelfTempStrength ? 0 : ExtractNum(StrengthDownAmountRegex().Match(text));
         if (strDown > 0)
         {
             roles |= CardRoles.StrengthDown;
         }
-        else if ((text.Contains("失去") && text.Contains("力量")) || (lower.Contains("lose") && lower.Contains("strength")))
+        else if (!isSelfTempStrength &&
+                 ((text.Contains("失去") && text.Contains("力量")) || (lower.Contains("lose") && lower.Contains("strength"))))
         {
             roles |= CardRoles.StrengthDown;
             strDown = 2;
@@ -177,19 +188,22 @@ public static partial class CardTextSemanticParser
             draw = 2;
         }
 
-        // Vulnerable / Weak / Other debuffs
+        // Vulnerable / Weak / Other debuffs — require explicit application verb so conditional checks
+        // (e.g. Dismantle "如果敌人拥有易伤" / Bully / Colossus) NEVER false-positive!
         int vuln = 0;
-        if (text.Contains("易伤") || lower.Contains("vulnerable"))
+        Match vulnMatch = ApplyVulnerableRegex().Match(text);
+        if (vulnMatch.Success)
         {
             roles |= CardRoles.Vulnerable;
-            vuln = 1;
+            vuln = Math.Max(1, ExtractNum(vulnMatch));
         }
 
         int weak = 0;
-        if (text.Contains("虚弱") || lower.Contains("weak"))
+        Match weakMatch = ApplyWeakRegex().Match(text);
+        if (weakMatch.Success)
         {
             roles |= CardRoles.Weak;
-            weak = 1;
+            weak = Math.Max(1, ExtractNum(weakMatch));
         }
 
         if (text.Contains("中毒") || text.Contains("厄运") || text.Contains("瓦解") || lower.Contains("poison") || lower.Contains("doom") || lower.Contains("disintegrat"))
@@ -270,7 +284,7 @@ public static partial class CardTextSemanticParser
             roles |= CardRoles.OstyOrSummon;
         }
 
-        if (text.Contains("格挡") || lower.Contains("block"))
+        if (BlockAmountRegex().IsMatch(text) || text.Contains("获得格挡") || lower.Contains("gain block"))
         {
             roles |= CardRoles.Block;
         }

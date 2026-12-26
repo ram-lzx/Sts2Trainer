@@ -64,7 +64,16 @@ public sealed record PlayerDefensePowers(
     bool RetainsBlock = false,
     int FreeAttackStacks = 0,
     int FreeCardStacks = 0,
-    bool NoDraw = false);
+    bool NoDraw = false,
+    int SurroundedFacing = 0,
+    int CardPlayLimitRemaining = -1,
+    bool SmoggyActive = false,
+    bool PaelsLegionReady = false,
+    bool HasColossus = false,
+    double VulnerableDamageMult = 1.5,
+    double EnemyWeakDamageMult = 0.75,
+    int EchoFormRemaining = 0,
+    int FlameBarrier = 0);
 
 public sealed record AttackHitGroup(int SingleDamage, int Repeats)
 {
@@ -118,7 +127,10 @@ public sealed record EnemyCombatSnapshot(
     string IntentSummary = "",
     IReadOnlyList<string>? RecentIntentHistory = null,
     int HardToKillCap = -1,
-    bool IsMinion = false)
+    bool IsMinion = false,
+    int Artifact = 0,
+    int BackAttackSide = 0,
+    bool HasDebilitate = false)
 {
     public IReadOnlyList<AttackHitGroup> SafeHits => AttackHits ?? Array.Empty<AttackHitGroup>();
     public IReadOnlyList<PowerInfoSnapshot> SafePowers => AllPowers ?? Array.Empty<PowerInfoSnapshot>();
@@ -221,7 +233,17 @@ public sealed record CardSnapshot(
     bool RequiresMelody = false,
     bool RequiresOrbs = false,
     bool RequiresStarsOnly = false,
-    bool IsBound = false)
+    bool IsBound = false,
+    int GalvanizedDamage = 0,
+    bool DamageEqualsCurrentBlock = false,
+    bool CostReducedPerAttackPlayed = false,
+    bool HitsEqualRemainingHand = false,
+    bool GrantsColossus = false,
+    int GainsFlameBarrier = 0,
+    int ExtraReplayCount = 0,
+    int GeneratesShivs = 0,
+    int UpgradeDrawDelta = 0,
+    int UpgradePowerDelta = 0)
 {
     public bool LeavesCycleAfterFirstPlay =>
         Category == CardCategory.Power || Dynamics.HasFlag(CardDynamics.Exhaust);
@@ -279,7 +301,8 @@ public sealed record PotionSnapshot(
     int Ritual = 0,
     int Clarity = 0,
     int Buffer = 0,
-    int BlockNextTurn = 0);
+    int BlockNextTurn = 0,
+    int Radiance = 0);
 
 public sealed record CombatSnapshot(
     string EncounterId,

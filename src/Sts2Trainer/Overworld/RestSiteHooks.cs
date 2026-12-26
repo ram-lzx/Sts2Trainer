@@ -96,7 +96,7 @@ public static class RestSiteHooks
 
         List<CardSnapshot> upgradable = player.Deck.Cards
             .Where(c => c.IsUpgradable)
-            .Select(c => StateReader.ToCardSnapshot(c))
+            .Select(c => StateReader.ToCardSnapshot(c, computeUpgradeDelta: true))
             .ToList();
 
         _lastOptions = options;

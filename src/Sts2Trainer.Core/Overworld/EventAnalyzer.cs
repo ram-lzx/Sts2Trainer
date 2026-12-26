@@ -16,7 +16,9 @@ public sealed record EventOptionSnapshot(
     string? RelicTitle = null,
     string? LostRelicId = null,
     string? LostRelicTitle = null,
-    string? LostRelicDescription = null);
+    string? LostRelicDescription = null,
+    string? LostPotionId = null,
+    string? LostPotionTitle = null);
 
 public sealed record EventOptionEvaluation(
     int Rank,
@@ -49,7 +51,7 @@ public static partial class EventAnalyzer
     [GeneratedRegex(@"(?:获得|得到)\s*(\d+)\s*金币|gain\s*(\d+)\s*gold", RegexOptions.IgnoreCase)]
     private static partial Regex GoldGainRegex();
 
-    [GeneratedRegex(@"(?:失去|花费)\s*(\d+)\s*金币|lose\s*(\d+)\s*gold", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?:失去|花费|给予|给他|支付)\s*(\d+)\s*金币|(?:lose|spend|give|pay)\s*(\d+)\s*gold", RegexOptions.IgnoreCase)]
     private static partial Regex GoldCostRegex();
 
     [GeneratedRegex(@"(?:失去|受到)\s*(\d+)\s*%\s*(?:的)?(?:最大)?生命|lose\s*(\d+)\s*%\s*(?:of\s+your\s+)?(?:max\s+)?hp", RegexOptions.IgnoreCase)]
@@ -202,6 +204,24 @@ public static partial class EventAnalyzer
                     negatives.Add((Math.Abs(delta), $"遗物与当前牌组不契合(评分{relicScore})"));
                 }
             }
+            else if (!string.IsNullOrWhiteSpace(opt.LostRelicId))
+            {
+                string lostName = !string.IsNullOrWhiteSpace(opt.LostRelicTitle) ? opt.LostRelicTitle! : opt.LostRelicId!;
+                int loseScore = RelicEvaluator.ScoreRelic(
+                    opt.LostRelicId!, lostName, opt.LostRelicDescription ?? string.Empty,
+                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal);
+                int net = 72 - loseScore;
+                score = 50.0 + net * 0.90;
+                evaluatedExplicitRelic = true;
+                if (net >= 0)
+                {
+                    positives.Add((Math.Max(5.0, net), $"交出低分遗物【{lostName}({loseScore})】换新遗物(净+{net})"));
+                }
+                else
+                {
+                    negatives.Add((Math.Abs(net), $"需交出高分遗物【{lostName}({loseScore})】(净亏{net})"));
+                }
+            }
 
             // 1. Positive rewards
             if (full.Contains("移除") || lower.Contains("remove a card") || lower.Contains("remove "))
@@ -315,6 +335,21 @@ public static partial class EventAnalyzer
                 double penalty = Math.Min(12.0, spent / 20.0);
                 score -= penalty;
                 negatives.Add((penalty, $"花费 {spent} 金币"));
+            }
+
+            if (!string.IsNullOrWhiteSpace(opt.LostPotionId))
+            {
+                var lostTier = PotionValueEvaluator.ClassifyTier(
+                    new PotionSnapshot(opt.LostPotionId!, opt.LostPotionTitle ?? opt.LostPotionId!, "", true, false));
+                double potPen = lostTier switch
+                {
+                    PotionTier.S => 11.0,
+                    PotionTier.A => 7.0,
+                    PotionTier.B => 4.0,
+                    _ => 2.0
+                };
+                score -= potPen;
+                negatives.Add((potPen, $"交出【{opt.LostPotionTitle ?? opt.LostPotionId}】({lostTier}级药水)"));
             }
 
             if (full.Contains("离开") || full.Contains("无视") || lower.Contains("leave") || lower.Contains("ignore"))

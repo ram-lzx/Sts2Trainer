@@ -61,7 +61,10 @@ public static class CombatDamageCalculator
         int extraExplosionDamage = 0,
         int wuppyHp = 0,
         int endOfTurnBlockableHandDamage = 0,
-        int endOfTurnUnblockableHandHpLoss = 0)
+        int endOfTurnUnblockableHandHpLoss = 0,
+        int? effectiveFacingOverride = null,
+        IReadOnlySet<int>? newlyVulnerableEnemyIndices = null,
+        bool addedColossus = false)
     {
         return SimulateEndOfTurnDefenseDetailed(
             currentBlock,
@@ -78,7 +81,10 @@ public static class CombatDamageCalculator
             extraExplosionDamage,
             wuppyHp,
             endOfTurnBlockableHandDamage,
-            endOfTurnUnblockableHandHpLoss).Outcome;
+            endOfTurnUnblockableHandHpLoss,
+            effectiveFacingOverride,
+            newlyVulnerableEnemyIndices,
+            addedColossus).Outcome;
     }
 
     public static DetailedDefenseOutcome SimulateEndOfTurnDefenseDetailed(
@@ -96,7 +102,10 @@ public static class CombatDamageCalculator
         int extraExplosionDamage = 0,
         int wuppyHp = 0,
         int endOfTurnBlockableHandDamage = 0,
-        int endOfTurnUnblockableHandHpLoss = 0)
+        int endOfTurnUnblockableHandHpLoss = 0,
+        int? effectiveFacingOverride = null,
+        IReadOnlySet<int>? newlyVulnerableEnemyIndices = null,
+        bool addedColossus = false)
     {
         int platingBonus = Math.Max(0, playerPowers.Plating + addedPlating);
         int frostBonus = Math.Max(0, playerPowers.FrostOrbBlock);
@@ -114,26 +123,26 @@ public static class CombatDamageCalculator
         var fullBlockedEnemies = new HashSet<int>();
         var unblockedHitsByEnemy = new Dictionary<int, int>();
 
-        // 1. DisintegrationPower triggers at player turn end (blockable, after Plating/Frost).
+        // 1. DisintegrationPower triggers at player turn end (unpowered, blockable, after Plating/Frost; Osty does NOT absorb).
         int disintegration = Math.Max(0, playerPowers.Disintegration);
         if (disintegration > 0)
         {
             ApplySingleHitToPlayer(
-                disintegration, intangible,
+                disintegration, intangible, isPoweredAttack: false,
                 ref remainingBlock, ref remainingOstyHp, ref ostyAbsorbed,
                 ref remainingBuffer, ref hpLost, ref buffersUsed,
                 out _);
         }
 
         // 1.5 End-of-turn Status/Curse cards still in hand:
-        // - Blockable damage (Toxic 5, Burn 2/4, Infection 3, Wither 3, Decay 2) hits Block -> Osty -> Buffer -> HP
+        // - Blockable damage (Toxic 5, Burn 2/4, Infection 3, Wither 3, Decay 2) hits Block -> Buffer -> HP (unpowered, no Osty)
         // - Unblockable HP loss (Beckon 6, Bad Luck 13, Regret N) bypasses Block directly to HP!
         int handBlockable = Math.Max(0, endOfTurnBlockableHandDamage);
         int handUnblockable = Math.Max(0, endOfTurnUnblockableHandHpLoss);
         if (handBlockable > 0)
         {
             ApplySingleHitToPlayer(
-                handBlockable, intangible,
+                handBlockable, intangible, isPoweredAttack: false,
                 ref remainingBlock, ref remainingOstyHp, ref ostyAbsorbed,
                 ref remainingBuffer, ref hpLost, ref buffersUsed,
                 out _);
@@ -144,12 +153,12 @@ public static class CombatDamageCalculator
         }
         int totalHandPenalty = handBlockable + handUnblockable;
 
-        // 2. Death explosion damage (e.g., Steam Eruption / Explosive killed this turn).
+        // 2. Death explosion damage (e.g., Steam Eruption / Explosive killed this turn; unpowered, no Osty).
         int explosionDmg = Math.Max(0, extraExplosionDamage);
         if (explosionDmg > 0)
         {
             ApplySingleHitToPlayer(
-                explosionDmg, intangible,
+                explosionDmg, intangible, isPoweredAttack: false,
                 ref remainingBlock, ref remainingOstyHp, ref ostyAbsorbed,
                 ref remainingBuffer, ref hpLost, ref buffersUsed,
                 out _);
@@ -187,6 +196,22 @@ public static class CombatDamageCalculator
             bool hadWeak = enemy.Weak > 0;
             bool nowWeak = hadWeak || (addedEnemyWeak != null && addedEnemyWeak.TryGetValue(enemy.Index, out int wk) && wk > 0);
 
+            double baseWeakMult = playerPowers.EnemyWeakDamageMult > 0 ? playerPowers.EnemyWeakDamageMult : 0.75;
+            double effWeakMult = enemy.HasDebilitate ? Math.Max(0.1, baseWeakMult - (1.0 - baseWeakMult)) : baseWeakMult;
+
+            int initFacing = playerPowers.SurroundedFacing;
+            int effFacing = effectiveFacingOverride ?? initFacing;
+            bool wasBackAttack = initFacing != 0 && enemy.BackAttackSide != 0 && enemy.BackAttackSide == -initFacing;
+            bool isBackAttack = effFacing != 0 && enemy.BackAttackSide != 0 && enemy.BackAttackSide == -effFacing;
+
+            bool hadVuln = enemy.Vulnerable > 0;
+            bool nowVuln = hadVuln || (newlyVulnerableEnemyIndices != null && newlyVulnerableEnemyIndices.Contains(enemy.Index));
+            bool hadColossusOnEnemy = playerPowers.HasColossus && hadVuln;
+            bool nowColossusOnEnemy = (playerPowers.HasColossus || addedColossus) && nowVuln;
+
+            double initMult = (hadWeak ? effWeakMult : 1.0) * (wasBackAttack ? 1.5 : 1.0) * (hadColossusOnEnemy ? 0.5 : 1.0);
+            double finalMult = (nowWeak ? effWeakMult : 1.0) * (isBackAttack ? 1.5 : 1.0) * (nowColossusOnEnemy ? 0.5 : 1.0);
+
             bool enemyAttacked = false;
             bool anyUnblockedOnThisEnemy = false;
             int unblockedHitsCount = 0;
@@ -200,40 +225,29 @@ public static class CombatDamageCalculator
 
                 enemyAttacked = true;
                 int perHit = hitGroup.SingleDamage;
-                if (netStrDelta != 0)
+                if (netStrDelta != 0 || Math.Abs(finalMult - initMult) > 0.001)
                 {
-                    if (hadWeak)
-                    {
-                        int approxBase = (int)Math.Ceiling(perHit / 0.75);
-                        perHit = Math.Max(0, (int)Math.Floor(Math.Max(0, approxBase + netStrDelta) * 0.75));
-                    }
-                    else
-                    {
-                        perHit = Math.Max(0, perHit + netStrDelta);
-                    }
-                }
-
-                if (!hadWeak && nowWeak)
-                {
-                    perHit = (int)Math.Floor(perHit * 0.75);
+                    double approxBase = initMult > 0.01 ? Math.Ceiling(perHit / initMult) : perHit;
+                    perHit = Math.Max(0, (int)Math.Floor(Math.Max(0.0, approxBase + netStrDelta) * finalMult));
                 }
 
                 totalEnemyRaw += perHit * hitGroup.Repeats;
                 for (int r = 0; r < hitGroup.Repeats; r++)
                 {
-                    // WuppysLoyaltyPower.ModifyPreBlockDamageTarget redirects powered enemy attacks
-                    // to Wuppy BEFORE player Block!
+                    // WuppysLoyaltyPower / CreatureCmd.GetDamageResults redirects powered enemy attacks
+                    // to Wuppy BEFORE player Block; overkill spills through to player Block -> Osty -> Buffer -> HP!
+                    int hitToPlayer = perHit;
                     if (remainingWuppyHp > 0)
                     {
                         int absorbedByWuppy = Math.Min(remainingWuppyHp, perHit);
                         remainingWuppyHp -= absorbedByWuppy;
                         wuppyAbsorbed += absorbedByWuppy;
-                        // Wuppy takes the entire redirected hit (overkill does not spill to player)
-                        continue;
+                        hitToPlayer = perHit - absorbedByWuppy;
+                        if (hitToPlayer <= 0) continue;
                     }
 
                     ApplySingleHitToPlayer(
-                        perHit, intangible,
+                        hitToPlayer, intangible, isPoweredAttack: true,
                         ref remainingBlock, ref remainingOstyHp, ref ostyAbsorbed,
                         ref remainingBuffer, ref hpLost, ref buffersUsed,
                         out bool piercedBlock);
@@ -279,6 +293,7 @@ public static class CombatDamageCalculator
     private static void ApplySingleHitToPlayer(
         int hitDamage,
         bool intangible,
+        bool isPoweredAttack,
         ref int remainingBlock,
         ref int remainingOstyHp,
         ref int ostyAbsorbed,
@@ -304,8 +319,8 @@ public static class CombatDamageCalculator
         remainingBlock = 0;
         piercedBlock = unblocked > 0;
 
-        // Necrobinder's Osty absorbs unblocked damage before Player HP / Buffer!
-        if (unblocked > 0 && remainingOstyHp > 0)
+        // Necrobinder's Osty (DieForYouPower.ModifyUnblockedDamageTarget) ONLY absorbs powered enemy attacks!
+        if (isPoweredAttack && unblocked > 0 && remainingOstyHp > 0)
         {
             int absorbed = Math.Min(remainingOstyHp, unblocked);
             remainingOstyHp -= absorbed;
@@ -386,7 +401,8 @@ public static class CombatDamageCalculator
         out int totalThornsHitsTriggered,
         double damageMultiplier = 1.0,
         double baseDamagePreScale = 1.0,
-        int enemyHardToKillCap = -1)
+        int enemyHardToKillCap = -1,
+        double vulnerableMultiplier = 1.5)
     {
         totalThornsHitsTriggered = 0;
         if (enemyHp <= 0 || hits <= 0)
@@ -402,13 +418,13 @@ public static class CombatDamageCalculator
 
         if (addedPlayerStrength != 0)
         {
-            double mult = (enemyWasAlreadyVulnerable ? 1.5 : 1.0) * (playerIsWeak ? 0.75 : 1.0);
+            double mult = (enemyWasAlreadyVulnerable ? vulnerableMultiplier : 1.0) * (playerIsWeak ? 0.75 : 1.0);
             perHit = Math.Max(0, perHit + (int)Math.Floor(addedPlayerStrength * mult));
         }
 
         if (!enemyWasAlreadyVulnerable && enemyIsNowVulnerable)
         {
-            perHit = (int)Math.Floor(perHit * 1.5);
+            perHit = (int)Math.Floor(perHit * vulnerableMultiplier);
         }
 
         if (Math.Abs(damageMultiplier - 1.0) > 0.001)

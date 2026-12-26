@@ -63,7 +63,7 @@ public static class StateReader
         _ => CardCategory.Other
     };
 
-    public static CardSnapshot ToCardSnapshot(CardModel card, CombatState? combatState = null, Player? player = null, bool inHand = false)
+    public static CardSnapshot ToCardSnapshot(CardModel card, CombatState? combatState = null, Player? player = null, bool inHand = false, bool computeUpgradeDelta = false)
     {
         int cost = 0;
         int baseCost = -1;
@@ -159,6 +159,10 @@ public static class StateReader
         int enemyStrengthGain = 0;
         int calcBaseFallback = 0;
         int calcExtraFallback = 0;
+        int generatesShivs = 0;
+        bool isShivGenerator = cardIdUpper is "BLADE_DANCE" or "CLOAK_AND_DAGGER" or "INFINITE_BLADES" ||
+                               cleanDesc.Contains("小刀") ||
+                               cleanDesc.Contains("Shiv", StringComparison.OrdinalIgnoreCase);
 
         try
         {
@@ -248,11 +252,22 @@ public static class StateReader
                         break;
 
                     case CardsVar:
-                        // CardsVar on Powers (e.g. VICIOUS) or condition counters (e.g. PACTS_END) is NOT immediate draw!
-                        if (val > 0 && card.Type != CardType.Power && cardIdUpper != "PACTS_END")
+                        // CardsVar on Powers (e.g. VICIOUS), condition counters (PACTS_END), or Shiv generators (BLADE_DANCE) is NOT draw!
+                        if (val > 0 && card.Type != CardType.Power)
                         {
-                            roles |= CardRoles.Draw;
-                            drawAmount = Math.Max(drawAmount, val);
+                            if (isShivGenerator)
+                            {
+                                generatesShivs = Math.Max(generatesShivs, val);
+                                roles |= CardRoles.FrontloadDamage;
+                            }
+                            else if (cardIdUpper != "PACTS_END" &&
+                                     !cleanDesc.Contains("加入手牌") &&
+                                     !cleanDesc.Contains("into your hand", StringComparison.OrdinalIgnoreCase) &&
+                                     (cleanDesc.Contains("抽") || cleanDesc.Contains("draw", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                roles |= CardRoles.Draw;
+                                drawAmount = Math.Max(drawAmount, val);
+                            }
                         }
                         break;
 
@@ -528,11 +543,13 @@ public static class StateReader
             selfHpLoss = 0;
         }
 
-        // Compute engine-accurate upgrade deltas for unupgraded hand cards (supports Armaments / Armaments+ sequencing!)
+        // Compute engine-accurate upgrade deltas for hand cards (Armaments) AND campfire/upgrade screens!
         int upgradeDmgDelta = 0;
         int upgradeBlkDelta = 0;
         int upgradeCostDelta = 0;
-        if (inHand && !card.IsUpgraded && card.IsUpgradable)
+        int upgradeDrawDelta = 0;
+        int upgradePowerDelta = 0;
+        if ((inHand || computeUpgradeDelta) && !card.IsUpgraded && card.IsUpgradable)
         {
             try
             {
@@ -546,15 +563,37 @@ public static class StateReader
 
                 int upDmg = 0;
                 int upBlk = 0;
+                int upDraw = 0;
+                int origMaxPower = 0;
+                int upMaxPower = 0;
+                foreach (DynamicVar dv in card.DynamicVars.Values)
+                {
+                    Type dvType = dv.GetType();
+                    if (dvType.IsGenericType && dvType.GetGenericTypeDefinition() == typeof(PowerVar<>))
+                    {
+                        origMaxPower = Math.Max(origMaxPower, (int)Math.Floor(dv.BaseValue));
+                    }
+                }
                 foreach (DynamicVar dv in clone.DynamicVars.Values)
                 {
                     int v = (int)Math.Floor(dv.BaseValue);
                     if (dv is DamageVar or CalculatedDamageVar or OstyDamageVar) upDmg = Math.Max(upDmg, v);
                     else if (dv is BlockVar or CalculatedBlockVar) upBlk = Math.Max(upBlk, v);
+                    else if (dv is CardsVar) upDraw = Math.Max(upDraw, v);
+                    else
+                    {
+                        Type dvType = dv.GetType();
+                        if (dvType.IsGenericType && dvType.GetGenericTypeDefinition() == typeof(PowerVar<>))
+                        {
+                            upMaxPower = Math.Max(upMaxPower, v);
+                        }
+                    }
                 }
 
                 if (baseDamage > 0 && upDmg > baseDamage) upgradeDmgDelta = upDmg - baseDamage;
                 if (baseBlock > 0 && upBlk > baseBlock) upgradeBlkDelta = upBlk - baseBlock;
+                if (drawAmount > 0 && !isShivGenerator && upDraw > drawAmount) upgradeDrawDelta = upDraw - drawAmount;
+                if (upMaxPower > origMaxPower) upgradePowerDelta = upMaxPower - origMaxPower;
             }
             catch { }
         }
@@ -635,11 +674,32 @@ public static class StateReader
         bool requiresOrbs = false;
         bool requiresStarsOnly = false;
         bool isBound = false;
+        int galvanizedDamage = 0;
+        int extraReplayCount = 0;
         try
         {
             isBound = card.Affliction is MegaCrit.Sts2.Core.Models.Afflictions.Bound;
+            if (card.Affliction is MegaCrit.Sts2.Core.Models.Afflictions.Galvanized galv)
+            {
+                galvanizedDamage = Math.Max(0, galv.Amount);
+            }
         }
         catch { }
+        try
+        {
+            extraReplayCount = Math.Max(0, card.GetEnchantedReplayCount());
+        }
+        catch { }
+        bool damageEqualsCurrentBlock = cardIdUpper == "BODY_SLAM";
+        bool costReducedPerAttackPlayed = cardIdUpper == "STOMP";
+        bool hitsEqualRemainingHand = cardIdUpper == "FIEND_FIRE";
+        bool grantsColossus = cardIdUpper == "COLOSSUS";
+        int gainsFlameBarrier = 0;
+        if (cardIdUpper == "FLAME_BARRIER")
+        {
+            try { gainsFlameBarrier = card.DynamicVars["DamageBack"].IntValue; }
+            catch { gainsFlameBarrier = card.IsUpgraded ? 6 : 4; }
+        }
         try
         {
             Player? effPlayer = player;
@@ -750,7 +810,17 @@ public static class StateReader
             RequiresMelody: requiresMelody,
             RequiresOrbs: requiresOrbs,
             RequiresStarsOnly: requiresStarsOnly,
-            IsBound: isBound);
+            IsBound: isBound,
+            GalvanizedDamage: galvanizedDamage,
+            DamageEqualsCurrentBlock: damageEqualsCurrentBlock,
+            CostReducedPerAttackPlayed: costReducedPerAttackPlayed,
+            HitsEqualRemainingHand: hitsEqualRemainingHand,
+            GrantsColossus: grantsColossus,
+            GainsFlameBarrier: gainsFlameBarrier,
+            ExtraReplayCount: extraReplayCount,
+            GeneratesShivs: generatesShivs,
+            UpgradeDrawDelta: upgradeDrawDelta,
+            UpgradePowerDelta: upgradePowerDelta);
     }
 
     private static void ExtractStatusCurseEndOfTurnMechanics(
@@ -937,7 +1007,7 @@ public static class StateReader
         if (player == null || pcs == null) return null;
 
         Creature playerCreature = player.Creature;
-        PlayerDefensePowers playerPowers = ReadPlayerPowers(playerCreature, pcs);
+        PlayerDefensePowers playerPowers = ReadPlayerPowers(playerCreature, pcs, combatState);
         IReadOnlyList<Creature> allyTargets = combatState.Allies;
 
         var aliveRaw = new List<(int OrigIdx, Creature Creature, string BaseName, float ScreenX)>();
@@ -1051,7 +1121,10 @@ public static class StateReader
                 IntentSummary: intentSummary,
                 RecentIntentHistory: hist,
                 HardToKillCap: hardToKillCap,
-                IsMinion: enemy.HasPower<MinionPower>()));
+                IsMinion: enemy.HasPower<MinionPower>(),
+                Artifact: SafePowerAmount<ArtifactPower>(enemy),
+                BackAttackSide: enemy.HasPower<BackAttackLeftPower>() ? -1 : (enemy.HasPower<BackAttackRightPower>() ? 1 : 0),
+                HasDebilitate: enemy.HasPower<DebilitatePower>()));
         }
 
         RunState? rs = combatState.RunState as RunState;
@@ -1397,7 +1470,7 @@ public static class StateReader
 
         int dmg = 0, blk = 0, heal = 0, draw = 0, energy = 0, str = 0, dex = 0, vuln = 0, weak = 0;
         int strDown = 0, dmgRedPct = 0, thorns = 0;
-        int plating = 0, regen = 0, ritual = 0, clarity = 0, buffer = 0, blockNextTurn = 0;
+        int plating = 0, regen = 0, ritual = 0, clarity = 0, buffer = 0, blockNextTurn = 0, radiance = 0;
         bool isAoE = p.TargetType == TargetType.AllEnemies || desc.Contains("所有敌人") || desc.ToLowerInvariant().Contains("all enemies");
         bool intangOrBuf = desc.Contains("无实体") || desc.Contains("缓冲") || desc.ToLowerInvariant().Contains("intangible") || desc.ToLowerInvariant().Contains("buffer");
         // Fix FLEX_POTION polarity bug: Self-targeted temporary buff potions say "回合结束时失去5点力量",
@@ -1428,6 +1501,7 @@ public static class StateReader
                     case PowerVar<WeakPower>: weak = Math.Max(weak, v); break;
                     case PowerVar<ThornsPower>: thorns = Math.Max(thorns, v); break;
                     case PowerVar<PlatingPower>: plating = Math.Max(plating, v); break;
+                    case PowerVar<RadiancePower>: radiance = Math.Max(radiance, v); break;
                     case PowerVar<BufferPower>:
                         buffer = Math.Max(buffer, v);
                         intangOrBuf = true;
@@ -1455,6 +1529,10 @@ public static class StateReader
                         else if (string.Equals(dv.Name, "ClarityPower", StringComparison.OrdinalIgnoreCase) && v > 0)
                         {
                             clarity = Math.Max(clarity, v);
+                        }
+                        else if (string.Equals(dv.Name, "RadiancePower", StringComparison.OrdinalIgnoreCase) && v > 0)
+                        {
+                            radiance = Math.Max(radiance, v);
                         }
                         else if (string.Equals(dv.Name, "BufferPower", StringComparison.OrdinalIgnoreCase) && v > 0)
                         {
@@ -1512,6 +1590,10 @@ public static class StateReader
         {
             blockNextTurn = blk > 0 ? blk : 10;
         }
+        if (radiance == 0 && idUpper.Contains("RADIANT_TINCTURE"))
+        {
+            radiance = 3;
+        }
 
         bool activeUsable = p.Usage is PotionUsage.CombatOnly or PotionUsage.AnyTime;
         bool isAuto = p.Usage == PotionUsage.Automatic;
@@ -1542,10 +1624,11 @@ public static class StateReader
             Ritual: ritual,
             Clarity: clarity,
             Buffer: buffer,
-            BlockNextTurn: blockNextTurn);
+            BlockNextTurn: blockNextTurn,
+            Radiance: radiance);
     }
 
-    private static PlayerDefensePowers ReadPlayerPowers(Creature c, PlayerCombatState pcs)
+    private static PlayerDefensePowers ReadPlayerPowers(Creature c, PlayerCombatState pcs, CombatState combatState)
     {
         int frostBlock = 0;
         try
@@ -1574,6 +1657,66 @@ public static class StateReader
         }
         catch { }
 
+        bool hasFiddle = false;
+        bool paelsLegionReady = false;
+        bool hasPaperPhrog = false;
+        bool hasPaperKrane = false;
+        try
+        {
+            if (c.Player != null)
+            {
+                hasFiddle = c.Player.Relics.Any(r => r is MegaCrit.Sts2.Core.Models.Relics.Fiddle);
+                paelsLegionReady = c.Player.Relics.OfType<MegaCrit.Sts2.Core.Models.Relics.PaelsLegion>()
+                    .Any(r => !r.IsCanonical && r.DisplayAmount <= 0);
+                hasPaperPhrog = c.Player.Relics.Any(r => r is MegaCrit.Sts2.Core.Models.Relics.PaperPhrog);
+                hasPaperKrane = c.Player.Relics.Any(r => r is MegaCrit.Sts2.Core.Models.Relics.PaperKrane);
+            }
+        }
+        catch { }
+
+        int surroundedFacing = 0;
+        try
+        {
+            if (c.GetPower<SurroundedPower>() is SurroundedPower sur)
+            {
+                surroundedFacing = sur.Facing == SurroundedPower.Direction.Left ? -1 : 1;
+            }
+        }
+        catch { }
+
+        int cardPlayLimitRemaining = -1;
+        try
+        {
+            if (c.GetPower<SlothPower>() is SlothPower sloth)
+            {
+                int rem = Math.Max(0, sloth.Amount - sloth.DisplayAmount);
+                cardPlayLimitRemaining = cardPlayLimitRemaining < 0 ? rem : Math.Min(cardPlayLimitRemaining, rem);
+            }
+            if (c.HasPower<RingingPower>())
+            {
+                int played = CombatManager.Instance.History.CardPlaysStarted
+                    .Count(e => e.Actor == c && e.HappenedThisTurn(combatState));
+                int rem = Math.Max(0, 1 - played);
+                cardPlayLimitRemaining = cardPlayLimitRemaining < 0 ? rem : Math.Min(cardPlayLimitRemaining, rem);
+            }
+        }
+        catch { }
+
+        int echoFormRemaining = 0;
+        try
+        {
+            if (c.GetPower<EchoFormPower>() is EchoFormPower echo)
+            {
+                int started = CombatManager.Instance.History.CardPlaysStarted
+                    .Count(e => e.Actor == c && e.CardPlay.IsFirstInSeries && e.HappenedThisTurn(combatState));
+                echoFormRemaining = Math.Max(0, echo.Amount - started);
+            }
+        }
+        catch { }
+
+        double vulnMult = 1.5 + (hasPaperPhrog ? 0.25 : 0.0) + SafePowerAmount<CrueltyPower>(c) / 100.0;
+        double enemyWeakMult = 0.75 - (hasPaperKrane ? 0.15 : 0.0);
+
         return new PlayerDefensePowers(
             Plating: SafePowerAmount<PlatingPower>(c),
             FrostOrbBlock: frostBlock,
@@ -1588,7 +1731,16 @@ public static class StateReader
             RetainsBlock: c.HasPower<BarricadePower>() || c.HasPower<BlurPower>(),
             FreeAttackStacks: SafePowerAmount<FreeAttackPower>(c),
             FreeCardStacks: freeCardStacks,
-            NoDraw: c.HasPower<NoDrawPower>());
+            NoDraw: c.HasPower<NoDrawPower>() || hasFiddle,
+            SurroundedFacing: surroundedFacing,
+            CardPlayLimitRemaining: cardPlayLimitRemaining,
+            SmoggyActive: c.HasPower<SmoggyPower>(),
+            PaelsLegionReady: paelsLegionReady,
+            HasColossus: c.HasPower<ColossusPower>(),
+            VulnerableDamageMult: vulnMult,
+            EnemyWeakDamageMult: enemyWeakMult,
+            EchoFormRemaining: echoFormRemaining,
+            FlameBarrier: SafePowerAmount<FlameBarrierPower>(c));
     }
 
     public static bool TryReadWuppyRelicHp(Player? player, out int currentHp, out int maxHp, out string title)
@@ -1628,6 +1780,8 @@ public static class StateReader
         string? lostRelicId = null;
         string? lostRelicTitle = null;
         string? lostRelicDesc = null;
+        string? lostPotionId = null;
+        string? lostPotionTitle = null;
 
         try
         {
@@ -1657,6 +1811,41 @@ public static class StateReader
                     rawRelicDesc = SafeFormat(() => gained.DynamicDescription.GetFormattedText(), string.Empty);
                 }
             }
+            else if (eventModel is MegaCrit.Sts2.Core.Models.Events.RanwidTheElder ranwid && !opt.IsProceed && !opt.IsLocked && ranwid.Owner != null)
+            {
+                string keyUpper = (opt.TextKey ?? string.Empty).ToUpperInvariant();
+                if (keyUpper.Contains("RELIC") && !keyUpper.Contains("LOCKED"))
+                {
+                    string targetRelicName = (ranwid.DynamicVars["Relic"] as StringVar)?.StringValue ?? string.Empty;
+                    RelicModel? match = ranwid.Owner.Relics.FirstOrDefault(r =>
+                    {
+                        string rt = SafeFormat(() => r.Title.GetFormattedText(), r.Id.Entry);
+                        return (!string.IsNullOrEmpty(targetRelicName) && string.Equals(rt, targetRelicName, StringComparison.OrdinalIgnoreCase)) ||
+                               (!string.IsNullOrEmpty(rt) && title.Contains(rt, StringComparison.OrdinalIgnoreCase));
+                    });
+                    if (match != null)
+                    {
+                        lostRelicId = match.Id.Entry;
+                        lostRelicTitle = SafeFormat(() => match.Title.GetFormattedText(), match.Id.Entry);
+                        lostRelicDesc = SafeFormat(() => match.DynamicDescription.GetFormattedText(), string.Empty);
+                    }
+                }
+                else if (keyUpper.Contains("POTION") && !keyUpper.Contains("LOCKED"))
+                {
+                    string targetPotName = (ranwid.DynamicVars["Potion"] as StringVar)?.StringValue ?? string.Empty;
+                    PotionModel? match = ranwid.Owner.Potions.FirstOrDefault(p =>
+                    {
+                        string pt = SafeFormat(() => p.Title.GetFormattedText(), p.Id.Entry);
+                        return (!string.IsNullOrEmpty(targetPotName) && string.Equals(pt, targetPotName, StringComparison.OrdinalIgnoreCase)) ||
+                               (!string.IsNullOrEmpty(pt) && title.Contains(pt, StringComparison.OrdinalIgnoreCase));
+                    });
+                    if (match != null)
+                    {
+                        lostPotionId = match.Id.Entry;
+                        lostPotionTitle = SafeFormat(() => match.Title.GetFormattedText(), match.Id.Entry);
+                    }
+                }
+            }
         }
         catch { }
 
@@ -1671,7 +1860,9 @@ public static class StateReader
             RelicTitle: relicTitle,
             LostRelicId: lostRelicId,
             LostRelicTitle: lostRelicTitle,
-            LostRelicDescription: lostRelicDesc);
+            LostRelicDescription: lostRelicDesc,
+            LostPotionId: lostPotionId,
+            LostPotionTitle: lostPotionTitle);
     }
 
     private static string SafeFormat(Func<string> getter, string fallback)

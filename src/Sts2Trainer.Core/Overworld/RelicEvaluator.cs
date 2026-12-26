@@ -94,6 +94,31 @@ public static class RelicEvaluator
             return 54;
         }
 
+        // High-risk Vakuu / Ancient energy & draw relics with severe structural downsides
+        if (id.Contains("WHISPERING_EARRING") || title.Contains("低语耳环"))
+        {
+            // Auto-plays up to 13 hand cards randomly on Turn 1 (targeting leftmost enemy, burning all T1 energy).
+            bool lowSideEffectDeck = deck.Count > 0 && deck.Count <= 12 &&
+                !deck.Any(c => c.SelfHpLoss > 0 || c.RandomAutoPlayTopDeckAndExhaust || c.ExhaustsAllOtherHandCards);
+            return lowSideEffectDeck ? 54 : 48;
+        }
+
+        if (id.Contains("FIDDLE") || title.Contains("提琴"))
+        {
+            // +2 draw at start of turn, BUT blocks ALL in-turn card draw (NoDraw).
+            int drawCards = deck.Count(c => c.DrawAmount > 0 && c.Category != CardCategory.Power);
+            return drawCards <= 1 ? 82
+                : drawCards == 2 ? 70
+                : drawCards == 3 ? 58
+                : Math.Max(36, 82 - drawCards * 9);
+        }
+
+        if (id.Contains("BLOOD_SOAKED_ROSE") || title.Contains("血染玫瑰"))
+        {
+            // +1 Energy per turn, BUT adds forced-first-play curse Enthralled.
+            return exhaustCards >= 2 ? 74 : 68;
+        }
+
         double score = 72.0;
 
         // 2. Per-turn Energy Boss/Ancient Relics (+1 [E] every turn)

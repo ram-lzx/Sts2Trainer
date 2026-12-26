@@ -1131,14 +1131,15 @@ public class CoreTests
             new("STRIKE", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 8)
         };
 
-        // With OstyHp = 10 and 0 Block -> 4 thorns recoil hits Osty, NOT player HP!
+        // With OstyHp = 10 and 0 Block/Buffer -> unpowered Thorns is NOT absorbed by Osty (DieForYouPower checks IsPoweredAttack),
+        // so the solver refuses to eat 4 recoil on 5 HP and holds (empty plan, 0 HP lost).
         var snapOsty = new CombatSnapshot(
             "THORN_OSTY", 0, 5, 1, 1, PlayerHp: 5, PlayerMaxHp: 60, PlayerBlock: 0, Energy: 1, MaxEnergy: 3, Stars: 0, BaseDrawPerTurn: 5,
             new PlayerDefensePowers(), new[] { toad },
             Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
             OstyHp: 10, OstyMaxHp: 10);
         CombatSolutionSummary solOsty = TurnPlanSolver.Solve(snapOsty);
-        Assert.Equal("打击", solOsty.RecommendedPlans[0].Steps[0].CardTitle);
+        Assert.Empty(solOsty.RecommendedPlans[0].Steps);
         Assert.Equal(0, solOsty.RecommendedPlans[0].ExpectedHpLost);
 
         // With Buffer = 1 and 0 Block/Osty -> 4 thorns recoil consumes Buffer, NOT player HP!
@@ -1326,7 +1327,7 @@ public class CoreTests
 
         // Wuppy has 15 HP, player has 5 Block:
         // Hit 1 (10): redirected to Wuppy (Wuppy 15 -> 5), Player Block untouched (5)!
-        // Hit 2 (10): redirected to Wuppy (Wuppy 5 -> 0, overkill does not spill), Player HP lost = 0!
+        // Hit 2 (10): redirected to Wuppy (Wuppy 5 -> 0, 5 overkill spills into Player Block 5 -> 0!), Player HP lost = 0!
         DefenseOutcome d = CombatDamageCalculator.SimulateEndOfTurnDefense(
             currentBlock: 5,
             playerPowers: new PlayerDefensePowers(),
@@ -1335,7 +1336,7 @@ public class CoreTests
 
         Assert.Equal(0, d.ExactHpLost);
         Assert.Equal(15, d.WuppyHpAbsorbed);
-        Assert.Equal(5, d.Overblock);
+        Assert.Equal(0, d.Overblock);
     }
 
     [Fact]
@@ -2335,5 +2336,430 @@ public class CoreTests
         var heavyDef = CombatDamageCalculator.SimulateEndOfTurnDefense(10, new PlayerDefensePowers(), new[] { heavyBoss });
         var heavySnap = chipSnap with { Enemies = new[] { heavyBoss } };
         Assert.True(PotionValueEvaluator.EvaluateAll(heavySnap, Array.Empty<TurnPlanOption>(), heavyDef, 4.0)[0].ShouldUse);
+    }
+
+    [Fact]
+    public void V47_P0_1_MultiEnemyReorderedIndex_TargetsExactOriginalEnemyIndex()
+    {
+        var enemies = new[]
+        {
+            new EnemyCombatSnapshot(Index: 2, Id: "LEFT", Name: "LeftAlive", Hp: 50, MaxHp: 50, Block: 0),
+            new EnemyCombatSnapshot(Index: 0, Id: "RIGHT", Name: "RightAlive", Hp: 10, MaxHp: 50, Block: 0)
+        };
+        var hand = new[]
+        {
+            new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+                CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 10)
+        };
+        var snap = new CombatSnapshot(
+            "TEST_REORDER", 0, 10, 1, 1, 70, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), enemies,
+            Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        PlannedCardAction step = sol.RecommendedPlans[0].Steps[0];
+        Assert.Equal("RightAlive", step.TargetEnemyName);
+        Assert.Equal(0, step.TargetEnemyIndex);
+    }
+
+    [Fact]
+    public void V47_P0_2_WuppyOverkillSpills_OstyIgnoresUnpowered_NoBlockAllowsOrichalcumAndFnp()
+    {
+        // 1. Wuppy 5 HP + Player Block 10 vs single 35 dmg -> Wuppy takes 5, 30 spills into Block(10) -> HP lost 20
+        var boss = new EnemyCombatSnapshot(0, "B", "Boss", Hp: 100, MaxHp: 100, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(35, 1) });
+        DefenseOutcome wuppyRes = CombatDamageCalculator.SimulateEndOfTurnDefense(
+            10, new PlayerDefensePowers(), new[] { boss }, wuppyHp: 5);
+        Assert.Equal(5, wuppyRes.WuppyHpAbsorbed);
+        Assert.Equal(20, wuppyRes.ExactHpLost);
+
+        // 2. Osty ignores unpowered damage (Disintegration 8, HandBurn 4, Thorns 3)
+        DefenseOutcome disRes = CombatDamageCalculator.SimulateEndOfTurnDefense(
+            0, new PlayerDefensePowers(Disintegration: 8), Array.Empty<EnemyCombatSnapshot>(), ostyHp: 30);
+        Assert.Equal(0, disRes.OstyHpAbsorbed);
+        Assert.Equal(8, disRes.ExactHpLost);
+
+        DefenseOutcome burnRes = CombatDamageCalculator.SimulateEndOfTurnDefense(
+            0, new PlayerDefensePowers(), Array.Empty<EnemyCombatSnapshot>(), ostyHp: 30, endOfTurnBlockableHandDamage: 4);
+        Assert.Equal(0, burnRes.OstyHpAbsorbed);
+        Assert.Equal(4, burnRes.ExactHpLost);
+
+        var thorny = new EnemyCombatSnapshot(0, "T", "Thorn", Hp: 6, MaxHp: 50, Block: 0,
+            AllPowers: new[] { new PowerInfoSnapshot("THORNS_POWER", "荆棘", 3, false) });
+        var strike = new CardSnapshot("STRIKE", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var ostyThornSnap = new CombatSnapshot(
+            "THORN_TEST", 0, 5, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { thorny },
+            Array.Empty<CardSnapshot>(), new[] { strike }, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            OstyHp: 30, OstyMaxHp: 30);
+        CombatSolutionSummary thornSol = TurnPlanSolver.Solve(ostyThornSnap);
+        Assert.Equal(3, thornSol.RecommendedPlans[0].ExpectedHpLost);
+
+        // 3. NoBlock allows Orichalcum (6) and Feel No Pain (4) unpowered block
+        var exhaustCard = new CardSnapshot("EXH_ATK", "消耗击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, Dynamics: CardDynamics.Exhaust, RequiresEnemyTarget: true, BaseDamage: 8);
+        var noBlockSnap = new CombatSnapshot(
+            "NOBLOCK_TEST", 0, 5, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(NoBlock: true),
+            new[] { new EnemyCombatSnapshot(0, "E", "Enemy", Hp: 50, MaxHp: 50, Block: 0, AttackHits: new[] { new AttackHitGroup(10, 1) }) },
+            Array.Empty<CardSnapshot>(), new[] { exhaustCard }, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            Relics: new[] { new RelicSnapshot("ORICHALCUM", "奥利哈钢", "") },
+            AllPlayerPowers: new[] { new PowerInfoSnapshot("FEEL_NO_PAIN_POWER", "无惧疼痛", 4, false) });
+        CombatSolutionSummary nbSol = TurnPlanSolver.Solve(noBlockSnap);
+        // Orichalcum gives 6 block if doing nothing (10-6=4 lost), FNP gives 4 block if playing exhaustCard (10-4=6 lost)
+        Assert.True(nbSol.CurrentDefenseIfEndNow.EffectiveEndBlock == 6);
+        Assert.Equal(4, nbSol.CurrentDefenseIfEndNow.ExactHpLost);
+    }
+
+    [Fact]
+    public void V47_P0_3_SemanticParser_NoFalseVulnerableOrBlock_AndDismantleFollowsUppercut()
+    {
+        ParsedTextSemantics dismantleSem = CardTextSemanticParser.Parse("造成8点伤害。如果敌人拥有易伤，再造成一次伤害。");
+        Assert.Equal(0, dismantleSem.EstimatedVulnerable);
+        Assert.False(dismantleSem.ExtraRoles.HasFlag(CardRoles.Vulnerable));
+
+        ParsedTextSemantics bodySlamSem = CardTextSemanticParser.Parse("造成等同于你当前格挡值的伤害。");
+        Assert.False(bodySlamSem.ExtraRoles.HasFlag(CardRoles.Block));
+
+        var enemy = new EnemyCombatSnapshot(0, "SOUL", "灵魂枢纽", Hp: 100, MaxHp: 100, Block: 0);
+        var hand = new[]
+        {
+            new CardSnapshot("DISMANTLE", "拆解", CardCategory.Attack, 1, false, 0, false,
+                CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 8, Hits: 2, ExtraHitRequiresVulnerable: true),
+            new CardSnapshot("UPPERCUT", "上勾拳", CardCategory.Attack, 2, false, 0, false,
+                CardRoles.FrontloadDamage | CardRoles.Vulnerable | CardRoles.Weak, RequiresEnemyTarget: true,
+                BaseDamage: 13, AppliesVulnerable: 1, AppliesWeak: 1)
+        };
+        var snap = new CombatSnapshot(
+            "SOUL_TEST", 2, 42, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.Equal("UPPERCUT", sol.RecommendedPlans[0].Steps[0].CardId);
+        Assert.Equal("DISMANTLE", sol.RecommendedPlans[0].Steps[1].CardId);
+    }
+
+    [Fact]
+    public void V47_P0_4_KaiserCrabSurroundedFacing_EndsFacingHeavyRocketClaw()
+    {
+        // Initially facing Right (+1): Crusher (Left, -1) previews 18 (12*1.5); Rocket (Right, +1) previews 31.
+        var crusher = new EnemyCombatSnapshot(0, "CRUSHER", "巨钳", Hp: 120, MaxHp: 120, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(18, 1) }, BackAttackSide: -1);
+        var rocket = new EnemyCombatSnapshot(1, "ROCKET", "火箭钳", Hp: 120, MaxHp: 120, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(31, 1) }, BackAttackSide: 1);
+        var hand = new[]
+        {
+            new CardSnapshot("STRIKE_1", "打击1", CardCategory.Attack, 1, false, 0, false,
+                CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6),
+            new CardSnapshot("STRIKE_2", "打击2", CardCategory.Attack, 1, false, 0, false,
+                CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6)
+        };
+        var snap = new CombatSnapshot(
+            "KAISER_CRAB_BOSS", 1, 33, 4, 4, 70, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(SurroundedFacing: 1), new[] { crusher, rocket },
+            Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss");
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        TurnPlanOption best = sol.RecommendedPlans[0];
+        // Ending facing Rocket (+1) loses 18 + 31 = 49, whereas ending facing Crusher (-1) loses 12 + 46 = 58!
+        Assert.Equal(1, best.Steps[^1].TargetEnemyIndex);
+        Assert.Equal(49, best.ExpectedHpLost);
+    }
+
+    [Fact]
+    public void V47_P0_5_SlothLimit_SmoggySkillLock_PaelsLegionPreMultipliedBlock()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "E", "敌", Hp: 100, MaxHp: 100, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(20, 1) });
+
+        // 1. Sloth limit 3 cards
+        var fiveCards = Enumerable.Range(0, 5)
+            .Select(i => new CardSnapshot($"S{i}", $"打击{i}", CardCategory.Attack, 0, false, 0, false,
+                CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: i + 5))
+            .ToArray();
+        var slothSnap = new CombatSnapshot(
+            "SLOTH_TEST", 2, 40, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(CardPlayLimitRemaining: 3), new[] { enemy },
+            Array.Empty<CardSnapshot>(), fiveCards, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+        CombatSolutionSummary slothSol = TurnPlanSolver.Solve(slothSnap);
+        Assert.True(slothSol.RecommendedPlans[0].Steps.Count <= 3);
+
+        // 2. Smoggy skill lockout: pick FlameBarrier(12) over Shrug(8) + Defend(5)
+        var smoggyHand = new[]
+        {
+            new CardSnapshot("SHRUG", "耸肩", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 8),
+            new CardSnapshot("DEFEND", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5),
+            new CardSnapshot("FLAME_BARRIER", "火焰屏障", CardCategory.Skill, 2, false, 0, false, CardRoles.Block, EffectiveBlock: 12, GainsFlameBarrier: 4)
+        };
+        var smoggySnap = new CombatSnapshot(
+            "SMOGGY_TEST", 2, 40, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(SmoggyActive: true), new[] { enemy with { AttackHits = new[] { new AttackHitGroup(16, 1) } } },
+            Array.Empty<CardSnapshot>(), smoggyHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+        CombatSolutionSummary smoggySol = TurnPlanSolver.Solve(smoggySnap);
+        Assert.True(smoggySol.RecommendedPlans[0].Steps.Count(s => s.CardId is "SHRUG" or "DEFEND" or "FLAME_BARRIER") <= 1);
+        Assert.Equal("FLAME_BARRIER", smoggySol.RecommendedPlans[0].Steps[0].CardId);
+
+        // 3. PaelsLegion ready: previews are doubled (Defend=10, Shrug=16). Playing Shrug first gives 16+5=21 (0 HP lost)!
+        var paelHand = new[]
+        {
+            new CardSnapshot("DEFEND", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 10),
+            new CardSnapshot("SHRUG", "耸肩", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 16)
+        };
+        var paelSnap = new CombatSnapshot(
+            "PAEL_TEST", 1, 20, 1, 1, 60, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(PaelsLegionReady: true), new[] { enemy },
+            Array.Empty<CardSnapshot>(), paelHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+        CombatSolutionSummary paelSol = TurnPlanSolver.Solve(paelSnap);
+        Assert.Equal("SHRUG", paelSol.RecommendedPlans[0].Steps[0].CardId);
+        Assert.Equal(0, paelSol.RecommendedPlans[0].ExpectedHpLost);
+    }
+
+    [Fact]
+    public void V47_P0_6_EnemyArtifactBlocksDebuffsInSolverAndPotions()
+    {
+        var knight = new EnemyCombatSnapshot(0, "MECHA_KNIGHT", "机甲骑士", Hp: 150, MaxHp: 150, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(30, 1) }, Artifact: 2);
+        var hand = new[]
+        {
+            new CardSnapshot("UPPERCUT", "上勾拳", CardCategory.Attack, 2, false, 0, false,
+                CardRoles.FrontloadDamage | CardRoles.Vulnerable | CardRoles.Weak, RequiresEnemyTarget: true,
+                BaseDamage: 13, AppliesVulnerable: 1, AppliesWeak: 1),
+            new CardSnapshot("DEFEND_1", "防御1", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5),
+            new CardSnapshot("DEFEND_2", "防御2", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5)
+        };
+        var weakPot = new PotionSnapshot("WEAK_POTION", "虚弱药水", "给予3层虚弱。", true, false, Weak: 3, Rarity: "Common");
+        var snap = new CombatSnapshot(
+            "MECHA_KNIGHT_ELITE", 2, 45, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { knight },
+            Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Elite", Potions: new[] { weakPot });
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        // Uppercut gets both Weak & Vuln blocked by Artifact(2); playing Uppercut+Defend takes 25 HP (NOT 17 HP!)
+        TurnPlanOption best = sol.RecommendedPlans[0];
+        if (best.Steps.Any(s => s.CardId == "UPPERCUT"))
+        {
+            Assert.Equal(25, best.ExpectedHpLost);
+        }
+        // WeakPotion must NOT be recommended against Artifact > 0 enemy
+        var defNow = CombatDamageCalculator.SimulateEndOfTurnDefense(0, new PlayerDefensePowers(), new[] { knight });
+        Assert.False(PotionValueEvaluator.EvaluateAll(snap, sol.RecommendedPlans, defNow, 4.0)[0].ShouldUse);
+    }
+
+    [Fact]
+    public void V47_P0_7_CardSelectionScorer_EnchantAndKnowledgeDemonCurse()
+    {
+        var strike = new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6);
+        var twin = new CardSnapshot("TWIN_STRIKE", "双重打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 5, Hits: 2);
+        Assert.True(CardSelectionScorer.ScoreForEnchantDeck(twin) > CardSelectionScorer.ScoreForEnchantDeck(strike) + 30);
+
+        var dis = new CardSnapshot("DISINTEGRATION", "瓦解", CardCategory.Status, -1, false, 0, false, DescriptionText: "在你的回合结束时，受到8点伤害。");
+        var sloth = new CardSnapshot("SLOTH", "怠惰", CardCategory.Status, -1, false, 0, false, DescriptionText: "每回合最多打出3张牌。");
+
+        var heavyDeck = Enumerable.Repeat(
+            new CardSnapshot("HEAVY", "重击", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 18), 8).ToList();
+        Assert.True(CardSelectionScorer.ScoreKnowledgeDemonCurse(sloth, heavyDeck) >
+                    CardSelectionScorer.ScoreKnowledgeDemonCurse(dis, heavyDeck));
+
+        var spamDeck = Enumerable.Repeat(
+            new CardSnapshot("ZERO", "零费", CardCategory.Attack, 0, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 4), 8).ToList();
+        Assert.True(CardSelectionScorer.ScoreKnowledgeDemonCurse(dis, spamDeck) >
+                    CardSelectionScorer.ScoreKnowledgeDemonCurse(sloth, spamDeck));
+    }
+
+    [Fact]
+    public void V47_P0_8_RelicEvaluator_PenalizesWhisperingEarringAndDrawHeavyFiddle()
+    {
+        var normalDeck = Enumerable.Range(0, 14)
+            .Select(i => new CardSnapshot($"C{i}", $"牌{i}", CardCategory.Attack, 1, false, 0, false,
+                i < 5 ? CardRoles.Draw : CardRoles.FrontloadDamage, DrawAmount: i < 5 ? 2 : 0, BaseDamage: 8))
+            .ToList();
+        var zeroDrawDeck = Enumerable.Range(0, 14)
+            .Select(i => new CardSnapshot($"C{i}", $"牌{i}", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 8))
+            .ToList();
+
+        int earringScore = RelicEvaluator.ScoreRelic("WHISPERING_EARRING", "低语耳环", "每回合开始时获得[E]。第一回合自动打出。", normalDeck, 2, 70, 80);
+        int stoneScore = RelicEvaluator.ScoreRelic("PHILOSOPHERS_STONE", "贤者之石", "每回合开始时获得[E]。所有敌人获得1点力量。", normalDeck, 2, 70, 80);
+        Assert.True(earringScore < 60, $"Expected WHISPERING_EARRING < 60, got {earringScore}");
+        Assert.True(earringScore < stoneScore);
+
+        int fiddleDraw = RelicEvaluator.ScoreRelic("FIDDLE", "提琴", "每回合多抽2张牌。无法在回合内抽牌。", normalDeck, 1, 70, 80);
+        int fiddleNoDraw = RelicEvaluator.ScoreRelic("FIDDLE", "提琴", "每回合多抽2张牌。无法在回合内抽牌。", zeroDrawDeck, 1, 70, 80);
+        Assert.True(fiddleNoDraw - fiddleDraw >= 25, $"Expected Fiddle gap >= 25, got {fiddleNoDraw} vs {fiddleDraw}");
+    }
+
+    [Fact]
+    public void V47_P0_9_PotionValueEvaluator_GamblersBrew_RadiantTincture_StableSerum_EntropicBrew()
+    {
+        var soulNexus = new EnemyCombatSnapshot(0, "SOUL_NEXUS", "灵魂枢纽", Hp: 180, MaxHp: 180, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(28, 1) });
+        var badHand = new[]
+        {
+            new CardSnapshot("DAZED", "眩晕", CardCategory.Status, -1, false, 0, false, Dynamics: CardDynamics.Unplayable, IsPlayable: false),
+            new CardSnapshot("BURN", "灼伤", CardCategory.Status, -1, false, 0, false, Dynamics: CardDynamics.Unplayable, IsPlayable: false),
+            new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6)
+        };
+        var def28 = CombatDamageCalculator.SimulateEndOfTurnDefense(0, new PlayerDefensePowers(), new[] { soulNexus });
+
+        // 1. Gambler's Brew (full belt, 3 bad cards, 28 incoming)
+        var brew = new PotionSnapshot("GAMBLERS_BREW", "赌徒特酿", "丢弃任意张牌并抽等量牌。", true, false, Rarity: "Uncommon");
+        var brewSnap = new CombatSnapshot("SOUL_NEXUS_ELITE", 2, 42, 2, 2, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { soulNexus }, Array.Empty<CardSnapshot>(), badHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Elite", Potions: new[] { brew, brew, brew }, MaxPotionSlots: 3);
+        Assert.True(PotionValueEvaluator.EvaluateAll(brewSnap, Array.Empty<TurnPlanOption>(), def28, 4.0)[0].ShouldUse);
+
+        // 2. Radiant Tincture
+        var rad = new PotionSnapshot("RADIANT_TINCTURE", "明耀酊剂", "获得1能量和3层光辉。", true, false, Energy: 1, Radiance: 3, Rarity: "Uncommon");
+        var radSnap = brewSnap with { RoundNumber = 1, TurnNumber = 1, Potions = new[] { rad } };
+        Assert.True(PotionValueEvaluator.EvaluateAll(radSnap, Array.Empty<TurnPlanOption>(), def28, 4.0)[0].ShouldUse);
+
+        // 3. Stable Serum with stranded high-value cards in Act 3 Boss
+        var serum = new PotionSnapshot("STABLE_SERUM", "稳定血清", "保留你的手牌2回合。", true, false, Rarity: "Uncommon");
+        var strandedHand = new[]
+        {
+            new CardSnapshot("IMPERVIOUS", "壁垒之躯", CardCategory.Skill, 2, false, 0, false, CardRoles.Block, EffectiveBlock: 30),
+            new CardSnapshot("BARRICADE", "壁垒", CardCategory.Power, 3, false, 0, false, CardRoles.BuffScaling)
+        };
+        var serumSnap = brewSnap with { RoomTypeTag = "Boss", Hand = strandedHand, Potions = new[] { serum } };
+        Assert.True(PotionValueEvaluator.EvaluateAll(serumSnap, Array.Empty<TurnPlanOption>(), def28, 5.0)[0].ShouldUse);
+
+        // 4. Entropic Brew with open slots in Elite
+        var ent = new PotionSnapshot("ENTROPIC_BREW", "混沌药水", "用随机药水填满空栏位。", true, false, Rarity: "Rare");
+        var entSnap = brewSnap with { Potions = new[] { ent }, MaxPotionSlots = 3 };
+        Assert.True(PotionValueEvaluator.EvaluateAll(entSnap, Array.Empty<TurnPlanOption>(), def28, 4.0)[0].ShouldUse);
+    }
+
+    [Fact]
+    public void V47_P1_1_DynamicIntraTurnCards_BodySlam_Stomp_FiendFire_XCostMalaise()
+    {
+        // 1. Impervious(30) -> BodySlam+(0) = lethal on 30 HP enemy
+        var e30 = new EnemyCombatSnapshot(0, "E", "敌", Hp: 30, MaxHp: 30, Block: 0);
+        var bsHand = new[]
+        {
+            new CardSnapshot("IMPERVIOUS", "巩固", CardCategory.Skill, 2, false, 0, false, CardRoles.Block, Dynamics: CardDynamics.Exhaust, EffectiveBlock: 30),
+            new CardSnapshot("BODY_SLAM", "全身撞击", CardCategory.Attack, 0, false, 0, true, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 0, DamageEqualsCurrentBlock: true)
+        };
+        var bsSol = TurnPlanSolver.Solve(new CombatSnapshot("BS", 1, 20, 1, 1, 60, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { e30 }, Array.Empty<CardSnapshot>(), bsHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>()));
+        Assert.True(bsSol.RecommendedPlans[0].IsFullLethal);
+        Assert.Equal("IMPERVIOUS", bsSol.RecommendedPlans[0].Steps[0].CardId);
+
+        // 2. Stomp(3 -> 1 after 2 Strikes) lets all 3 play on 3E
+        var e100 = new EnemyCombatSnapshot(0, "E", "敌", Hp: 100, MaxHp: 100, Block: 0);
+        var stompHand = new[]
+        {
+            new CardSnapshot("STRIKE_1", "打击1", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6),
+            new CardSnapshot("STRIKE_2", "打击2", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6),
+            new CardSnapshot("STOMP", "践踏", CardCategory.Attack, 3, false, 0, false, CardRoles.FrontloadDamage | CardRoles.AoE, TargetAllEnemies: true, BaseDamage: 12, CostReducedPerAttackPlayed: true)
+        };
+        var stompSol = TurnPlanSolver.Solve(new CombatSnapshot("STOMP", 1, 20, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { e100 }, Array.Empty<CardSnapshot>(), stompHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>()));
+        Assert.Equal(3, stompSol.RecommendedPlans[0].Steps.Count);
+        Assert.Equal("STOMP", stompSol.RecommendedPlans[0].Steps[2].CardId);
+
+        // 3. FiendFire before Strikes (2 hits of 10 = 20 > Strike 6 + 1 hit of 10 = 16)
+        var ffHand = new[]
+        {
+            new CardSnapshot("STRIKE_1", "打击1", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6),
+            new CardSnapshot("STRIKE_2", "打击2", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6),
+            new CardSnapshot("FIEND_FIRE", "恶魔之焰", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage, Dynamics: CardDynamics.Exhaust,
+                RequiresEnemyTarget: true, BaseDamage: 10, Hits: 2, ExhaustsAllOtherHandCards: true, HitsEqualRemainingHand: true)
+        };
+        var ffSol = TurnPlanSolver.Solve(new CombatSnapshot("FF", 1, 20, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { e100 }, Array.Empty<CardSnapshot>(), ffHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>()));
+        Assert.Equal("FIEND_FIRE", ffSol.RecommendedPlans[0].Steps[0].CardId);
+        Assert.Equal(20, ffSol.RecommendedPlans[0].TotalDamageDealt);
+
+        // 4. X-cost Malaise on 3E reduces enemy Strength by 3 (30 -> 27, then Weak -> floor(27*0.75)=20!)
+        var eAtk = new EnemyCombatSnapshot(0, "E", "敌", Hp: 100, MaxHp: 100, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(30, 1) });
+        var malaise = new CardSnapshot("MALAISE", "萎靡", CardCategory.Skill, -1, true, 0, false,
+            CardRoles.Weak | CardRoles.StrengthDown, Dynamics: CardDynamics.Exhaust, RequiresEnemyTarget: true,
+            AppliesWeak: 1, AppliesStrengthDown: 1);
+        var malSol = TurnPlanSolver.Solve(new CombatSnapshot("MAL", 1, 20, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { eAtk }, Array.Empty<CardSnapshot>(), new[] { malaise }, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>()));
+        Assert.Equal(20, malSol.RecommendedPlans[0].ExpectedHpLost);
+    }
+
+    [Fact]
+    public void V47_P1_2_ColossusHalvesVulnerableEnemyDamage_AndFlameBarrierCountsReflect()
+    {
+        var vulnBoss = new EnemyCombatSnapshot(0, "QUEEN", "女王", Hp: 200, MaxHp: 200, Block: 0,
+            Vulnerable: 2, AttackHits: new[] { new AttackHitGroup(30, 1) });
+        var colHand = new[]
+        {
+            new CardSnapshot("COLOSSUS", "巨像", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 4, GrantsColossus: true),
+            new CardSnapshot("DEFEND", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5)
+        };
+        var colSol = TurnPlanSolver.Solve(new CombatSnapshot("COL", 2, 48, 1, 1, 60, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { vulnBoss }, Array.Empty<CardSnapshot>(), colHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss"));
+        Assert.Equal("COLOSSUS", colSol.RecommendedPlans[0].Steps[0].CardId);
+        Assert.Equal(11, colSol.RecommendedPlans[0].ExpectedHpLost); // floor(30*0.5) - 4 = 11
+
+        var bee = new EnemyCombatSnapshot(0, "ENTOMANCER", "蜂群术士", Hp: 150, MaxHp: 150, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(3, 7) });
+        var fb = new CardSnapshot("FLAME_BARRIER", "火焰屏障", CardCategory.Skill, 2, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 12, GainsFlameBarrier: 4);
+        var fbSol = TurnPlanSolver.Solve(new CombatSnapshot("FB", 2, 40, 1, 1, 60, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { bee }, Array.Empty<CardSnapshot>(), new[] { fb }, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>()));
+        Assert.True(fbSol.RecommendedPlans[0].TotalDamageDealt >= 28);
+    }
+
+    [Fact]
+    public void V47_P1_3_PersonalHivePenalizesMultiHit_AndRuptureSignatureNoCollision()
+    {
+        var hiveBoss = new EnemyCombatSnapshot(0, "ENTOMANCER", "蜂群术士", Hp: 120, MaxHp: 120, Block: 0,
+            AllPowers: new[] { new PowerInfoSnapshot("PERSONAL_HIVE_POWER", "个人蜂巢", 2, false) });
+        var hiveHand = new[]
+        {
+            new CardSnapshot("SINGLE", "单段重击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 10, Hits: 1),
+            new CardSnapshot("MULTI", "双段轻击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 5, Hits: 2)
+        };
+        var hiveSol = TurnPlanSolver.Solve(new CombatSnapshot("HIVE", 2, 35, 1, 1, 60, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { hiveBoss }, Array.Empty<CardSnapshot>(), hiveHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>()));
+        Assert.Equal("SINGLE", hiveSol.RecommendedPlans[0].Steps[0].CardId);
+
+        // Rupture -> Hemokinesis -> TwinStrike beats Hemokinesis -> Rupture -> TwinStrike (no signature collision!)
+        var rupHand = new[]
+        {
+            new CardSnapshot("RUPTURE", "撕裂", CardCategory.Power, 1, false, 0, false, CardRoles.BuffScaling),
+            new CardSnapshot("HEMOKINESIS", "御血术", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 15, SelfHpLoss: 2),
+            new CardSnapshot("TWIN_STRIKE", "双重打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 5, Hits: 2)
+        };
+        var dummy = new EnemyCombatSnapshot(0, "D", "木桩", Hp: 100, MaxHp: 100, Block: 0);
+        var rupSol = TurnPlanSolver.Solve(new CombatSnapshot("RUP", 1, 20, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { dummy }, Array.Empty<CardSnapshot>(), rupHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>()));
+        Assert.Equal("RUPTURE", rupSol.RecommendedPlans[0].Steps[0].CardId);
+        Assert.Equal("HEMOKINESIS", rupSol.RecommendedPlans[0].Steps[1].CardId);
+        Assert.Equal("TWIN_STRIKE", rupSol.RecommendedPlans[0].Steps[2].CardId);
+    }
+
+    [Fact]
+    public void V47_P1_5_RanwidTheElder_AvoidsSacrificingGamblingChip()
+    {
+        var opts = new[]
+        {
+            new EventOptionSnapshot(0, "给他稳定血清", "交出一瓶药水换取遗物。", false, false, LostPotionId: "STABLE_SERUM", LostPotionTitle: "稳定血清"),
+            new EventOptionSnapshot(1, "给他100金币", "失去100金币换取遗物。", false, false),
+            new EventOptionSnapshot(2, "给他赌博筹码", "交出一个遗物换取两个遗物。", false, false, LostRelicId: "GAMBLING_CHIP", LostRelicTitle: "赌博筹码")
+        };
+        EventAnalysisSummary res = EventAnalyzer.Analyze("长者兰伟德", opts, 60, 80, 200, 18, actIndex: 1);
+        Assert.Equal(2, res.RankedOptions[^1].OptionIndex); // Gambling Chip must rank dead last!
+        Assert.True(res.RankedOptions[0].Score > res.RankedOptions[^1].Score + 10);
+    }
+
+    [Fact]
+    public void V47_P2_2_RestSiteUpgrade_ScoresNonWhitelistCostReduction()
+    {
+        var costReduce = new CardSnapshot("CUSTOM_SKILL", "自定义技", CardCategory.Skill, 2, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 10, UpgradeCostDelta: -1);
+        var dmgPlus2 = new CardSnapshot("CUSTOM_ATK", "自定义击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, BaseDamage: 8, UpgradeDamageDelta: 2);
+        double sCost = RestSiteAnalyzer.ScoreCardForUpgrade(costReduce);
+        double sDmg = RestSiteAnalyzer.ScoreCardForUpgrade(dmgPlus2);
+        Assert.True(sCost - sDmg >= 20.0, $"Expected cost-reduction ({sCost}) - +2dmg ({sDmg}) >= 20");
     }
 }

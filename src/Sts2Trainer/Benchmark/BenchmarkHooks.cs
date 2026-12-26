@@ -606,7 +606,7 @@ public static class BenchmarkHooks
 
             var upgradable = player.Deck.Cards
                 .Where(c => c.IsUpgradable)
-                .Select(c => StateReader.ToCardSnapshot(c))
+                .Select(c => StateReader.ToCardSnapshot(c, computeUpgradeDelta: true))
                 .ToList();
 
             bool bossSoon = rs.CurrentMapPoint != null && rs.CurrentMapPoint.coord.row >= 12;
@@ -668,7 +668,7 @@ public static class BenchmarkHooks
         AutoSlayLog.EnterScreen("NDeckUpgradeSelectScreen");
         NDeckUpgradeSelectScreen screen = AutoSlayer.GetCurrentScreen<NDeckUpgradeSelectScreen>();
         List<NGridCardHolder> cards = UiHelper.FindAll<NGridCardHolder>(screen)
-            .OrderByDescending(h => h.CardModel != null ? RestSiteAnalyzer.ScoreCardForUpgrade(StateReader.ToCardSnapshot(h.CardModel)) : -1)
+            .OrderByDescending(h => h.CardModel != null ? RestSiteAnalyzer.ScoreCardForUpgrade(StateReader.ToCardSnapshot(h.CardModel, computeUpgradeDelta: true)) : -1)
             .ToList();
         if (cards.Count == 0) return;
 

@@ -78,6 +78,11 @@ public static class BenchmarkCardSelectHooks
     [HarmonyPrefix]
     public static void BeforeDeckTransform() => SetIntent(CardSelectIntent.RemoveOrTransformDeck);
 
+    [HarmonyPatch(typeof(CardSelectCmd), nameof(CardSelectCmd.FromDeckForEnchantment),
+        new[] { typeof(IReadOnlyList<CardModel>), typeof(EnchantmentModel), typeof(int), typeof(CardSelectorPrefs) })]
+    [HarmonyPrefix]
+    public static void BeforeDeckEnchant() => SetIntent(CardSelectIntent.EnchantDeck);
+
     [HarmonyPatch(typeof(CardSelectCmd), nameof(CardSelectCmd.FromDeckGeneric))]
     [HarmonyPrefix]
     public static void BeforeDeckGeneric(CardSelectorPrefs prefs) =>
@@ -103,9 +108,12 @@ public static class BenchmarkCardSelectHooks
     public static void BeforeFromHand(CardSelectorPrefs prefs, AbstractModel source)
     {
         string src = source?.Id.Entry ?? "";
-        CardSelectIntent fallback = src.ToUpperInvariant() is "WARCRY" or "SETUP"
+        string srcUpper = src.ToUpperInvariant();
+        CardSelectIntent fallback = srcUpper is "WARCRY" or "SETUP"
             ? CardSelectIntent.FetchFromCombatPile
-            : CardSelectIntent.ExhaustHand;
+            : (srcUpper.Contains("GAMBLING_CHIP") || srcUpper.Contains("GAMBLERS_BREW") || srcUpper.Contains("PREPARED"))
+                ? CardSelectIntent.DiscardHand
+                : CardSelectIntent.ExhaustHand;
         SetIntent(ClassifyPrefs(prefs, fallback), src);
     }
 
@@ -167,11 +175,33 @@ public static class BenchmarkCardSelectHooks
         int targetCount = Math.Min(maxSelect, list.Count);
         if (targetCount < minSelect) targetCount = Math.Min(minSelect, list.Count);
 
+        bool isUpgradeDeck = intent == CardSelectIntent.UpgradeDeck;
+        var snaps = list
+            .Select(c => StateReader.ToCardSnapshot(c, cs, player, inHand: cs != null, computeUpgradeDelta: isUpgradeDeck))
+            .ToList();
+
+        bool isKnowledgeDemonChoice = intent == CardSelectIntent.ChooseGeneratedCard &&
+            (list.All(c => c is MegaCrit.Sts2.Core.Models.Monsters.KnowledgeDemon.IChoosable) ||
+             CardSelectionScorer.IsKnowledgeDemonCurseSet(snaps));
+
+        IReadOnlyList<CardSnapshot> playerDeckForKd = isKnowledgeDemonChoice && player != null
+            ? StateReader.ReadPile(player.Deck)
+            : Array.Empty<CardSnapshot>();
+        int kdMaxEnergy = player?.PlayerCombatState?.MaxEnergy ?? 3;
+        bool kdHasBarricadeOrBuffer = player != null &&
+            (player.Creature.HasPower<MegaCrit.Sts2.Core.Models.Powers.BarricadePower>() ||
+             player.Creature.HasPower<MegaCrit.Sts2.Core.Models.Powers.BufferPower>());
+        int incomingDamageNow = cs != null && player != null
+            ? StateReader.TryReadCombat(cs)?.Enemies.Sum(e => e.TotalRawAttackDamage) ?? 0
+            : 0;
+
         List<(CardModel Card, CardSnapshot Snap, double Score)> scored = list
-            .Select(c =>
+            .Select((c, idx) =>
             {
-                CardSnapshot snap = StateReader.ToCardSnapshot(c, cs, player, inHand: cs != null);
-                double sc = ScoreForIntent(snap, intent, cs, player);
+                CardSnapshot snap = snaps[idx];
+                double sc = isKnowledgeDemonChoice
+                    ? CardSelectionScorer.ScoreKnowledgeDemonCurse(snap, playerDeckForKd, kdMaxEnergy, kdHasBarricadeOrBuffer)
+                    : ScoreForIntent(snap, intent, cs, player, incomingDamageNow);
                 return (Card: c, Snap: snap, Score: sc);
             })
             .OrderByDescending(x => x.Score)
@@ -181,6 +211,15 @@ public static class BenchmarkCardSelectHooks
         if (intent == CardSelectIntent.ExhaustHand && minSelect < targetCount)
         {
             // Optional multi-exhaust (e.g. Purity): take required minSelect, plus any extra garbage cards (Status/Curse/Basic Strike) scoring >= 55
+            chosen = scored
+                .Where((x, idx) => idx < minSelect || x.Score >= 55.0)
+                .Take(targetCount)
+                .Select(x => x.Card)
+                .ToList();
+        }
+        else if (intent == CardSelectIntent.DiscardHand && minSelect < targetCount)
+        {
+            // Optional multi-discard (e.g. Gambling Chip / Gambler's Brew): mulligan bad/unaffordable/status/basic cards (>= 55)
             chosen = scored
                 .Where((x, idx) => idx < minSelect || x.Score >= 55.0)
                 .Take(targetCount)
@@ -202,12 +241,12 @@ public static class BenchmarkCardSelectHooks
         }
 
         string pickedNames = string.Join(",", chosen.Select(c => c.Id.Entry));
-        AutoSlayLog.Info($"[Bench.Select] intent={intent} src={sourceId} picked=[{pickedNames}]");
+        AutoSlayLog.Info($"[Bench.Select] intent={(isKnowledgeDemonChoice ? "KnowledgeDemonCurse" : intent.ToString())} src={sourceId} picked=[{pickedNames}]");
         __result = Task.FromResult<IEnumerable<CardModel>>(chosen);
         return false;
     }
 
-    private static double ScoreForIntent(CardSnapshot c, CardSelectIntent intent, CombatState? cs, Player? player)
+    private static double ScoreForIntent(CardSnapshot c, CardSelectIntent intent, CombatState? cs, Player? player, int incomingDamageNow = 0)
     {
         switch (intent)
         {
@@ -218,10 +257,7 @@ public static class BenchmarkCardSelectHooks
                 return ShopAnalyzer.ScoreCardForRemoval(c);
 
             case CardSelectIntent.EnchantDeck:
-                if (c.Category is CardCategory.Status or CardCategory.Curse) return -100.0;
-                if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
-                    c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) return 5.0;
-                return 40.0 + c.BaseDamage * Math.Max(1, c.Hits) * 1.2 + c.EffectiveBlock * 1.2 + (c.DrawAmount * 8.0);
+                return CardSelectionScorer.ScoreForEnchantDeck(c);
 
             case CardSelectIntent.UpgradeHand:
             {
@@ -252,15 +288,8 @@ public static class BenchmarkCardSelectHooks
 
             case CardSelectIntent.DiscardHand:
             {
-                // Sly cards trigger FOR FREE when discarded!
-                if (c.Roles.HasFlag(CardRoles.Sly)) return 160.0;
-                if (c.EndOfTurnSelfHpLoss > 0 || c.EndOfTurnLoseHpPerHandCard || c.EndOfTurnSelfDamage > 0) return 140.0;
-                if (c.Category is CardCategory.Status or CardCategory.Curse) return 115.0;
                 int energyNow = player?.PlayerCombatState?.Energy ?? 0;
-                if (!c.CostsX && c.Cost > energyNow) return 85.0;
-                if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)) return 65.0;
-                if (c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) return 60.0;
-                return 25.0 - c.DrawAmount * 5.0;
+                return CardSelectionScorer.ScoreForDiscardHand(c, energyNow, incomingDamageNow);
             }
 
             case CardSelectIntent.FetchFromCombatPile:

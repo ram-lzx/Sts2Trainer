@@ -209,6 +209,8 @@ public static class RestSiteAnalyzer
 
         s += c.UpgradeDamageDelta * Math.Max(1, c.Hits) * 1.6;
         s += c.UpgradeBlockDelta * 1.6;
+        s += c.UpgradeDrawDelta * 14.0;
+        s += c.UpgradePowerDelta * 6.0;
 
         if (c.Category == CardCategory.Power) s += 14.0;
         if (c.Roles.HasFlag(CardRoles.Draw) && c.DrawAmount > 0) s += 11.0;
