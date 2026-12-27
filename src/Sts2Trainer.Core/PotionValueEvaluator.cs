@@ -227,8 +227,10 @@ public static class PotionValueEvaluator
         CombatSnapshot snap,
         IReadOnlyList<TurnPlanOption> plans,
         DefenseOutcome baselineDefense,
-        double estimatedRemainingTurns)
+        double estimatedRemainingTurns,
+        CombatTacticalProfile? profile = null)
     {
+        CombatTacticalProfile effProfile = (profile ?? CombatTacticalProfile.Standard).ResolveForRound(snap.RoundNumber);
         var results = new List<PotionDecision>();
         var activePotions = snap.SafePotions
             .Where(p => p.IsActiveUsable && !p.IsAutomatic && !p.Id.Contains("FAIRY", StringComparison.OrdinalIgnoreCase))
@@ -277,6 +279,15 @@ public static class PotionValueEvaluator
             PotionTier tier = ClassifyTier(p);
             double threshold = ComputeUseThreshold(tier, snap);
             string id = p.Id.ToUpperInvariant();
+            bool isDefPotion = p.GrantsIntangibleOrBuffer || p.StrengthDown > 0 || p.DamageReductionPercent > 0 ||
+                               p.Block > 0 || p.Weak > 0 || p.Heal > 0 || id.Contains("FORTIFIER") ||
+                               id.Contains("SHACKLING") || id.Contains("BEETLE_JUICE") || id.Contains("GHOST_IN_A_JAR") ||
+                               id.Contains("BLOCK_POTION") || id.Contains("WEAK_POTION") || id.Contains("SPEED_POTION") ||
+                               id.Contains("LUCKY_TONIC") || id.Contains("PLATING") || id.Contains("HEART_OF_IRON") ||
+                               id.Contains("REGEN_POTION");
+            if (snap.RoomTypeTag == "Boss") threshold *= effProfile.BossPotionThresholdMult;
+            if (isDefPotion) threshold *= effProfile.DefensivePotionThresholdMult;
+            threshold *= effProfile.GeneralPotionThresholdMult;
 
             // Special Case 1: Fruit Juice — drink on lethal save, full belt, or any missing HP (+5 Max HP & +5 Heal!)
             if (id.Contains("FRUIT_JUICE"))
@@ -366,6 +377,20 @@ public static class PotionValueEvaluator
                 int effectiveHeal = p.Heal > 0
                     ? Math.Min(Math.Max(0, snap.PlayerMaxHp - snap.PlayerHp), p.Heal * barkMult)
                     : 0;
+                bool genCardCanSave = false;
+                if (snap.ClairvoyantMode &&
+                    snap.ClairvoyantPotionGeneratedCards != null &&
+                    snap.ClairvoyantPotionGeneratedCards.TryGetValue(id, out IReadOnlyList<CardSnapshot>? emergencyGen) &&
+                    emergencyGen.Count > 0)
+                {
+                    genCardCanSave = emergencyGen.Any(gc =>
+                        gc.GainsIntangible > 0 || gc.GainsBuffer > 0 ||
+                        (gc.EffectiveBlock > 0 && gc.EffectiveBlock + snap.PlayerHp > bestHpLost) ||
+                        gc.AppliesStrengthDown > 0 ||
+                        (gc.AppliesWeak > 0 && hasUnshieldedAttackingEnemy) ||
+                        (!hasAdaptableEnemy && gc.BaseDamage * Math.Max(1, gc.Hits) >= remainingEnemyHpGap && remainingEnemyHpGap > 0));
+                }
+
                 bool canSave = p.GrantsIntangibleOrBuffer ||
                                (p.Block * barkMult + snap.PlayerHp > bestHpLost) ||
                                (isFortifier && fortifierAddedBlk > 0 && fortifierAddedBlk + snap.PlayerHp > bestHpLost) ||
@@ -375,7 +400,8 @@ public static class PotionValueEvaluator
                                (savedByDmgRed > 0 && bestHpLost - savedByDmgRed < snap.PlayerHp) ||
                                (p.Weak > 0 && hasUnshieldedAttackingEnemy) ||
                                (id.Contains("GAMBLERS_BREW") && badHandCards >= 1) ||
-                               id.Contains("SKILL_POTION");
+                               genCardCanSave ||
+                               (!snap.ClairvoyantMode && id.Contains("SKILL_POTION"));
                 if (canSave)
                 {
                     string saveDetail = savedByStrDown > 0 ? $"降力省{savedByStrDown}血"
@@ -716,20 +742,24 @@ public static class PotionValueEvaluator
                 }
             }
 
-            // E.5) Blessing of the Forge — upgrade entire hand in Boss/Elite
-            if (!alreadyFullLethal && id.Contains("BLESSING_OF_THE_FORGE") &&
-                snap.RoundNumber <= 3 && snap.RoomTypeTag is "Boss" or "Elite")
+            // E.5) Blessing of the Forge — upgrade entire hand in Boss/Elite (relaxed to R<=5 & >=2 cards on Boss)
+            if (!alreadyFullLethal && id.Contains("BLESSING_OF_THE_FORGE") && snap.RoomTypeTag is "Boss" or "Elite")
             {
+                bool roundOk = snap.RoomTypeTag == "Boss" ? snap.RoundNumber <= 5 : snap.RoundNumber <= 3;
                 int unupgradedCount = snap.Hand.Count(c =>
                     !c.IsUpgraded && c.IsPlayable &&
                     c.Category is CardCategory.Attack or CardCategory.Skill or CardCategory.Power);
-                if (unupgradedCount >= 3)
+                int minForgeCards = (snap.RoomTypeTag == "Boss" || effProfile.AllowAggressiveEarlyForge) ? 2 : 3;
+                if (roundOk && unupgradedCount >= minForgeCards)
                 {
-                    double forgeEv = unupgradedCount * 4.2 + (snap.RoomTypeTag == "Boss" ? 5.0 : 0.0) + orniBonus;
+                    int coreUnupgraded = snap.Hand.Count(c =>
+                        !c.IsUpgraded && c.IsPlayable &&
+                        (c.Category == CardCategory.Power || c.BaseDamage >= 10 || c.EffectiveBlock >= 8 || c.UpgradeCostDelta < 0));
+                    double forgeEv = unupgradedCount * 4.2 + coreUnupgraded * 2.5 + (snap.RoomTypeTag == "Boss" ? 5.0 : 0.0) + orniBonus;
                     if (forgeEv > ev)
                     {
                         ev = forgeEv;
-                        reasonTag = $"当轮升级手牌{unupgradedCount}张抢节奏";
+                        reasonTag = $"当轮升级手牌{unupgradedCount}张(含{coreUnupgraded}张核心)抢节奏";
                     }
                 }
             }
@@ -963,14 +993,18 @@ public static class PotionValueEvaluator
                 }
             }
 
-            // F) Fortifier (三倍当前格挡 = +2 * PlayerBlock * barkMult) — avoid wasting on tiny chip damage!
+            // F) Fortifier (三倍当前格挡 = +2 * PlayerBlock * barkMult) — lowered threshold on Boss / low HP / EarlyPotionTempo
             if (isFortifier && fortifierAddedBlk > 0 && bestHpLost > 0)
             {
                 int rawSaved = Math.Min(bestHpLost, fortifierAddedBlk);
                 int effectiveSaved = snap.RoomTypeTag == "Monster"
                     ? Math.Max(0, rawSaved - Math.Min(rawSaved, snap.PostCombatHeal))
                     : rawSaved;
-                if (effectiveSaved >= 12 || (snap.PlayerPowers.RetainsBlock && fortifierAddedBlk >= 20))
+                double hpRatioNow = snap.PlayerMaxHp > 0 ? (double)snap.PlayerHp / snap.PlayerMaxHp : 1.0;
+                int minFortSave = snap.RoomTypeTag == "Boss"
+                    ? ((hpRatioNow < 0.45 || effProfile.FortifierMinSavedBoss <= 6) ? 6 : effProfile.FortifierMinSavedBoss)
+                    : 12;
+                if (effectiveSaved >= minFortSave || (snap.PlayerPowers.RetainsBlock && fortifierAddedBlk >= 20))
                 {
                     double fortEv = effectiveSaved + (snap.PlayerPowers.RetainsBlock ? fortifierAddedBlk * 0.45 : 0.0) + orniBonus;
                     if (fortEv > ev)
@@ -1001,7 +1035,37 @@ public static class PotionValueEvaluator
             {
                 bool isBoss = snap.RoomTypeTag == "Boss";
                 bool isElite = snap.RoomTypeTag == "Elite";
-                if (id.Contains("POWER_POTION") && snap.RoundNumber <= 3 && estimatedRemainingTurns >= 2.5)
+                string? genKey = id.Contains("POWER_POTION") ? "POWER_POTION"
+                    : id.Contains("SKILL_POTION") ? "SKILL_POTION"
+                    : id.Contains("ATTACK_POTION") ? "ATTACK_POTION"
+                    : id.Contains("COLORLESS_POTION") ? "COLORLESS_POTION"
+                    : null;
+
+                if (genKey != null &&
+                    snap.ClairvoyantMode &&
+                    snap.ClairvoyantPotionGeneratedCards != null &&
+                    snap.ClairvoyantPotionGeneratedCards.TryGetValue(genKey, out IReadOnlyList<CardSnapshot>? genCards) &&
+                    genCards.Count > 0)
+                {
+                    CardSnapshot? bestGenCard = null;
+                    double bestGenCardEv = -1.0;
+                    foreach (CardSnapshot gc in genCards)
+                    {
+                        double cEv = EvaluateClairvoyantGeneratedCardEv(
+                            gc, snap, bestHpLost, remainingEnemyHpGap, hasAdaptableEnemy, estimatedRemainingTurns);
+                        if (cEv > bestGenCardEv)
+                        {
+                            bestGenCardEv = cEv;
+                            bestGenCard = gc;
+                        }
+                    }
+                    if (bestGenCard != null && bestGenCardEv + orniBonus > ev)
+                    {
+                        ev = bestGenCardEv + orniBonus;
+                        reasonTag = $"辉眼预读0费【{bestGenCard.Title}】(EV {bestGenCardEv:F0})";
+                    }
+                }
+                else if (id.Contains("POWER_POTION") && snap.RoundNumber <= 3 && estimatedRemainingTurns >= 2.5)
                 {
                     if (isBoss)
                     {
@@ -1208,6 +1272,54 @@ public static class PotionValueEvaluator
                 }
             }
 
+            // K.6) Ashwater — exhaust junk/status/curse/basic cards from hand, synergistic with Feel No Pain / Dark Embrace
+            if (!alreadyFullLethal && id.Contains("ASHWATER"))
+            {
+                int totalCombatDmgCards = snap.Hand.Concat(snap.DrawPile).Concat(snap.DiscardPile)
+                    .Count(CardSelectionScorer.IsCombatDamageSource);
+                bool allowBasicBurn = snap.RoomTypeTag is "Boss" or "Elite" || bestHpLost >= 10;
+                int burnableJunk = 0;
+                int remDmgBudget = totalCombatDmgCards;
+                foreach (CardSnapshot hc in snap.Hand)
+                {
+                    if (hc.Category is CardCategory.Status or CardCategory.Curse || hc.Dynamics.HasFlag(CardDynamics.Unplayable))
+                    {
+                        burnableJunk++;
+                    }
+                    else if (allowBasicBurn && !hc.IsUpgraded)
+                    {
+                        if (hc.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase))
+                        {
+                            burnableJunk++;
+                        }
+                        else if (hc.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) && remDmgBudget > 1)
+                        {
+                            burnableJunk++;
+                            remDmgBudget--;
+                        }
+                    }
+                }
+
+                int fnpAmt = snap.SafePlayerPowers
+                    .Where(pw => EnemyTacticsClassifier.NormalizePowerId(pw.Id).Contains("FEEL_NO_PAIN"))
+                    .Sum(pw => Math.Max(0, pw.Amount));
+                int deAmt = Math.Max(
+                    Math.Max(0, snap.PlayerPowers.DarkEmbrace),
+                    snap.SafePlayerPowers.Where(pw => EnemyTacticsClassifier.NormalizePowerId(pw.Id).Contains("DARK_EMBRACE")).Sum(pw => Math.Max(0, pw.Amount)));
+
+                if (burnableJunk >= 2 || (burnableJunk >= 1 && (fnpAmt > 0 || deAmt > 0)))
+                {
+                    double fnpBonus = fnpAmt > 0 ? Math.Min(bestHpLost > 0 ? bestHpLost + 4 : 12, burnableJunk * fnpAmt * 1.1) : 0.0;
+                    double deBonus = deAmt > 0 ? burnableJunk * deAmt * 3.5 : 0.0;
+                    double ashEv = burnableJunk * 5.2 + fnpBonus + deBonus + orniBonus;
+                    if (ashEv > ev)
+                    {
+                        ev = ashEv;
+                        reasonTag = $"灰水烧{burnableJunk}张废/基础牌{(fnpAmt > 0 ? "+无痛叠甲" : "")}{(deAmt > 0 ? "+黑拥抽牌" : "")}";
+                    }
+                }
+            }
+
             // L) Act 3 Final Boss Anti-Hoarding Floor — STRICTLY non-reactive potions & final boss ONLY!
             // NEVER dump GAMBLERS_BREW with 0 bad cards or dump on A10 DoubleBoss #1!
             bool cannotUseNow = (isFortifier && snap.PlayerBlock <= 0) ||
@@ -1273,6 +1385,45 @@ public static class PotionValueEvaluator
             .ToList();
     }
 
+    private static double EvaluateClairvoyantGeneratedCardEv(
+        CardSnapshot c,
+        CombatSnapshot snap,
+        int bestHpLost,
+        int remainingEnemyHpGap,
+        bool hasAdaptableEnemy,
+        double estimatedRemainingTurns)
+    {
+        int aliveEnemies = Math.Max(1, snap.Enemies.Count(e => e.Hp > 0));
+        int cDmg = c.BaseDamage > 0
+            ? c.BaseDamage * Math.Max(1, c.Hits) * (c.TargetAllEnemies ? aliveEnemies : 1)
+            : 0;
+        if (!hasAdaptableEnemy && cDmg > 0 && remainingEnemyHpGap > 0 && cDmg >= remainingEnemyHpGap)
+        {
+            return bestHpLost + Math.Min(22.0, Math.Max(10.0, estimatedRemainingTurns * 5.0));
+        }
+
+        string cid = c.Id.ToUpperInvariant();
+        double val = 2.0;
+        if (c.EffectiveBlock > 0) val += Math.Min(Math.Max(bestHpLost, 10), c.EffectiveBlock) * 0.95;
+        if (cDmg > 0) val += cDmg * 0.65;
+        if (c.GainsIntangible > 0 || c.GainsBuffer > 0) val += Math.Max(16.0, bestHpLost * 0.85);
+        if (cid is "OFFERING" or "IMPERVIOUS") val += 18.0;
+        if (cid is "BARRICADE" or "DEMON_FORM" or "CORRUPTION" or "DARK_EMBRACE" or "FEEL_NO_PAIN" or "CRIMSON_MANTLE" or "PYRE" or "INFLAME" or "VICIOUS")
+        {
+            val += 18.0 + Math.Min(12.0, estimatedRemainingTurns * 2.5);
+        }
+        else if (c.Category == CardCategory.Power)
+        {
+            val += 8.0 + Math.Min(10.0, estimatedRemainingTurns * 2.0);
+        }
+        if (c.DrawAmount > 0 && !snap.PlayerPowers.NoDraw) val += c.DrawAmount * 3.5;
+        if (c.GainsEnergy > 0) val += c.GainsEnergy * 5.0;
+        if (c.AppliesWeak > 0 && bestHpLost > 0) val += Math.Min(bestHpLost, 10) * 0.7;
+        if (c.AppliesStrengthDown > 0 && bestHpLost > 0) val += Math.Min(bestHpLost, c.AppliesStrengthDown * 3);
+        if (c.AppliesVulnerable > 0 && snap.Enemies.Any(e => e.Hp > 0 && e.Artifact == 0 && e.Vulnerable == 0)) val += 6.0;
+        return val;
+    }
+
     private static bool IsMinionEnemy(EnemyCombatSnapshot e) =>
         e.IsMinion || e.SafePowers.Any(p => p.Id.Contains("MINION", StringComparison.OrdinalIgnoreCase));
 
@@ -1280,9 +1431,10 @@ public static class PotionValueEvaluator
         CombatSnapshot snap,
         IReadOnlyList<TurnPlanOption> plans,
         DefenseOutcome baselineDefense,
-        double estimatedRemainingTurns)
+        double estimatedRemainingTurns,
+        CombatTacticalProfile? profile = null)
     {
-        IReadOnlyList<PotionDecision> decisions = EvaluateAll(snap, plans, baselineDefense, estimatedRemainingTurns);
+        IReadOnlyList<PotionDecision> decisions = EvaluateAll(snap, plans, baselineDefense, estimatedRemainingTurns, profile);
         return decisions
             .Where(d => d.ShouldUse)
             .Take(2)

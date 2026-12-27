@@ -142,6 +142,7 @@ def run_single_seed(
     max_turns: int,
     appdata_sts2: Path | None = None,
     clairvoyant: bool = False,
+    no_combat_sl: bool = False,
 ) -> dict:
     clean_worker_run_saves(appdata_sts2, worker_uid)
     run_log = log_dir / f"seed_{seed}_{character}_A{ascension}.log"
@@ -160,6 +161,8 @@ def run_single_seed(
     env["STS2TRAINER_BENCH_WORKER_UID"] = str(worker_uid)
     env["STS2TRAINER_BENCH_NO_NEOW"] = "1" if no_neow else "0"
     env["STS2TRAINER_BENCH_CLAIRVOYANT"] = "1" if clairvoyant else "0"
+    if no_combat_sl:
+        env["STS2TRAINER_BENCH_COMBAT_SL"] = "0"
     env["STS2TRAINER_BENCH_OUT"] = str(seed_out_jsonl)
     env["STS2TRAINER_BENCH_AUDIT"] = str(audit_jsonl)
     env["STS2TRAINER_BENCH_LOG"] = str(run_log)
@@ -303,6 +306,7 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=5, help="Number of parallel headless game workers (default: 5)")
     parser.add_argument("--no-neow", action="store_true", help="Do not reveal NeowEpoch (simulate first tutorial run)")
     parser.add_argument("--clairvoyant", action="store_true", help="Enable Clairvoyant lookahead mode (STS2TRAINER_BENCH_CLAIRVOYANT=1)")
+    parser.add_argument("--no-combat-sl", action="store_true", help="Disable automatic combat S/L retry even when --clairvoyant is enabled")
     parser.add_argument("--seeds", nargs="*", help="Explicit seed list (e.g. --seeds BENCH1 BENCH2 BENCH3)")
     parser.add_argument("--count", type=int, default=5, help="Number of sequential seeds if --seeds not provided")
     parser.add_argument("--seed-prefix", default="STS2BENCH", help="Prefix for generated seeds")
@@ -362,6 +366,7 @@ def main() -> int:
                 max_turns=args.max_turns,
                 appdata_sts2=appdata_sts2 if appdata_sts2.exists() else None,
                 clairvoyant=args.clairvoyant,
+                no_combat_sl=args.no_combat_sl,
             )
             if (
                 rec.get("outcome") == "crash_or_no_result"
@@ -385,6 +390,7 @@ def main() -> int:
                     max_turns=args.max_turns,
                     appdata_sts2=appdata_sts2 if appdata_sts2.exists() else None,
                     clairvoyant=args.clairvoyant,
+                    no_combat_sl=args.no_combat_sl,
                 )
             with print_lock:
                 completed_count += 1

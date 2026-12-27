@@ -26,6 +26,7 @@ public static class BenchmarkConfig
     public static ulong WorkerPlayerId { get; } = ReadUlongEnvOrDefault("STS2TRAINER_BENCH_WORKER_UID", 0UL);
     public static bool UnlockNeow { get; } = ReadEnvOrDefault("STS2TRAINER_BENCH_NO_NEOW", "0") != "1";
     public static bool ClairvoyantMode { get; } = ReadEnvOrDefault("STS2TRAINER_BENCH_CLAIRVOYANT", "0") == "1";
+    public static bool CombatSlEnabled { get; } = ReadBoolEnvOrDefault("STS2TRAINER_BENCH_COMBAT_SL", ClairvoyantMode);
     public static string? OutputPath { get; } = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_OUT")?.Trim();
     public static string? LogFile { get; } = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_LOG")?.Trim();
     public static int MaxTurnsPerCombat { get; } = ReadIntEnvOrDefault("STS2TRAINER_BENCH_MAX_TURNS", 60);
@@ -47,6 +48,8 @@ public static class BenchmarkConfig
     public static int LastActIndex;
     public static int LastFloor;
     public static int PredErrorTurnCount;
+    public static int SlRetriesTotal;
+    public static int SlCombatsSaved;
     public static readonly List<string> ActBosses = new();
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -72,6 +75,8 @@ public static class BenchmarkConfig
         LastActIndex = 0;
         LastFloor = 0;
         PredErrorTurnCount = 0;
+        SlRetriesTotal = 0;
+        SlCombatsSaved = 0;
         ActBosses.Clear();
         Interlocked.Exchange(ref _resultWrittenFlag, 0);
         BenchmarkAuditLogger.Reset();
@@ -159,7 +164,9 @@ public static class BenchmarkConfig
                 act_bosses = actBosses,
                 killer_remaining_hp = killerRemainingHp,
                 unused_potions_at_end = unusedPotionsAtEnd,
-                pred_error_turns = predErrorTurns
+                pred_error_turns = predErrorTurns,
+                sl_retries_total = SlRetriesTotal,
+                sl_combats_saved = SlCombatsSaved
             };
 
             string line = JsonSerializer.Serialize(payload, JsonOpts);
@@ -209,5 +216,12 @@ public static class BenchmarkConfig
     {
         string? val = Environment.GetEnvironmentVariable(key)?.Trim();
         return float.TryParse(val, out float parsed) && parsed > 0.1f ? parsed : fallback;
+    }
+
+    private static bool ReadBoolEnvOrDefault(string key, bool fallback)
+    {
+        string? val = Environment.GetEnvironmentVariable(key)?.Trim();
+        if (string.IsNullOrWhiteSpace(val)) return fallback;
+        return val != "0" && !string.Equals(val, "false", StringComparison.OrdinalIgnoreCase);
     }
 }

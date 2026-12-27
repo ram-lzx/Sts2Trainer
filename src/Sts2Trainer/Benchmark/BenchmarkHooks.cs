@@ -142,7 +142,7 @@ public static class BenchmarkHooks
         slayer.Start(BenchmarkConfig.Seed!, null, BenchmarkConfig.LogFile, showPopups: false);
     }
 
-    private static void ApplyInstantSpeed()
+    internal static void ApplyInstantSpeed()
     {
         try
         {
@@ -255,6 +255,58 @@ public static class BenchmarkHooks
     // 3. Zero-Cheat Combat Takeover (Normal/Elite/Boss + Event Combats)
     // -------------------------------------------------------------------------
 
+    [HarmonyPatch(typeof(CombatRoomHandler), nameof(CombatRoomHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeCombatRoomHandle(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled) return true;
+        ApplyInstantSpeed();
+        __result = HandleRealCombatRoomAsync(ct);
+        return false;
+    }
+
+    private static async Task HandleRealCombatRoomAsync(CancellationToken ct)
+    {
+        RunState? initialRs = RunManager.Instance.DebugOnlyGetState();
+        AbstractRoom? initialRoom = initialRs?.CurrentRoom;
+        bool won = false;
+
+        void OnCombatWon(CombatRoom _)
+        {
+            won = true;
+        }
+
+        CombatManager.Instance.CombatWon += OnCombatWon;
+        try
+        {
+            await BenchmarkCombatDriver.RunRealCombatAsync(ct);
+
+            // ALWAYS re-read live RunState & Player after potential S/L reload!
+            RunState? liveRs = RunManager.Instance.DebugOnlyGetState();
+            Player? livePlayer = liveRs != null ? LocalContext.GetMe(liveRs) : null;
+            await WaitHelper.Until(() =>
+                won ||
+                (livePlayer?.Creature.IsDead ?? false) ||
+                liveRs == null ||
+                liveRs.CurrentRoom != initialRoom ||
+                !CombatManager.Instance.IsInProgress,
+                ct,
+                TimeSpan.FromSeconds(10),
+                "Combat ended but neither won nor left the room");
+
+            liveRs = RunManager.Instance.DebugOnlyGetState();
+            livePlayer = liveRs != null ? LocalContext.GetMe(liveRs) : null;
+            if (!won && (livePlayer?.Creature.IsAlive ?? false) && !(liveRs?.IsGameOver ?? false))
+            {
+                throw new InvalidOperationException("Combat ended without a win: the run left the room mid-fight");
+            }
+        }
+        finally
+        {
+            CombatManager.Instance.CombatWon -= OnCombatWon;
+        }
+    }
+
     [HarmonyPatch(typeof(CombatRoomHandler), "PlayCombatAsync")]
     [HarmonyPrefix]
     public static bool BeforeCombatRoomPlayCombat(Rng random, CancellationToken ct, ref Task __result)
@@ -263,6 +315,156 @@ public static class BenchmarkHooks
         ApplyInstantSpeed();
         __result = BenchmarkCombatDriver.RunRealCombatAsync(ct);
         return false;
+    }
+
+    [HarmonyPatch(typeof(AutoSlayer), "PlayRunAsync")]
+    [HarmonyPrefix]
+    public static bool BeforeAutoSlayerPlayRun(AutoSlayer __instance, string seed, AutoSlayMode mode, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled || !BenchmarkConfig.CombatSlEnabled) return true;
+        __result = PlayRunWithFreshRunStateAsync(__instance, seed, mode, ct);
+        return false;
+    }
+
+    private static async Task PlayRunWithFreshRunStateAsync(AutoSlayer slayer, string seed, AutoSlayMode mode, CancellationToken ct)
+    {
+        var showPopupsField = AccessTools.Field(typeof(AutoSlayer), "_showPopups");
+        var seedField = AccessTools.Field(typeof(AutoSlayer), "_seed");
+        var randomField = AccessTools.Field(typeof(AutoSlayer), "_random");
+        var cardSelectorScopeField = AccessTools.Field(typeof(AutoSlayer), "_cardSelectorScope");
+        var watchdogScopeField = AccessTools.Field(typeof(AutoSlayer), "_watchdogScope");
+        var screenInvariantsField = AccessTools.Field(typeof(AutoSlayer), "_screenInvariants");
+
+        var playMainMenuMethod = AccessTools.Method(typeof(AutoSlayer), "PlayMainMenuAsync");
+        var logRunStartedMethod = AccessTools.Method(typeof(AutoSlayer), "LogRunStartedAndCheckMode");
+        var handleRoomMethod = AccessTools.Method(typeof(AutoSlayer), "HandleRoomAsync");
+        var waitForRewardsMethod = AccessTools.Method(typeof(AutoSlayer), "WaitForRewardsScreenAsync");
+        var drainOverlaysMethod = AccessTools.Method(typeof(AutoSlayer), "DrainOverlayScreensAsync");
+        var clickRestProceedMethod = AccessTools.Method(typeof(AutoSlayer), "ClickRestSiteProceedIfNeeded");
+        var clickEventProceedMethod = AccessTools.Method(typeof(AutoSlayer), "ClickEventProceedIfNeeded");
+        var waitForGameOverMethod = AccessTools.Method(typeof(AutoSlayer), "WaitForGameOverScreenAsync");
+        var waitForMainMenuMethod = AccessTools.Method(typeof(AutoSlayer), "WaitForMainMenuAsync");
+        var logRunSummaryMethod = AccessTools.Method(typeof(AutoSlayer), "LogRunSummary");
+        var abandonRunMethod = AccessTools.Method(typeof(AutoSlayer), "AbandonRunAsync");
+
+        await WaitHelper.Until(() => NGame.Instance != null, ct, AutoSlayConfig.gameInitTimeout, "Game instance not initialized");
+        seedField?.SetValue(slayer, seed);
+        NGame.Instance!.DebugSeedOverride = seed;
+        ApplyInstantSpeed();
+        SaveManager.Instance.SetFtuesEnabled(enabled: false);
+        bool showPopups = showPopupsField?.GetValue(slayer) is bool sp && sp;
+        AutoSlayUnlocks.Apply(SaveManager.Instance.Progress, mode, showPopups);
+
+        var random = new Rng(MegaCrit.Sts2.Core.Helpers.StringHelper.GetDeterministicHashCode(seed));
+        randomField?.SetValue(slayer, random);
+        cardSelectorScopeField?.SetValue(slayer, MegaCrit.Sts2.Core.CardSelection.CardSelectorStack.SetTestSelector(new AutoSlayCardSelector(random)));
+        watchdogScopeField?.SetValue(slayer, Watchdog.Use(new Watchdog(AutoSlayLog.Info, AutoSlayLog.Error)));
+        screenInvariantsField?.SetValue(slayer, ScreenInvariantMonitor.Install(AutoSlayLog.Error));
+
+        Watchdog.Current?.Reset("Playing main menu");
+        await (Task)playMainMenuMethod.Invoke(slayer, new object[] { MegaCrit.Sts2.Core.AutoSlay.Launchers.RunLaunchers.For(mode), ct })!;
+        await WaitHelper.Until(() => RunManager.Instance.DebugOnlyGetState() != null, ct, AutoSlayConfig.runStateTimeout, "Run state not initialized");
+
+        RunState runState = RunManager.Instance.DebugOnlyGetState()!;
+        logRunStartedMethod.Invoke(null, new object[] { runState, mode });
+        IRoomNavigator navigator = RoomNavigators.For(mode);
+        MemoryProfiler.SetBaseline();
+        await WaitHelper.Until(() => runState.CurrentRoom != null && runState.CurrentRoom.RoomType != RoomType.Unassigned, ct, AutoSlayConfig.nodeWaitTimeout, "Room type not assigned");
+
+        int checkedActIndex = -1;
+        while (true)
+        {
+            runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
+            if (runState.TotalFloor >= 60) break;
+
+            ct.ThrowIfCancellationRequested();
+            (screenInvariantsField?.GetValue(slayer) as ScreenInvariantMonitor)?.ThrowIfViolated();
+            if (runState.CurrentActIndex != checkedActIndex)
+            {
+                checkedActIndex = runState.CurrentActIndex;
+                await ActEntryCheck.RunAsync(runState, mode, ct);
+            }
+
+            RoomType roomType = runState.CurrentRoom!.RoomType;
+            RunPosition position = RunPosition.Of(runState);
+            bool isFirstBossInDoubleBossMode = roomType == RoomType.Boss &&
+                                               runState.Map.SecondBossMapPoint != null &&
+                                               runState.CurrentMapCoord == runState.Map.BossMapPoint.coord;
+            Watchdog.Current?.Reset($"Entering {roomType} room (Act {runState.CurrentActIndex + 1}, Floor {runState.ActFloor})");
+            AutoSlayLog.EnterRoom(roomType, runState.CurrentActIndex, runState.ActFloor);
+            string roomLabel = $"{roomType}:Act{runState.CurrentActIndex + 1}:F{runState.ActFloor}";
+            MemoryProfiler.LogSnapshot("pre-room:" + roomLabel);
+
+            await (Task)handleRoomMethod.Invoke(slayer, new object[] { roomType, ct })!;
+
+            // Refresh RunState immediately after room handling so S/L reloads point to the new live RunState!
+            runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
+            position = RunPosition.Of(runState);
+
+            if ((uint)(roomType - 1) > 2u)
+            {
+                await Task.Delay(500, ct);
+            }
+            else
+            {
+                await (Task)waitForRewardsMethod.Invoke(slayer, new object[] { runState, position, ct })!;
+            }
+            await (Task)drainOverlaysMethod.Invoke(slayer, new object[] { ct, false })!;
+            runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
+
+            if (roomType == RoomType.RestSite)
+            {
+                await (Task)clickRestProceedMethod.Invoke(slayer, new object[] { runState, position, ct })!;
+            }
+            if (roomType == RoomType.Event)
+            {
+                await (Task)clickEventProceedMethod.Invoke(slayer, new object[] { runState, position, ct })!;
+            }
+            MemoryProfiler.LogSnapshot("post-room:" + roomLabel);
+            runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
+
+            if (roomType == RoomType.Boss && !isFirstBossInDoubleBossMode)
+            {
+                Watchdog.Current?.Reset("Waiting for act transition after boss");
+                RoomType postBossRoomType = RoomType.Boss;
+                await WaitHelper.Until(() =>
+                {
+                    RunState? live = RunManager.Instance.DebugOnlyGetState();
+                    AbstractRoom? currentRoom = live?.CurrentRoom;
+                    if (currentRoom == null) return false;
+                    postBossRoomType = currentRoom.RoomType;
+                    return postBossRoomType != RoomType.Boss;
+                }, ct, TimeSpan.FromSeconds(10), "Act transition did not start after boss");
+
+                runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
+                AutoSlayLog.Info($"Post-boss transition: room type is now {postBossRoomType}");
+                bool isLastAct = position.ActIndex >= runState.Acts.Count - 1;
+                if (postBossRoomType == RoomType.Event && isLastAct)
+                {
+                    Watchdog.Current?.Reset($"Entering {postBossRoomType} room (Act {runState.CurrentActIndex + 1}, Floor {runState.ActFloor})");
+                    AutoSlayLog.EnterRoom(postBossRoomType, runState.CurrentActIndex, runState.ActFloor);
+                    await (Task)handleRoomMethod.Invoke(slayer, new object[] { postBossRoomType, ct })!;
+                    await (Task)waitForGameOverMethod.Invoke(slayer, new object[] { ct })!;
+                    await (Task)drainOverlaysMethod.Invoke(slayer, new object[] { ct, false })!;
+                    Watchdog.Current?.Reset("Waiting for main menu after victory");
+                    await (Task)waitForMainMenuMethod.Invoke(slayer, new object[] { ct })!;
+                    AutoSlayLog.Action("Victory! Run completed and returned to main menu");
+                    logRunSummaryMethod.Invoke(null, new object[] { runState, "victory" });
+                    return;
+                }
+                await navigator.WaitForNextActAsync(runState, ct);
+                runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
+                MemoryProfiler.LogSnapshot($"act-transition:Act{runState.CurrentActIndex + 1}");
+            }
+
+            Watchdog.Current?.Reset("Moving to the next room");
+            runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
+            await navigator.AdvanceAsync(runState, position, random, ct);
+        }
+
+        AutoSlayLog.Action("Run completed (max floor reached). Abandoning");
+        logRunSummaryMethod.Invoke(null, new object[] { runState, "max floor reached" });
+        await (Task)abandonRunMethod.Invoke(slayer, new object[] { ct })!;
     }
 
     [HarmonyPatch(typeof(EventRoomHandler), "HandleEventCombat")]
@@ -290,21 +492,26 @@ public static class BenchmarkHooks
 
     private static async Task WaitForRewardsOrDeathAsync(RunState runState, RunPosition position, CancellationToken ct)
     {
+        runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
         Player? player = LocalContext.GetMe(runState) ?? runState.Players.FirstOrDefault();
 
         await WaitHelper.Until(() =>
-            NOverlayStack.Instance?.Peek() is NRewardsScreen ||
-            NOverlayStack.Instance?.Peek() is NGameOverScreen ||
-            RunPosition.HasLeft(runState, position) ||
-            (player?.Creature.IsDead ?? false) ||
-            runState.IsGameOver,
+            !BenchmarkCombatDriver.IsSlReloading &&
+            (NOverlayStack.Instance?.Peek() is NRewardsScreen ||
+             NOverlayStack.Instance?.Peek() is NGameOverScreen ||
+             RunPosition.HasLeft(RunManager.Instance.DebugOnlyGetState() ?? runState, position) ||
+             (LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState() ?? runState)?.Creature.IsDead ?? false) ||
+             (RunManager.Instance.DebugOnlyGetState() ?? runState).IsGameOver),
             ct,
             TimeSpan.FromSeconds(10),
             "Neither rewards screen nor game over appeared after combat");
 
-        bool died = (player?.Creature.IsDead ?? false) ||
-                    runState.IsGameOver ||
-                    NOverlayStack.Instance?.Peek() is NGameOverScreen;
+        runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
+        player = LocalContext.GetMe(runState) ?? runState.Players.FirstOrDefault();
+        bool died = !BenchmarkCombatDriver.IsSlReloading &&
+                    ((player?.Creature.IsDead ?? false) ||
+                     runState.IsGameOver ||
+                     NOverlayStack.Instance?.Peek() is NGameOverScreen);
 
         if (died)
         {

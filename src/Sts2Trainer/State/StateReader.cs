@@ -1358,9 +1358,26 @@ public static class StateReader
 
         IReadOnlyList<CardSnapshot>? clairvoyantDrawStream = null;
         IReadOnlyList<int>? clairvoyantRandomTargets = null;
+        int clairvoyantDrawPileCount = -1;
+        IClairvoyantRng? clairvoyantShuffleRng = null;
+        IClairvoyantRng? clairvoyantCardSelectRng = null;
+        Dictionary<string, IReadOnlyList<CardSnapshot>>? clairvoyantPotionGeneratedCards = null;
+        CardSnapshot? clairvoyantInfernalBladeCard = null;
         if (clairvoyantMode)
         {
             const int MaxDrawStream = 18;
+            clairvoyantDrawPileCount = pcs.DrawPile.Cards.Count;
+            if (player.RunState?.Rng?.Shuffle != null)
+            {
+                clairvoyantShuffleRng = new Sts2ClairvoyantRng(
+                    new MegaCrit.Sts2.Core.Random.Rng(player.RunState.Rng.Shuffle.ToSerializable()));
+            }
+            if (player.RunState?.Rng?.CombatCardSelection != null)
+            {
+                clairvoyantCardSelectRng = new Sts2ClairvoyantRng(
+                    new MegaCrit.Sts2.Core.Random.Rng(player.RunState.Rng.CombatCardSelection.ToSerializable()));
+            }
+
             var streamModels = new List<CardModel>(MaxDrawStream);
             try
             {
@@ -1406,6 +1423,82 @@ public static class StateReader
                 }
             }
             catch { }
+
+            // Zero-side-effect preview for Attack/Skill/Power/Colorless Potions and InfernalBlade
+            // NEVER calls CardFactory.GetDistinctForCombat or CombatState.CreateCard (which mutates CombatState via AddCard).
+            if (player.RunState?.Rng?.CombatCardGeneration != null)
+            {
+                try
+                {
+                    var genRngState = player.RunState.Rng.CombatCardGeneration.ToSerializable();
+                    var constraint = player.RunState.CardMultiplayerConstraint;
+                    var unlockState = player.UnlockState;
+
+                    List<CardSnapshot> PreviewDistinctCards(IEnumerable<CardModel> rawPool, int count, bool applyPlayerAtkMods)
+                    {
+                        var clonedGen = new MegaCrit.Sts2.Core.Random.Rng(genRngState);
+                        var filtered = MegaCrit.Sts2.Core.Factories.CardFactory.FilterForCombat(
+                            rawPool.Where(c => c.IsAllowedInRun(player.RunState)));
+                        var picked = filtered.TakeRandom(count, clonedGen).ToList();
+                        var res = new List<CardSnapshot>(picked.Count);
+                        double weakMult = playerPowers.Weak > 0 ? 0.75 : 1.0;
+                        foreach (CardModel cm in picked)
+                        {
+                            CardSnapshot s = ToCardSnapshot(cm, combatState: null, player: player, inHand: false, computeCombatStats: false);
+                            int adjDmg = (applyPlayerAtkMods && s.BaseDamage > 0 && !s.DamageEqualsCurrentBlock)
+                                ? Math.Max(0, (int)Math.Floor((s.BaseDamage + playerPowers.Strength) * weakMult))
+                                : s.BaseDamage;
+                            res.Add(s with
+                            {
+                                Cost = s.CostsX ? s.Cost : 0,
+                                BaseCost = s.CostsX ? s.BaseCost : 0,
+                                IsPlayable = !s.Dynamics.HasFlag(CardDynamics.Unplayable),
+                                BaseDamage = adjDmg
+                            });
+                        }
+                        return res;
+                    }
+
+                    var heldPotionIds = new HashSet<string>(
+                        player.Potions.Where(p => p != null).Select(p => p.Id.Entry.ToUpperInvariant()),
+                        StringComparer.OrdinalIgnoreCase);
+
+                    if (heldPotionIds.Any(id => id is "ATTACK_POTION" or "SKILL_POTION" or "POWER_POTION" or "COLORLESS_POTION"))
+                    {
+                        clairvoyantPotionGeneratedCards = new Dictionary<string, IReadOnlyList<CardSnapshot>>(StringComparer.OrdinalIgnoreCase);
+                        IEnumerable<CardModel> charPool = player.Character.CardPool.GetUnlockedCards(unlockState, constraint);
+                        if (heldPotionIds.Contains("ATTACK_POTION"))
+                        {
+                            clairvoyantPotionGeneratedCards["ATTACK_POTION"] = PreviewDistinctCards(charPool.Where(c => c.Type == CardType.Attack), 3, applyPlayerAtkMods: true);
+                        }
+                        if (heldPotionIds.Contains("SKILL_POTION"))
+                        {
+                            clairvoyantPotionGeneratedCards["SKILL_POTION"] = PreviewDistinctCards(charPool.Where(c => c.Type == CardType.Skill), 3, applyPlayerAtkMods: false);
+                        }
+                        if (heldPotionIds.Contains("POWER_POTION"))
+                        {
+                            clairvoyantPotionGeneratedCards["POWER_POTION"] = PreviewDistinctCards(charPool.Where(c => c.Type == CardType.Power), 3, applyPlayerAtkMods: false);
+                        }
+                        if (heldPotionIds.Contains("COLORLESS_POTION"))
+                        {
+                            IEnumerable<CardModel> colorlessPool = ModelDb.CardPool<MegaCrit.Sts2.Core.Models.CardPools.ColorlessCardPool>()
+                                .GetUnlockedCards(unlockState, constraint);
+                            clairvoyantPotionGeneratedCards["COLORLESS_POTION"] = PreviewDistinctCards(colorlessPool, 3, applyPlayerAtkMods: true);
+                        }
+                    }
+
+                    bool handHasInfernalBlade = pcs.Hand.Cards.Any(c =>
+                        c.Id.Entry.Equals("INFERNAL_BLADE", StringComparison.OrdinalIgnoreCase));
+                    if (handHasInfernalBlade)
+                    {
+                        IEnumerable<CardModel> atkPool = player.Character.CardPool
+                            .GetUnlockedCards(unlockState, constraint)
+                            .Where(c => c.Type == CardType.Attack);
+                        clairvoyantInfernalBladeCard = PreviewDistinctCards(atkPool, 1, applyPlayerAtkMods: true).FirstOrDefault();
+                    }
+                }
+                catch { }
+            }
         }
 
         return new CombatSnapshot(
@@ -1446,7 +1539,30 @@ public static class StateReader
             IsFinalAct3Boss: isFinalAct3Boss,
             ClairvoyantMode: clairvoyantMode,
             ClairvoyantDrawStream: clairvoyantDrawStream,
-            ClairvoyantRandomTargetIndices: clairvoyantRandomTargets);
+            ClairvoyantRandomTargetIndices: clairvoyantRandomTargets,
+            ClairvoyantDrawPileCount: clairvoyantDrawPileCount,
+            ClairvoyantShuffleRng: clairvoyantShuffleRng,
+            ClairvoyantCardSelectRng: clairvoyantCardSelectRng,
+            ClairvoyantPotionGeneratedCards: clairvoyantPotionGeneratedCards,
+            ClairvoyantInfernalBladeCard: clairvoyantInfernalBladeCard);
+    }
+
+    private sealed class Sts2ClairvoyantRng : IClairvoyantRng
+    {
+        private readonly MegaCrit.Sts2.Core.Random.Rng _rng;
+
+        public Sts2ClairvoyantRng(MegaCrit.Sts2.Core.Random.Rng rng)
+        {
+            _rng = rng;
+        }
+
+        public int NextInt(int minInclusive, int maxExclusive) => _rng.NextInt(minInclusive, maxExclusive);
+
+        public IClairvoyantRng ForkForShuffle() =>
+            new Sts2ClairvoyantRng(new MegaCrit.Sts2.Core.Random.Rng(_rng.NextUnsignedLong()));
+
+        public IClairvoyantRng Clone() =>
+            new Sts2ClairvoyantRng(new MegaCrit.Sts2.Core.Random.Rng(_rng.ToSerializable()));
     }
 
     private static string SummarizeNonAttackIntent(AbstractIntent intent) => intent switch

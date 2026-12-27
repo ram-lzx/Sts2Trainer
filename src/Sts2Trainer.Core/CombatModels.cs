@@ -325,6 +325,13 @@ public sealed record PotionSnapshot(
     int BlockNextTurn = 0,
     int Radiance = 0);
 
+public interface IClairvoyantRng
+{
+    int NextInt(int minInclusive, int maxExclusive);
+    IClairvoyantRng ForkForShuffle() => this;
+    IClairvoyantRng Clone();
+}
+
 public sealed record CombatSnapshot(
     string EncounterId,
     int ActIndex,
@@ -363,7 +370,12 @@ public sealed record CombatSnapshot(
     bool IsFinalAct3Boss = true,
     bool ClairvoyantMode = false,
     IReadOnlyList<CardSnapshot>? ClairvoyantDrawStream = null,
-    IReadOnlyList<int>? ClairvoyantRandomTargetIndices = null)
+    IReadOnlyList<int>? ClairvoyantRandomTargetIndices = null,
+    int ClairvoyantDrawPileCount = -1,
+    IClairvoyantRng? ClairvoyantShuffleRng = null,
+    IClairvoyantRng? ClairvoyantCardSelectRng = null,
+    IReadOnlyDictionary<string, IReadOnlyList<CardSnapshot>>? ClairvoyantPotionGeneratedCards = null,
+    CardSnapshot? ClairvoyantInfernalBladeCard = null)
 {
     public IReadOnlyList<PotionSnapshot> SafePotions => Potions ?? Array.Empty<PotionSnapshot>();
     public IReadOnlyList<RelicSnapshot> SafeRelics => Relics ?? Array.Empty<RelicSnapshot>();

@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using HarmonyLib;
 using MegaCrit.Sts2.Core.AutoSlay;
 using MegaCrit.Sts2.Core.AutoSlay.Helpers;
 using MegaCrit.Sts2.Core.Combat;
@@ -14,7 +16,12 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen;
+using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves;
 using Sts2Trainer.Core;
 using Sts2Trainer.State;
 
@@ -27,6 +34,38 @@ namespace Sts2Trainer.Benchmark;
 /// </summary>
 public static class BenchmarkCombatDriver
 {
+    public static volatile bool IsSlReloading;
+
+    private static readonly CombatTacticalProfile[] BossRetryProfiles =
+    {
+        CombatTacticalProfile.BossRace,
+        CombatTacticalProfile.EarlyPotionTempo,
+        CombatTacticalProfile.DefensiveTurtle,
+        CombatTacticalProfile.RngShuffleShift
+    };
+
+    private static readonly CombatTacticalProfile[] EliteRetryProfiles =
+    {
+        CombatTacticalProfile.BossRace,
+        CombatTacticalProfile.EarlyPotionTempo
+    };
+
+    private enum AttemptOutcome
+    {
+        Won,
+        EarlyLethalAbort,
+        Died
+    }
+
+    private sealed record AttemptResult(
+        AttemptOutcome Outcome,
+        int CombatStartHp,
+        int FinalHp,
+        int HpLost,
+        int Turns,
+        PendingTurnAudit? PendingTurn,
+        string ProfileName);
+
     public static async Task RunRealCombatAsync(CancellationToken ct)
     {
         AutoSlayLog.Action("[Bench] Waiting for real combat to start (ZERO CHEATS)");
@@ -41,12 +80,12 @@ public static class BenchmarkCombatDriver
 
         CombatState? initialState = CombatManager.Instance.DebugOnlyGetState();
         CombatSnapshot? initialSnap = StateReader.TryReadCombat(initialState);
-        int combatStartHp = player.Creature.CurrentHp;
 
         BenchmarkAuditLogger.InitRelicsIfNeeded(player);
         BenchmarkAuditLogger.CheckAndRecordRelicDelta(player, "combat_start");
 
         BenchmarkConfig.CombatsEntered++;
+        string roomType = initialSnap?.RoomTypeTag ?? "Monster";
         if (initialSnap != null)
         {
             BenchmarkConfig.LastEncounterId = initialSnap.EncounterId;
@@ -65,11 +104,175 @@ public static class BenchmarkCombatDriver
             BenchmarkConfig.LastFloor = runState.TotalFloor;
         }
 
+        // Capture opening-state SerializableRun in memory BEFORE playing any card (survives GameOver save deletion)
+        SerializableRun? cachedSave = null;
+        if (BenchmarkConfig.CombatSlEnabled && roomType is "Boss" or "Elite")
+        {
+            try
+            {
+                if (SaveManager.Instance.CurrentRunSaveTask != null)
+                {
+                    await SaveManager.Instance.CurrentRunSaveTask;
+                }
+                if (SaveManager.Instance.HasRunSave)
+                {
+                    cachedSave = SaveManager.Instance.LoadRunSave().SaveData;
+                }
+                if (cachedSave == null && runState != null && RunManager.Instance.IsSingleplayerOrFakeMultiplayer)
+                {
+                    cachedSave = RunManager.Instance.ToSave(null);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[Sts2Trainer.Bench.SL] Failed caching opening save: {ex.Message}");
+            }
+        }
+
+        CombatTacticalProfile[] retryProfiles = cachedSave == null
+            ? Array.Empty<CombatTacticalProfile>()
+            : (roomType == "Boss" ? BossRetryProfiles : (roomType == "Elite" ? EliteRetryProfiles : Array.Empty<CombatTacticalProfile>()));
+
+        var combatSw = Stopwatch.StartNew();
+        const double SlBudgetSec = 120.0;
+        int slRetriesUsed = 0;
+        CombatTacticalProfile activeProfile = CombatTacticalProfile.Standard;
+        AttemptResult result;
+
+        while (true)
+        {
+            bool hasRetryRemaining = slRetriesUsed < retryProfiles.Length &&
+                                     cachedSave != null &&
+                                     combatSw.Elapsed.TotalSeconds < SlBudgetSec;
+
+            result = await RunSingleCombatAttemptAsync(activeProfile, hasRetryRemaining, ct);
+            if (result.Outcome == AttemptOutcome.Won)
+            {
+                break;
+            }
+
+            if (!hasRetryRemaining || cachedSave == null)
+            {
+                break;
+            }
+
+            CombatTacticalProfile nextProfile = retryProfiles[slRetriesUsed];
+            AutoSlayLog.Action($"[Bench.SL] {result.Outcome} in {BenchmarkConfig.LastEncounterId} (profile={activeProfile.Name}); reloading for retry {slRetriesUsed + 1}/{retryProfiles.Length} with {nextProfile.Name}...");
+            bool reloaded = await ReloadCachedCombatAsync(cachedSave, ct);
+            if (!reloaded)
+            {
+                AutoSlayLog.Warn("[Bench.SL] Reload failed; falling back to defeat result.");
+                break;
+            }
+
+            slRetriesUsed++;
+            BenchmarkConfig.SlRetriesTotal++;
+            activeProfile = nextProfile;
+        }
+
+        runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
+        player = (runState != null ? LocalContext.GetMe(runState) : StateReader.GetLocalPlayer()) ?? player;
+
+        bool won = result.Outcome == AttemptOutcome.Won && !player.Creature.IsDead && !(runState?.IsGameOver ?? false);
+        BenchmarkConfig.TotalCombatHpLost += result.HpLost;
+        if (won && slRetriesUsed > 0)
+        {
+            BenchmarkConfig.SlCombatsSaved++;
+        }
+
+        if (result.PendingTurn != null)
+        {
+            ResolvePendingTurn(result.PendingTurn, result.FinalHp, combatWon: won, playerDied: !won);
+        }
+
+        var enemiesRemainingHp = new Dictionary<string, string>();
+        if (!won)
+        {
+            CombatState? finalCs = CombatManager.Instance.DebugOnlyGetState();
+            if (finalCs != null)
+            {
+                for (int i = 0; i < finalCs.Enemies.Count; i++)
+                {
+                    var enemy = finalCs.Enemies[i];
+                    if (enemy.IsAlive)
+                    {
+                        string id = enemy.Monster?.Id.Entry ?? "UNKNOWN";
+                        enemiesRemainingHp[$"{id}#{i}"] = $"{enemy.CurrentHp}/{enemy.MaxHp}";
+                    }
+                }
+            }
+        }
+        string[] unusedPotionIds = player.Potions
+            .Where(p => p != null)
+            .Select(p => p.Id.Entry)
+            .ToArray();
+
+        BenchmarkAuditLogger.Record("combat_end", new
+        {
+            encounter = BenchmarkConfig.LastEncounterId,
+            room_type = BenchmarkConfig.LastRoomType,
+            result = won ? "win" : "defeat",
+            start_hp = result.CombatStartHp,
+            end_hp = result.FinalHp,
+            hp_lost = result.HpLost,
+            turns = result.Turns,
+            sl_retries = slRetriesUsed,
+            sl_profile = result.ProfileName,
+            enemies_remaining_hp = enemiesRemainingHp,
+            unused_potions = unusedPotionIds
+        });
+        BenchmarkAuditLogger.CheckAndRecordRelicDelta(player, "combat_end");
+
+        string encDisplay = !string.IsNullOrWhiteSpace(BenchmarkConfig.LastEncounterTitle) &&
+                            BenchmarkConfig.LastEncounterTitle != BenchmarkConfig.LastEncounterId
+            ? $"{BenchmarkConfig.LastEncounterTitle}/{BenchmarkConfig.LastEncounterId}"
+            : BenchmarkConfig.LastEncounterId;
+
+        if (won)
+        {
+            BenchmarkConfig.CombatsWon++;
+            string slTag = slRetriesUsed > 0 ? $" [S/L saved via {result.ProfileName}, retries={slRetriesUsed}]" : "";
+            string unusedPotInfo = "";
+            if (result.HpLost >= 15)
+            {
+                try
+                {
+                    var pots = player.Potions
+                        .Where(p => p != null)
+                        .Select(p => { try { return p.Title.GetFormattedText(); } catch { return p.Id.Entry; } })
+                        .ToList();
+                    if (pots.Count > 0) unusedPotInfo = $" | 未用药水:[{string.Join(",", pots)}]";
+                }
+                catch { }
+            }
+            AutoSlayLog.Action($"[Bench] Combat WON ({encDisplay}, HP {result.CombatStartHp}->{result.FinalHp}, -{result.HpLost}){slTag}{unusedPotInfo}");
+        }
+        else
+        {
+            AutoSlayLog.Action($"[Bench] Player DIED in {encDisplay} (Act {BenchmarkConfig.LastActIndex + 1}, Floor {BenchmarkConfig.LastFloor}, sl_retries={slRetriesUsed})");
+            BenchmarkConfig.WriteRunResult(runState, victory: false, outcome: "defeat");
+        }
+    }
+
+    private static async Task<AttemptResult> RunSingleCombatAttemptAsync(
+        CombatTacticalProfile activeProfile,
+        bool canRetryOnDeath,
+        CancellationToken ct)
+    {
+        RunState? runState = RunManager.Instance.DebugOnlyGetState();
+        Player? player = runState != null ? LocalContext.GetMe(runState) : StateReader.GetLocalPlayer();
+        if (player == null)
+        {
+            return new AttemptResult(AttemptOutcome.Died, 0, 0, 0, 0, null, activeProfile.Name);
+        }
+
+        int combatStartHp = player.Creature.CurrentHp;
         var enemyIntentHistory = new Dictionary<int, List<string>>();
         int lastRecordedRound = -1;
         int turnCount = 0;
         int lastPlayedTurnNumber = 0;
         PendingTurnAudit? pendingTurn = null;
+        bool earlyLethalAbort = false;
 
         while (CombatManager.Instance.IsInProgress && !player.Creature.IsDead && turnCount < BenchmarkConfig.MaxTurnsPerCombat)
         {
@@ -137,7 +340,7 @@ public static class BenchmarkCombatDriver
                 CombatSnapshot? snap = ReadSnapshotWithHistory(cs, enemyIntentHistory, ref lastRecordedRound);
                 if (snap == null) break;
 
-                CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+                CombatSolutionSummary sol = TurnPlanSolver.Solve(snap, activeProfile);
                 lastSol = sol;
                 solStaleAfterAction = false;
 
@@ -146,7 +349,8 @@ public static class BenchmarkCombatDriver
                     snap,
                     sol.RecommendedPlans,
                     sol.CurrentDefenseIfEndNow,
-                    sol.EstimatedRemainingTurns);
+                    sol.EstimatedRemainingTurns,
+                    activeProfile);
 
                 if (!turnStartRecorded)
                 {
@@ -228,7 +432,7 @@ public static class BenchmarkCombatDriver
                     }
                 }
 
-                // 2. Pick top recommended plan (#1 = Lethal or Defensive-Optimal; falls back to #2 if #1 is empty hold)
+                // 2. Pick top recommended plan (profile-adjusted by TurnPlanSolver)
                 TurnPlanOption? chosenPlan = sol.RecommendedPlans.FirstOrDefault();
                 if (chosenPlan != null)
                 {
@@ -257,7 +461,6 @@ public static class BenchmarkCombatDriver
 
                 if (cardToPlay == null || matchedStep == null)
                 {
-                    // Solver's recommended step couldn't be matched to a currently playable card; stop to avoid infinite loops.
                     lastEndReason = $"unmatchedPlan({string.Join("->", chosenPlan.Steps.Select(s => s.CardId))})";
                     break;
                 }
@@ -309,7 +512,7 @@ public static class BenchmarkCombatDriver
                         CombatSnapshot? endSnap = endCs != null ? ReadSnapshotWithHistory(endCs, enemyIntentHistory, ref lastRecordedRound) : null;
                         if (endSnap != null)
                         {
-                            lastSol = TurnPlanSolver.Solve(endSnap);
+                            lastSol = TurnPlanSolver.Solve(endSnap, activeProfile);
                         }
                     }
                     predEnemyHpLost = lastSol?.CurrentDefenseIfEndNow.ExactHpLost ?? 0;
@@ -347,6 +550,18 @@ public static class BenchmarkCombatDriver
                     HadPotions: turnHadPotions,
                     UsedAnyPotion: usedPotionsArr.Length > 0,
                     PotionsEval: turnPotionEvalRecords.ToArray());
+
+                // Early lethal abort (before EndTurn deletes the save or triggers GameOver!)
+                if (canRetryOnDeath &&
+                    CombatManager.Instance.IsInProgress &&
+                    !player.Creature.IsDead &&
+                    predEnemyHpLost >= endHp &&
+                    !player.Potions.Any(p => p != null && p.Id.Entry.Contains("FAIRY", StringComparison.OrdinalIgnoreCase)))
+                {
+                    AutoSlayLog.Action($"[Bench.SL] Early lethal abort on T{playingTurnNumber} (HP={endHp}, predLoss={predEnemyHpLost})");
+                    earlyLethalAbort = true;
+                    break;
+                }
             }
 
             if (!CombatManager.Instance.IsInProgress || player.Creature.IsDead)
@@ -376,6 +591,12 @@ public static class BenchmarkCombatDriver
             }
         }
 
+        if (earlyLethalAbort)
+        {
+            int curHp = Math.Max(0, player.Creature.CurrentHp);
+            return new AttemptResult(AttemptOutcome.EarlyLethalAbort, combatStartHp, curHp, Math.Max(0, combatStartHp - curHp), turnCount, pendingTurn, activeProfile.Name);
+        }
+
         Watchdog.Current?.Reset("[Bench] Waiting for combat to finish");
         await WaitHelper.Until(
             () => !CombatManager.Instance.IsInProgress || player.Creature.IsDead,
@@ -385,78 +606,66 @@ public static class BenchmarkCombatDriver
 
         int finalCombatHp = Math.Max(0, player.Creature.CurrentHp);
         int hpLost = Math.Max(0, combatStartHp - finalCombatHp);
-        BenchmarkConfig.TotalCombatHpLost += hpLost;
-
         bool won = !player.Creature.IsDead && !(runState?.IsGameOver ?? false);
-        if (pendingTurn != null)
-        {
-            ResolvePendingTurn(pendingTurn, finalCombatHp, combatWon: won, playerDied: !won);
-            pendingTurn = null;
-        }
+        return new AttemptResult(won ? AttemptOutcome.Won : AttemptOutcome.Died, combatStartHp, finalCombatHp, hpLost, turnCount, pendingTurn, activeProfile.Name);
+    }
 
-        var enemiesRemainingHp = new Dictionary<string, string>();
-        if (!won)
+    private static async Task<bool> ReloadCachedCombatAsync(SerializableRun cachedSave, CancellationToken ct)
+    {
+        IsSlReloading = true;
+        try
         {
-            CombatState? finalCs = CombatManager.Instance.DebugOnlyGetState();
-            if (finalCs != null)
+            if (NOverlayStack.Instance?.Peek() is NGameOverScreen)
             {
-                for (int i = 0; i < finalCs.Enemies.Count; i++)
+                try { NOverlayStack.Instance.Clear(); } catch { }
+            }
+
+            AccessTools.PropertySetter(typeof(RunManager), nameof(RunManager.HasRunEnded))
+                ?.Invoke(RunManager.Instance, new object[] { false });
+
+            RunManager.Instance.CleanUp(graceful: true);
+            RunState newRunState = RunState.FromSerializable(cachedSave);
+            await RunManager.Instance.SetUpSavedSingleplayer(newRunState, cachedSave);
+
+            if (NGame.Instance != null)
+            {
+                NGame.Instance.ReactionContainer.InitializeNetworking(new NetSingleplayerGameService());
+                await NGame.Instance.LoadRun(newRunState, cachedSave.PreFinishedRoom);
+            }
+
+            try
+            {
+                var monitor = ScreenInvariantMonitor.Current;
+                if (monitor != null)
                 {
-                    var enemy = finalCs.Enemies[i];
-                    if (enemy.IsAlive)
-                    {
-                        string id = enemy.Monster?.Id.Entry ?? "UNKNOWN";
-                        enemiesRemainingHp[$"{id}#{i}"] = $"{enemy.CurrentHp}/{enemy.MaxHp}";
-                    }
+                    AccessTools.Field(typeof(ScreenInvariantMonitor), "<Violation>k__BackingField")
+                        ?.SetValue(monitor, null);
                 }
             }
-        }
-        string[] unusedPotionIds = player.Potions
-            .Where(p => p != null)
-            .Select(p => p.Id.Entry)
-            .ToArray();
+            catch { }
 
-        BenchmarkAuditLogger.Record("combat_end", new
-        {
-            encounter = BenchmarkConfig.LastEncounterId,
-            room_type = BenchmarkConfig.LastRoomType,
-            result = won ? "win" : "defeat",
-            start_hp = combatStartHp,
-            end_hp = finalCombatHp,
-            hp_lost = hpLost,
-            turns = turnCount,
-            enemies_remaining_hp = enemiesRemainingHp,
-            unused_potions = unusedPotionIds
-        });
-        BenchmarkAuditLogger.CheckAndRecordRelicDelta(player, "combat_end");
+            BenchmarkHooks.ApplyInstantSpeed();
 
-        string encDisplay = !string.IsNullOrWhiteSpace(BenchmarkConfig.LastEncounterTitle) &&
-                            BenchmarkConfig.LastEncounterTitle != BenchmarkConfig.LastEncounterId
-            ? $"{BenchmarkConfig.LastEncounterTitle}/{BenchmarkConfig.LastEncounterId}"
-            : BenchmarkConfig.LastEncounterId;
-
-        if (won)
-        {
-            BenchmarkConfig.CombatsWon++;
-            string unusedPotInfo = "";
-            if (hpLost >= 15)
+            await WaitHelper.Until(() =>
             {
-                try
-                {
-                    var pots = player.Potions
-                        .Where(p => p != null)
-                        .Select(p => { try { return p.Title.GetFormattedText(); } catch { return p.Id.Entry; } })
-                        .ToList();
-                    if (pots.Count > 0) unusedPotInfo = $" | 未用药水:[{string.Join(",", pots)}]";
-                }
-                catch { }
-            }
-            AutoSlayLog.Action($"[Bench] Combat WON ({encDisplay}, HP {combatStartHp}->{finalCombatHp}, -{hpLost}){unusedPotInfo}");
+                if (!CombatManager.Instance.IsInProgress) return false;
+                RunState? rs = RunManager.Instance.DebugOnlyGetState();
+                Player? p = rs != null ? LocalContext.GetMe(rs) : null;
+                return p?.PlayerCombatState != null &&
+                       p.PlayerCombatState.Phase == PlayerTurnPhase.Play &&
+                       p.PlayerCombatState.TurnNumber >= 1;
+            }, ct, TimeSpan.FromSeconds(20), "S/L combat reload did not reach Turn 1 Play phase");
+
+            return true;
         }
-        else
+        catch (Exception ex)
         {
-            AutoSlayLog.Action($"[Bench] Player DIED in {encDisplay} (Act {BenchmarkConfig.LastActIndex + 1}, Floor {BenchmarkConfig.LastFloor})");
-            BenchmarkConfig.WriteRunResult(runState, victory: false, outcome: "defeat");
+            Log.Warn($"[Sts2Trainer.Bench.SL] ReloadCachedCombatAsync failed: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            IsSlReloading = false;
         }
     }
 

@@ -4301,4 +4301,308 @@ public class CoreTests
         Assert.False(CardSelectionScorer.ShouldSkipReturnedStolenCard(strikePlus, deck));
         Assert.False(CardSelectionScorer.ShouldSkipReturnedStolenCard(goodAtk, deck));
     }
+
+    // -------------------------------------------------------------------------
+    // v4.3.0 Regression Tests (V54_*: Dynamic Reshuffle, Tactical Profiles,
+    // Boss 2T/3T Lookahead, TrueGrit/InfernalBlade/AttackPotion Clairvoyant, Boss Potions)
+    // -------------------------------------------------------------------------
+
+    private sealed class MockClairvoyantRng : IClairvoyantRng
+    {
+        private readonly int[] _seq;
+        private int _pos;
+
+        public MockClairvoyantRng(params int[] seq)
+        {
+            _seq = seq;
+            _pos = 0;
+        }
+
+        private MockClairvoyantRng(int[] seq, int pos)
+        {
+            _seq = seq;
+            _pos = pos;
+        }
+
+        public int NextInt(int minInclusive, int maxExclusive)
+        {
+            int range = Math.Max(1, maxExclusive - minInclusive);
+            int raw = _seq.Length > 0 ? _seq[_pos % _seq.Length] : 0;
+            _pos++;
+            int mod = Math.Abs(raw) % range;
+            return minInclusive + mod;
+        }
+
+        public IClairvoyantRng Clone() => new MockClairvoyantRng(_seq, _pos);
+    }
+
+    [Fact]
+    public void V54_Clairvoyant_DynamicReshuffle_IncludesTurn1PlayedAndDiscardedCards()
+    {
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var bludgeon = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 32);
+
+        // Mock RNG always swaps with index 0 -> StableShuffle puts sorted list in deterministic order
+        var shuffleRng = new MockClairvoyantRng(0, 0, 0, 0);
+        var listA = new List<CardSnapshot> { strike, bludgeon };
+        TurnPlanSolver.StableShuffleSnapshots(listA, shuffleRng.Clone());
+        Assert.Equal("STRIKE_IRONCLAD", listA[0].Id);
+        Assert.Equal("BLUDGEON", listA[1].Id);
+
+        // Draw pile is empty (ClairvoyantDrawPileCount = 0), DiscardPile is empty,
+        // Turn 1 plays BLUDGEON (1E) vs 30 HP? No, 50 HP enemy so non-lethal -> BLUDGEON enters discard -> T2 reshuffles BLUDGEON into hand!
+        var enemy = new EnemyCombatSnapshot(0, "SLAVER", "监工", Hp: 50, MaxHp: 50, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>(),
+            NextTurnAttackHits: new[] { new AttackHitGroup(15, 1) },
+            HasNextTurnPrediction: true);
+
+        var snap = new CombatSnapshot(
+            "V54_RESHUFFLE", 1, 15, 1, 1, 50, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { bludgeon, strike },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true,
+            ClairvoyantDrawStream: Array.Empty<CardSnapshot>(),
+            ClairvoyantDrawPileCount: 0,
+            ClairvoyantShuffleRng: shuffleRng);
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        Assert.Equal("BLUDGEON", top.Steps[0].CardId);
+        // Bludgeon dealt 32 on T1 -> reshuffled back into T2 hand -> deals remaining 18 on T2 (kills before enemy hits for 15!)
+        Assert.Equal(0, top.ExpectedTwoTurnHpLost);
+    }
+
+    [Fact]
+    public void V54_CombatTacticalProfile_BossRaceFavorsOffense_EarlyPotionTempoLowersThreshold()
+    {
+        var bludgeon = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 2, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 32);
+        var defend = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+        var boss = new EnemyCombatSnapshot(0, "BOSS", "测试Boss", Hp: 200, MaxHp: 200, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(16, 1) });
+        var snap = new CombatSnapshot(
+            "V54_PROFILE", 1, 33, 1, 1, 75, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { boss },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { bludgeon, defend, defend },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss");
+
+        var stdSol = TurnPlanSolver.Solve(snap, CombatTacticalProfile.Standard);
+        var raceSol = TurnPlanSolver.Solve(snap, CombatTacticalProfile.BossRace);
+        var turtleSol = TurnPlanSolver.Solve(snap, CombatTacticalProfile.DefensiveTurtle);
+
+        Assert.Contains(raceSol.RecommendedPlans[0].Steps, s => s.CardId == "BLUDGEON");
+        Assert.True(raceSol.RecommendedPlans[0].TotalDamageDealt >= stdSol.RecommendedPlans[0].TotalDamageDealt);
+        Assert.True(turtleSol.RecommendedPlans[0].ExpectedHpLost <= raceSol.RecommendedPlans[0].ExpectedHpLost);
+
+        // EarlyPotionTempo drastically lowers Boss potion threshold & RngShuffleShift resolves to BossRace on Round 3+
+        var atkPot = new PotionSnapshot("ATTACK_POTION", "攻击药水", "获得1张0费攻击牌", true, false, Rarity: "Common");
+        var snapPot = snap with { Potions = new[] { atkPot } };
+        var stdDec = PotionValueEvaluator.EvaluateAll(snapPot, stdSol.RecommendedPlans, stdSol.CurrentDefenseIfEndNow, 6.0, CombatTacticalProfile.Standard)[0];
+        var earlyDec = PotionValueEvaluator.EvaluateAll(snapPot, stdSol.RecommendedPlans, stdSol.CurrentDefenseIfEndNow, 6.0, CombatTacticalProfile.EarlyPotionTempo)[0];
+        Assert.True(earlyDec.Threshold < stdDec.Threshold * 0.55);
+        Assert.Equal("BossRace", CombatTacticalProfile.RngShuffleShift.ResolveForRound(3).Name);
+    }
+
+    [Fact]
+    public void V54_BossLookahead_HighHpNotOverConservative_AndTurn3LethalWarningAvoidsDeath()
+    {
+        var barricade = new CardSnapshot(
+            "BARRICADE", "壁垒", CardCategory.Power, 1, false, 0, false,
+            CardRoles.BuffScaling);
+        var impervious = new CardSnapshot(
+            "IMPERVIOUS", "岿然不动", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, Dynamics: CardDynamics.Exhaust, EffectiveBlock: 30);
+        var bludgeon = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 2, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 32);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+
+        // High HP Boss 2T: Turn 1 faces 0 dmg with [Headbutt, Defend] or Turn 1 faces 10 dmg with [Bash (8+2Vuln), Defend, Defend];
+        // Turn 2 draws [Bludgeon(32), HeavyBlade/Strike] vs 0 dmg.
+        // Verify Boss safe-HP 2T chooses Bash to amplify T2 Bludgeon rather than turtling with 2x Defend!
+        var bash = new CardSnapshot(
+            "BASH", "痛击", CardCategory.Attack, 2, false, 0, false,
+            CardRoles.FrontloadDamage | CardRoles.Vulnerable, RequiresEnemyTarget: true, BaseDamage: 8, AppliesVulnerable: 2);
+        var defendCard = new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5);
+        var bossSafe = new EnemyCombatSnapshot(0, "BOSS", "测试Boss", Hp: 200, MaxHp: 200, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(5, 1) },
+            NextTurnAttackHits: Array.Empty<AttackHitGroup>(),
+            HasNextTurnPrediction: true);
+        var t2Stream = new[] { bludgeon, strike, strike, strike, strike };
+        var snapSafe = new CombatSnapshot(
+            "V54_BOSS_SAFE", 2, 48, 1, 1, 80, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { bossSafe },
+            DrawPile: t2Stream,
+            Hand: new[] { bash, defendCard, defendCard },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss",
+            ClairvoyantMode: true,
+            ClairvoyantDrawStream: t2Stream);
+        var safeSol = TurnPlanSolver.Solve(snapSafe);
+        Assert.Contains(safeSol.RecommendedPlans[0].Steps, s => s.CardId == "BASH");
+
+        // Turn 3 lethal warning: Player has 40 HP; enemy deals 0 on T1, 30 on T2, 30 on T3 (conservative fallback).
+        // Both lines survive T1+T2, but Bludgeon takes 0+30+30=60 (>=40, -2500 T3 lethal warning!),
+        // while Barricade + Impervious carries 30 block into T2 and takes 0+0+30=30 (<40, survives T3!).
+        var bossT3 = new EnemyCombatSnapshot(0, "BOSS", "核爆Boss", Hp: 200, MaxHp: 200, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>(),
+            NextTurnAttackHits: new[] { new AttackHitGroup(30, 1) },
+            HasNextTurnPrediction: true);
+        var draw10 = Enumerable.Repeat(strike, 10).ToArray();
+        var snapT3 = new CombatSnapshot(
+            "V54_BOSS_T3", 2, 48, 1, 1, 40, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { bossT3 },
+            DrawPile: draw10,
+            Hand: new[] { barricade, impervious, bludgeon },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss",
+            ClairvoyantMode: true,
+            ClairvoyantDrawStream: draw10);
+        var solT3 = TurnPlanSolver.Solve(snapT3);
+        Assert.Contains(solT3.RecommendedPlans[0].Steps, s => s.CardId == "BARRICADE");
+    }
+
+    [Fact]
+    public void V54_Clairvoyant_TrueGritUnupgraded_ExactExhaustPredictsStatusOrVetoesLastDamage()
+    {
+        var trueGrit = new CardSnapshot(
+            "TRUE_GRIT", "毅力", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 7, ExhaustsSelectedHandCards: 1);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var burn = new CardSnapshot(
+            "BURN", "灼伤", CardCategory.Status, -2, false, 0, false,
+            Dynamics: CardDynamics.Unplayable, IsPlayable: false, EndOfTurnSelfDamage: 2);
+        var enemy = new EnemyCombatSnapshot(0, "SLAVER", "监工", Hp: 40, MaxHp: 40, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+
+        // Remaining hand after TrueGrit = [strike (0), burn (1)]
+        // Case 1: RNG picks index 1 (burn) -> exhausts burn, keeps strike -> TrueGrit IS played with no -250 penalty!
+        var snapHitsBurn = new CombatSnapshot(
+            "V54_TG_BURN", 0, 5, 1, 1, 60, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { trueGrit, strike, burn },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true,
+            ClairvoyantCardSelectRng: new MockClairvoyantRng(1));
+        var solBurn = TurnPlanSolver.Solve(snapHitsBurn);
+        Assert.Contains(solBurn.RecommendedPlans[0].Steps, s => s.CardId == "TRUE_GRIT");
+        Assert.Equal(3, solBurn.RecommendedPlans[0].ExpectedHpLost); // 10 - 7 block = 3 (burn exhausted!)
+
+        // Case 2: RNG picks index 0 (strike, sole damage card in combat) -> MUST still be vetoed (-1000)!
+        var snapHitsStrike = snapHitsBurn with { ClairvoyantCardSelectRng = new MockClairvoyantRng(0) };
+        var solStrike = TurnPlanSolver.Solve(snapHitsStrike);
+        Assert.DoesNotContain(solStrike.RecommendedPlans[0].Steps, s => s.CardId == "TRUE_GRIT");
+    }
+
+    [Fact]
+    public void V54_Clairvoyant_InfernalBladeAndAttackPotion_ExactGeneratedCardBoostsLethalAndEv()
+    {
+        var infernalBlade = new CardSnapshot(
+            "INFERNAL_BLADE", "炼狱之刃", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Draw, Dynamics: CardDynamics.Exhaust);
+        var freeBludgeon = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 0, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 32, BaseCost: 0);
+        var enemy = new EnemyCombatSnapshot(0, "SLAVER", "监工", Hp: 30, MaxHp: 30, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(18, 1) });
+
+        var snap = new CombatSnapshot(
+            "V54_IB", 1, 15, 1, 1, 60, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { infernalBlade },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true,
+            ClairvoyantInfernalBladeCard: freeBludgeon);
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        Assert.True(top.IsFullLethal);
+        Assert.Equal("INFERNAL_BLADE", top.Steps[0].CardId);
+        Assert.Equal("BLUDGEON", top.Steps[1].CardId);
+
+        // Attack Potion with clairvoyant preview containing 32-dmg Bludgeon kills 30 HP enemy -> huge EV!
+        var atkPot = new PotionSnapshot("ATTACK_POTION", "攻击药水", "获得1张0费攻击牌", true, false, Rarity: "Common");
+        var snapPot = snap with
+        {
+            Potions = new[] { atkPot },
+            ClairvoyantInfernalBladeCard = null,
+            ClairvoyantPotionGeneratedCards = new Dictionary<string, IReadOnlyList<CardSnapshot>>
+            {
+                ["ATTACK_POTION"] = new[] { freeBludgeon }
+            }
+        };
+        var potDec = PotionValueEvaluator.EvaluateAll(snapPot, Array.Empty<TurnPlanOption>(), new DefenseOutcome(18, 0, 18, 0, 0, 0, 0, 0), 3.0)[0];
+        Assert.True(potDec.ShouldUse);
+        Assert.True(potDec.EstimatedHpSavedEv >= 25.0);
+        Assert.Contains("重锤", potDec.Reason);
+    }
+
+    [Fact]
+    public void V54_BossPotions_BlessingOfTheForge_Fortifier_AndAshwater_TriggerInBossFight()
+    {
+        var boss = new EnemyCombatSnapshot(0, "BOSS", "测试Boss", Hp: 300, MaxHp: 300, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(25, 1) });
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var wound = new CardSnapshot(
+            "WOUND", "伤口", CardCategory.Status, -2, false, 0, false,
+            Dynamics: CardDynamics.Unplayable, IsPlayable: false);
+        var demonForm = new CardSnapshot(
+            "DEMON_FORM", "恶魔形态", CardCategory.Power, 3, false, 0, false,
+            CardRoles.BuffScaling, PerTurnStrength: 2);
+
+        var forgePot = new PotionSnapshot("BLESSING_OF_THE_FORGE", "锻造祝福", "本回合升级所有手牌", true, false, Rarity: "Common");
+        var fortPot = new PotionSnapshot("FORTIFIER", "加固药水", "使你的格挡翻三倍", true, false, Rarity: "Uncommon");
+        var ashPot = new PotionSnapshot("ASHWATER", "灰水", "消耗任意数量手牌", true, false, Rarity: "Uncommon");
+
+        var snap = new CombatSnapshot(
+            "V54_BOSS_POTS", 2, 48, 4, 4, 40, 80, PlayerBlock: 5, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { boss },
+            DrawPile: new[] { strike, strike },
+            Hand: new[] { wound, wound, demonForm, strike },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss",
+            Potions: new[] { forgePot, fortPot, ashPot },
+            AllPlayerPowers: new[] { new PowerInfoSnapshot("FEEL_NO_PAIN_POWER", "无惧疼痛", 3, false) });
+
+        var decisions = PotionValueEvaluator.EvaluateAll(snap, Array.Empty<TurnPlanOption>(), new DefenseOutcome(20, 5, 25, 0, 0, 0, 0, 0), 6.0);
+        var forge = decisions.First(d => d.Potion.Id == "BLESSING_OF_THE_FORGE");
+        var fort = decisions.First(d => d.Potion.Id == "FORTIFIER");
+        var ash = decisions.First(d => d.Potion.Id == "ASHWATER");
+
+        // Blessing of the Forge: R4 Boss with 2 unupgraded playable cards (demonForm + strike) -> triggers!
+        Assert.True(forge.ShouldUse, forge.Reason);
+        Assert.True(forge.EstimatedHpSavedEv > 0);
+        // Fortifier: 5 block -> +10 block saves 10 HP (>= 8 Boss threshold) -> triggers!
+        Assert.True(fort.ShouldUse, fort.Reason);
+        Assert.True(fort.EstimatedHpSavedEv >= 10);
+        // Ashwater: 2 Wounds + 1 Strike + FeelNoPain(3) -> high EV -> triggers!
+        Assert.True(ash.ShouldUse, ash.Reason);
+        Assert.True(ash.EstimatedHpSavedEv >= 15);
+    }
 }

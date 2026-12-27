@@ -234,12 +234,25 @@ public static class BenchmarkCardSelectHooks
         List<CardModel> chosen;
         if (intent == CardSelectIntent.ExhaustHand && minSelect < targetCount)
         {
-            // Optional multi-exhaust (e.g. Purity): take required minSelect, plus any extra garbage cards (Status/Curse/Basic Strike) scoring >= 55
-            chosen = scored
-                .Where((x, idx) => idx < minSelect || x.Score >= 55.0)
-                .Take(targetCount)
-                .Select(x => x.Card)
-                .ToList();
+            // Optional multi-exhaust (e.g. Purity / Ashwater): take required minSelect, plus garbage cards (>= 55)
+            // while NEVER exhausting the sole remaining combat damage source!
+            chosen = new List<CardModel>(targetCount);
+            int remDmg = totalCombatDamageCards;
+            for (int idx = 0; idx < scored.Count && chosen.Count < targetCount; idx++)
+            {
+                var x = scored[idx];
+                bool isDmg = CardSelectionScorer.IsCombatDamageSource(x.Snap);
+                if (idx < minSelect)
+                {
+                    chosen.Add(x.Card);
+                    if (isDmg && remDmg > 0) remDmg--;
+                    continue;
+                }
+                if (x.Score < 55.0) continue;
+                if (enemiesAliveNow && totalCombatDamageCards >= 0 && isDmg && remDmg <= 1) continue;
+                chosen.Add(x.Card);
+                if (isDmg && remDmg > 0) remDmg--;
+            }
         }
         else if (intent == CardSelectIntent.DiscardHand && minSelect < targetCount)
         {
