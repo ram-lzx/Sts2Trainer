@@ -97,6 +97,32 @@ public static partial class CardSelectionScorer
         return score;
     }
 
+    public static double ScoreForFetchFromCombatPile(
+        CardSnapshot c,
+        string? preferredCardId = null,
+        int nextTurnIncomingDamage = 0)
+    {
+        if (c.Category is CardCategory.Status or CardCategory.Curse || c.Dynamics.HasFlag(CardDynamics.Unplayable)) return -100.0;
+        if (!string.IsNullOrEmpty(preferredCardId) &&
+            c.Id.Equals(preferredCardId, StringComparison.OrdinalIgnoreCase))
+        {
+            return 250.0 + (c.IsUpgraded ? 5.0 : 0.0);
+        }
+        if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) return 5.0;
+        if (c.RandomAutoPlayTopDeckAndExhaust || c.RequiresOnlyCardInHand) return 8.0;
+
+        double val = 30.0;
+        if (c.Category == CardCategory.Power) val += 26.0;
+        if (c.DrawAmount > 0) val += 14.0 + c.DrawAmount * 5.0;
+        if (c.GainsEnergy > 0 && !c.RequiresExhaustThisTurnForEnergy) val += c.GainsEnergy * 10.0 - c.SelfHpLoss * 1.8;
+        val += c.BaseDamage * Math.Max(1, c.Hits) * 1.15;
+        val += c.EffectiveBlock * (nextTurnIncomingDamage >= 20 ? 2.25 : 1.25);
+        val += (c.AppliesVulnerable + c.AppliesWeak) * 6.0 + c.AppliesStrengthDown * 4.0;
+        if (c.Cost == 0 && !c.CostsX) val += 8.0;
+        return val;
+    }
+
     public static bool IsKnowledgeDemonCurseSet(IReadOnlyList<CardSnapshot> options)
     {
         if (options.Count < 2) return false;

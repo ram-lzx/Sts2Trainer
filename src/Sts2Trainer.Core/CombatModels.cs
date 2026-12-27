@@ -139,9 +139,13 @@ public sealed record EnemyCombatSnapshot(
     int Artifact = 0,
     int BackAttackSide = 0,
     bool HasDebilitate = false,
-    int WitherCountdown = 0)
+    int WitherCountdown = 0,
+    IReadOnlyList<AttackHitGroup>? NextTurnAttackHits = null,
+    string NextTurnIntentSummary = "",
+    bool HasNextTurnPrediction = false)
 {
     public IReadOnlyList<AttackHitGroup> SafeHits => AttackHits ?? Array.Empty<AttackHitGroup>();
+    public IReadOnlyList<AttackHitGroup> SafeNextTurnHits => NextTurnAttackHits ?? Array.Empty<AttackHitGroup>();
     public IReadOnlyList<PowerInfoSnapshot> SafePowers => AllPowers ?? Array.Empty<PowerInfoSnapshot>();
     public IReadOnlyList<string> SafeIntentHistory => RecentIntentHistory ?? Array.Empty<string>();
 
@@ -394,7 +398,9 @@ public sealed record TurnPlanOption(
     int EnemiesKilled,
     int RemainingEnergy,
     double ScalingValue,
-    IReadOnlyList<PlannedCardAction> Steps);
+    IReadOnlyList<PlannedCardAction> Steps,
+    int ExpectedTwoTurnHpLost = -1,
+    string? PreferredHeadbuttCardId = null);
 
 public sealed record CombatSolutionSummary(
     DefenseOutcome CurrentDefenseIfEndNow,

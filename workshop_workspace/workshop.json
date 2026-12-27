@@ -1,8 +1,8 @@
 {
   "title": "Sts2Trainer - 模块化战术教练 (局内牌序 / 协同抓牌 / 路线事件 / 可选辉眼与AI)",
-  "description": "Modular Slay the Spire 2 tactical coach (v4.0.0): A10 dual-Boss verified Power-aware Pareto turn solver, specialized Queen/Aeonglass/TestSubject/Act 2 Elite solving, dual-source synergy draft ranker, DAG map route & event/rest/shop advisor, optional Clairvoyant lookahead mode (default OFF), and optional streaming AI.",
+  "description": "Modular Slay the Spire 2 tactical coach (v4.1.0): A10 dual-Boss verified Power-aware Pareto turn solver, dual-source synergy draft ranker, DAG map route & event/rest/shop advisor, optional 2-turn Clairvoyant lookahead mode (default OFF), and optional streaming AI.",
   "visibility": "public",
-  "changeNote": "v4.0.0: Full Ironclad A10 dual-Boss engine fidelity overhaul (38.9% across 298 completed blind runs, 90.3% F48+ reach, 1.14 pred error/run). Exact sts2.dll fixes for ConstrictPower, CrimsonMantle self-damage, TheGambitPower, VitalSpark/TaintedPower, UnmovablePower, Aeonglass Wither countdown, TestSubject multi-phase lethal gating, Queen MinionPower & ChainsOfBinding, BloodPotion HealPercent, MeatOnTheBone 50% threshold, PanicButton NoBlock, TargetType.RandomEnemy, Ethereal×FeelNoPain, and FiendFire long-fight guard. Rebuilt Draft/Route/Event/Shop/Rest/Ancient Relic evaluators (incl. PumpkinCandle Kindle). Added opt-in Clairvoyant lookahead mode in F10 settings (default OFF, zero-cheat by default).",
+  "changeNote": "v4.1.0 (L2 Layer 2): Upgraded opt-in Clairvoyant mode (default OFF, zero-cheat by default) with 2-turn cross-turn rollout search, exact read-only next-turn monster MoveState prediction (via cloned MonsterAi RNG + Aeonglass/Queen buff deltas), 18-card draw stream, Barricade/Pyre/Pocketwatch/Plating carryover, safe-stall Feed MaxHP optimization, optimal Headbutt discard-to-top selection linkage, and 2-turn lethal crisis potion awareness.",
   "tags": [],
   "dependencies": [],
   "contentDescriptors": []

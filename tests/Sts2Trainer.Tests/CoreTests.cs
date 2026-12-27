@@ -3788,7 +3788,9 @@ public class CoreTests
             "IMPERVIOUS", "岿然不动", CardCategory.Skill, 1, false, 0, false,
             CardRoles.Block, Dynamics: CardDynamics.Exhaust, EffectiveBlock: 30);
         var enemy = new EnemyCombatSnapshot(0, "SLAVER", "奴隶主", Hp: 60, MaxHp: 60, Block: 0,
-            AttackHits: new[] { new AttackHitGroup(30, 1) });
+            AttackHits: new[] { new AttackHitGroup(30, 1) },
+            NextTurnAttackHits: Array.Empty<AttackHitGroup>(),
+            HasNextTurnPrediction: true);
 
         var snap = new CombatSnapshot(
             "DE_CHAIN", 1, 12, 2, 2, 50, 80, 0, 2, 3, 0, 5,
@@ -3843,5 +3845,155 @@ public class CoreTests
         var top = clairSol.RecommendedPlans[0];
         Assert.True(top.IsFullLethal);
         Assert.Equal(0, top.ExpectedHpLost);
+    }
+
+    [Fact]
+    public void V56_TwoTurnClairvoyant_HeadbuttRescuesNextTurnHeavyHit()
+    {
+        var headbutt = new CardSnapshot(
+            "HEADBUTT", "头槌", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 9);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var impervious = new CardSnapshot(
+            "IMPERVIOUS", "岿然不动", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, Dynamics: CardDynamics.Exhaust, EffectiveBlock: 30);
+        var defend = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+
+        var enemy = new EnemyCombatSnapshot(0, "SLAVER", "监工", Hp: 100, MaxHp: 100, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>(),
+            NextTurnAttackHits: new[] { new AttackHitGroup(40, 1) },
+            HasNextTurnPrediction: true);
+
+        var drawStream = new[] { defend, defend, defend, defend, strike };
+        var snap = new CombatSnapshot(
+            "HB_2T", 1, 15, 1, 1, 35, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: drawStream,
+            Hand: new[] { headbutt, strike },
+            DiscardPile: new[] { impervious, strike },
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true,
+            ClairvoyantDrawStream: drawStream);
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        Assert.Contains(top.Steps, s => s.CardId == "HEADBUTT");
+        Assert.Equal("IMPERVIOUS", top.PreferredHeadbuttCardId);
+        Assert.True(top.ExpectedTwoTurnHpLost >= 0 && top.ExpectedTwoTurnHpLost < 35,
+            $"Expected surviving 2 turns with Headbutt->Impervious, got 2T HP lost={top.ExpectedTwoTurnHpLost}");
+
+        double impScore = CardSelectionScorer.ScoreForFetchFromCombatPile(impervious, top.PreferredHeadbuttCardId, 40);
+        double strScore = CardSelectionScorer.ScoreForFetchFromCombatPile(strike, top.PreferredHeadbuttCardId, 40);
+        Assert.True(impScore > strScore);
+    }
+
+    [Fact]
+    public void V56_TwoTurnClairvoyant_SafeStallForNextTurnFeedMaxHp()
+    {
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var defend = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+        var feed = new CardSnapshot(
+            "FEED", "狂宴", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, Dynamics: CardDynamics.Exhaust, RequiresEnemyTarget: true, BaseDamage: 10);
+
+        var enemy = new EnemyCombatSnapshot(0, "SLIME", "史莱姆", Hp: 6, MaxHp: 40, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>(),
+            NextTurnAttackHits: Array.Empty<AttackHitGroup>(),
+            HasNextTurnPrediction: true);
+
+        var snap = new CombatSnapshot(
+            "FEED_STALL", 0, 8, 2, 2, 70, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: new[] { feed },
+            Hand: new[] { strike, defend },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: false,
+            ClairvoyantDrawStream: new[] { feed });
+
+        // Standard mode cannot see FEED next turn -> kills immediately with STRIKE
+        var blindSol = TurnPlanSolver.Solve(snap);
+        Assert.True(blindSol.RecommendedPlans[0].IsFullLethal);
+        Assert.Contains(blindSol.RecommendedPlans[0].Steps, s => s.CardId == "STRIKE_IRONCLAD");
+
+        // Clairvoyant 2-turn mode sees 0-damage stall -> FEED next turn -> holds back STRIKE!
+        var clairSol = TurnPlanSolver.Solve(snap with { ClairvoyantMode = true });
+        Assert.False(clairSol.RecommendedPlans[0].IsFullLethal);
+        Assert.DoesNotContain(clairSol.RecommendedPlans[0].Steps, s => s.CardId == "STRIKE_IRONCLAD");
+    }
+
+    [Fact]
+    public void V56_TwoTurnClairvoyant_BarricadeCarriesOverBlockToSurviveTurn2()
+    {
+        var barricade = new CardSnapshot(
+            "BARRICADE", "壁垒", CardCategory.Power, 1, false, 0, false,
+            CardRoles.BuffScaling);
+        var impervious = new CardSnapshot(
+            "IMPERVIOUS", "岿然不动", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, Dynamics: CardDynamics.Exhaust, EffectiveBlock: 30);
+        var bludgeon = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 2, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 32);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+
+        var enemy = new EnemyCombatSnapshot(0, "GIANT", "巨人", Hp: 120, MaxHp: 120, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>(),
+            NextTurnAttackHits: new[] { new AttackHitGroup(35, 1) },
+            HasNextTurnPrediction: true);
+        var drawStream = new[] { strike, strike, strike, strike, strike };
+
+        var snap = new CombatSnapshot(
+            "BARRICADE_2T", 2, 40, 1, 1, 25, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: drawStream,
+            Hand: new[] { barricade, impervious, bludgeon },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true,
+            ClairvoyantDrawStream: drawStream);
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        Assert.Contains(top.Steps, s => s.CardId == "BARRICADE");
+        Assert.Contains(top.Steps, s => s.CardId == "IMPERVIOUS");
+        Assert.Equal(5, top.ExpectedTwoTurnHpLost);
+    }
+
+    [Fact]
+    public void V56_PotionEvaluator_TwoTurnLethalCrisisTriggersEarlyPotion()
+    {
+        var shipBottle = new PotionSnapshot("SHIP_IN_A_BOTTLE", "瓶中船", "获得10点格挡，下回合再获得10点格挡。", true, false, Block: 10, BlockNextTurn: 10, Rarity: "Rare");
+        var enemy = new EnemyCombatSnapshot(0, "BOSS", "终局Boss", Hp: 200, MaxHp: 200, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) },
+            NextTurnAttackHits: new[] { new AttackHitGroup(30, 1) },
+            HasNextTurnPrediction: true);
+        var snap = new CombatSnapshot(
+            "BOSS_2T_CRISIS", 2, 48, 2, 2, 30, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: Array.Empty<CardSnapshot>(),
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss",
+            Potions: new[] { shipBottle },
+            ClairvoyantMode: true);
+
+        var plans = new[]
+        {
+            new TurnPlanOption("最优推荐", IsFullLethal: false, ExpectedHpLost: 10, TotalDamageDealt: 15, EnemiesKilled: 0, RemainingEnergy: 0, ScalingValue: 0, Steps: Array.Empty<PlannedCardAction>(), ExpectedTwoTurnHpLost: 40)
+        };
+        var decisions = PotionValueEvaluator.EvaluateAll(snap, plans, new DefenseOutcome(10, 0, 10, 0, 0, 0, 0, 0), 5.0);
+        Assert.Single(decisions);
+        Assert.True(decisions[0].ShouldUse);
     }
 }

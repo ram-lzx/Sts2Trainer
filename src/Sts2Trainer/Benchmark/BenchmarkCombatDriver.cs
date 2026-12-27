@@ -273,7 +273,12 @@ public static class BenchmarkCombatDriver
                 try
                 {
                     AutoSlayLog.Info($"[Bench] T{playingTurnNumber} Play {cardToPlay.Id.Entry}{(target != null ? " -> " + target.Monster?.Id.Entry : "")}");
+                    BenchmarkCardSelectHooks.PendingPreferredHeadbuttCardId =
+                        cardToPlay.Id.Entry.Equals("HEADBUTT", StringComparison.OrdinalIgnoreCase)
+                            ? chosenPlan.PreferredHeadbuttCardId
+                            : null;
                     await CardCmd.AutoPlay(new BlockingPlayerChoiceContext(), cardToPlay, target);
+                    BenchmarkCardSelectHooks.PendingPreferredHeadbuttCardId = null;
                     turnActions.Add($"{cardToPlay.Id.Entry}{(cardToPlay.IsUpgraded ? "+" : "")}{(target != null ? "->" + (target.Monster?.Id.Entry ?? "?") : "")}");
                     solStaleAfterAction = true;
                     BenchmarkConfig.CardsPlayedTotal++;
@@ -281,6 +286,7 @@ public static class BenchmarkCombatDriver
                 }
                 catch (Exception ex)
                 {
+                    BenchmarkCardSelectHooks.PendingPreferredHeadbuttCardId = null;
                     Log.Warn($"[Sts2Trainer.Bench] AutoPlay failed for {cardToPlay.Id.Entry}: {ex.Message}");
                     failedCardAttempts[cardToPlay] = failedCardAttempts.GetValueOrDefault(cardToPlay) + 1;
                 }

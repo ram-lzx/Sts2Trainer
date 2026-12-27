@@ -17,6 +17,7 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Orbs;
 using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
+using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Entities.Potions;
@@ -1063,6 +1064,116 @@ public static class StateReader
             idx++;
         }
 
+        RunState? rs = combatState.RunState as RunState;
+        int ascensionLevel = rs?.AscensionLevel ?? 0;
+        bool clairvoyantMode = Benchmark.BenchmarkConfig.IsEnabled
+            ? Benchmark.BenchmarkConfig.ClairvoyantMode
+            : Settings.ModSettingsStore.Instance.EnableClairvoyantLookahead;
+
+        var nextTurnPredictions = new Dictionary<int, (IReadOnlyList<AttackHitGroup> Hits, string Summary)>();
+        if (clairvoyantMode && player.RunState?.Rng?.MonsterAi != null)
+        {
+            try
+            {
+                var clonedMonsterAi = new MegaCrit.Sts2.Core.Random.Rng(player.RunState.Rng.MonsterAi.ToSerializable());
+                bool queenBuffingTeammates = combatState.Enemies.Any(e =>
+                    e.IsAlive && e.Monster != null &&
+                    e.Monster.Id.Entry.Equals("QUEEN", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(e.Monster.NextMove?.Id, "BURN_BRIGHT_FOR_ME_MOVE", StringComparison.OrdinalIgnoreCase));
+
+                for (int ei = 0; ei < combatState.Enemies.Count; ei++)
+                {
+                    Creature e = combatState.Enemies[ei];
+                    if (!e.IsAlive || e.Monster?.MoveStateMachine == null || e.Monster.NextMove == null)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        MonsterMoveStateMachine machine = e.Monster.MoveStateMachine;
+                        MonsterState cur = e.Monster.NextMove;
+                        MoveState? predictedMove = null;
+                        for (int guard = 0; guard < 16; guard++)
+                        {
+                            string nextId = cur.GetNextState(e, clonedMonsterAi);
+                            if (string.IsNullOrEmpty(nextId) || !machine.States.TryGetValue(nextId, out MonsterState? nextState))
+                            {
+                                break;
+                            }
+                            cur = nextState;
+                            if (cur.IsMove && cur is MoveState ms)
+                            {
+                                predictedMove = ms;
+                                break;
+                            }
+                        }
+
+                        if (predictedMove != null)
+                        {
+                            int nextStrDelta = 0;
+                            string mId = e.Monster.Id.Entry.ToUpperInvariant();
+                            string curMoveId = (e.Monster.NextMove.Id ?? string.Empty).ToUpperInvariant();
+                            if (mId == "AEONGLASS" && curMoveId == "INCREASING_INTENSITY_MOVE")
+                            {
+                                int addStr = Math.Max(0, (combatState.RoundNumber - 1) / 3);
+                                try
+                                {
+                                    var field = e.Monster.GetType().GetField("_additionalStrength",
+                                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                                    if (field?.GetValue(e.Monster) is int reflectedAddStr)
+                                    {
+                                        addStr = Math.Max(0, reflectedAddStr);
+                                    }
+                                }
+                                catch { }
+                                nextStrDelta += (ascensionLevel >= 9 ? 4 : 3) + addStr;
+                            }
+                            else if (mId == "QUEEN" && curMoveId == "ENRAGE_MOVE")
+                            {
+                                nextStrDelta += 2;
+                            }
+                            else if (queenBuffingTeammates && mId != "QUEEN")
+                            {
+                                nextStrDelta += 1;
+                            }
+
+                            var nextHits = new List<AttackHitGroup>();
+                            var nextTags = new List<string>();
+                            if (predictedMove.Intents != null)
+                            {
+                                foreach (AbstractIntent intent in predictedMove.Intents)
+                                {
+                                    if (intent is AttackIntent attackIntent)
+                                    {
+                                        int single = 0;
+                                        int repeats = Math.Max(1, attackIntent.Repeats);
+                                        try { single = attackIntent.GetSingleDamage(allyTargets, e); } catch { single = 0; }
+                                        int adjSingle = Math.Max(0, single + nextStrDelta);
+                                        nextHits.Add(new AttackHitGroup(adjSingle, repeats));
+                                        nextTags.Add(repeats > 1 ? $"{adjSingle}×{repeats}" : $"{adjSingle}");
+                                    }
+                                    else
+                                    {
+                                        string tag = SummarizeNonAttackIntent(intent);
+                                        if (!string.IsNullOrEmpty(tag) && !nextTags.Contains(tag))
+                                        {
+                                            nextTags.Add(tag);
+                                        }
+                                    }
+                                }
+                            }
+
+                            string nextSummary = nextTags.Count > 0 ? string.Join("+", nextTags) : "未知";
+                            nextTurnPredictions[ei] = (nextHits, nextSummary);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
         // Sort left-to-right by screen X so multi-enemy labels like "花园鳗[左2·19血]" match visual order!
         var orderedAlive = aliveRaw.OrderBy(e => e.ScreenX).ThenBy(e => e.OrigIdx).ToList();
         var nameTotals = orderedAlive
@@ -1132,6 +1243,7 @@ public static class StateReader
             WitheringPresencePower? witherPow = enemy.Powers.OfType<WitheringPresencePower>().FirstOrDefault();
             int witherCountdown = witherPow != null ? Math.Max(0, witherPow.DisplayAmount) : 0;
 
+            bool hasNextTurnPred = nextTurnPredictions.TryGetValue(item.OrigIdx, out var nextPred);
             enemies.Add(new EnemyCombatSnapshot(
                 Index: item.OrigIdx,
                 Id: enemy.Monster.Id.Entry,
@@ -1156,10 +1268,12 @@ public static class StateReader
                 Artifact: SafePowerAmount<ArtifactPower>(enemy),
                 BackAttackSide: enemy.HasPower<BackAttackLeftPower>() ? -1 : (enemy.HasPower<BackAttackRightPower>() ? 1 : 0),
                 HasDebilitate: enemy.HasPower<DebilitatePower>(),
-                WitherCountdown: witherCountdown));
+                WitherCountdown: witherCountdown,
+                NextTurnAttackHits: hasNextTurnPred ? nextPred.Hits : null,
+                NextTurnIntentSummary: hasNextTurnPred ? nextPred.Summary : "",
+                HasNextTurnPrediction: hasNextTurnPred));
         }
 
-        RunState? rs = combatState.RunState as RunState;
         int floor = rs?.TotalFloor ?? 0;
         int actIndex = rs?.CurrentActIndex ?? 0;
         string encounterId = combatState.Encounter?.Id.Entry ?? "unknown_encounter";
@@ -1222,7 +1336,6 @@ public static class StateReader
 
         IReadOnlyList<OrbSnapshot> orbs = ReadOrbs(pcs, out int orbCapacity);
         MapLookaheadSnapshot? mapLookahead = ReadMapLookahead(rs);
-        int ascensionLevel = rs?.AscensionLevel ?? 0;
         bool isFinalAct3Boss = true;
         try
         {
@@ -1237,29 +1350,27 @@ public static class StateReader
         }
         catch { }
 
-        bool clairvoyantMode = Benchmark.BenchmarkConfig.IsEnabled
-            ? Benchmark.BenchmarkConfig.ClairvoyantMode
-            : Settings.ModSettingsStore.Instance.EnableClairvoyantLookahead;
         IReadOnlyList<CardSnapshot>? clairvoyantDrawStream = null;
         IReadOnlyList<int>? clairvoyantRandomTargets = null;
         if (clairvoyantMode)
         {
-            var streamModels = new List<CardModel>(12);
+            const int MaxDrawStream = 18;
+            var streamModels = new List<CardModel>(MaxDrawStream);
             try
             {
                 foreach (CardModel cm in pcs.DrawPile.Cards)
                 {
-                    if (streamModels.Count >= 12) break;
+                    if (streamModels.Count >= MaxDrawStream) break;
                     streamModels.Add(cm);
                 }
-                if (streamModels.Count < 12 && pcs.DiscardPile.Cards.Count > 0 && player.RunState?.Rng?.Shuffle != null)
+                if (streamModels.Count < MaxDrawStream && pcs.DiscardPile.Cards.Count > 0 && player.RunState?.Rng?.Shuffle != null)
                 {
                     var clonedShuffle = new MegaCrit.Sts2.Core.Random.Rng(player.RunState.Rng.Shuffle.ToSerializable());
                     var discardCopy = pcs.DiscardPile.Cards.ToList();
                     discardCopy.StableShuffle(clonedShuffle);
                     foreach (CardModel cm in discardCopy)
                     {
-                        if (streamModels.Count >= 12) break;
+                        if (streamModels.Count >= MaxDrawStream) break;
                         streamModels.Add(cm);
                     }
                 }

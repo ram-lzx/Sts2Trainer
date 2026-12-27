@@ -215,6 +215,9 @@ public static class TurnPlanSolver
         public int AddedDexterity;
         public int AddedIntangible;
         public int RemainingBuffer;
+        public bool AddedRetainsBlock;
+        public int AddedMaxEnergyPerTurn;
+        public int FeedMaxHpGained;
         public int RemainingOstyHp;
         public int OstyDamageTakenInTurn;
         public int SelfHpLost;
@@ -437,6 +440,9 @@ public static class TurnPlanSolver
     }
 
     public static CombatSolutionSummary Solve(CombatSnapshot snapshot)
+        => SolveInternal(snapshot, isNestedRollout: false);
+
+    private static CombatSolutionSummary SolveInternal(CombatSnapshot snapshot, bool isNestedRollout)
     {
         EnemyTacticsProfile[] enemyProfiles = snapshot.Enemies
             .Select(EnemyTacticsClassifier.Classify)
@@ -559,7 +565,8 @@ public static class TurnPlanSolver
         int clairvoyantStreamCount = 0;
         if (clairvoyantMode && snapshot.SafeClairvoyantDrawStream.Count > 0)
         {
-            int maxAdd = Math.Max(0, Math.Min(12, Math.Min(snapshot.SafeClairvoyantDrawStream.Count, 60 - initialPlayableCount)));
+            int streamCap = isNestedRollout ? 8 : 18;
+            int maxAdd = Math.Max(0, Math.Min(streamCap, Math.Min(snapshot.SafeClairvoyantDrawStream.Count, 60 - initialPlayableCount)));
             if (maxAdd > 0)
             {
                 var combined = new List<CardSnapshot>(initialPlayableCount + maxAdd);
@@ -614,6 +621,10 @@ public static class TurnPlanSolver
 
         if (initialPlayableCount == 0 || snapshot.Enemies.Count == 0)
         {
+            if (isNestedRollout)
+            {
+                return new CombatSolutionSummary(baselineDefense, false, Array.Empty<string>(), Array.Empty<TurnPlanOption>(), Array.Empty<string>(), Array.Empty<string>(), Math.Round(estimatedRemainingTurns, 1));
+            }
             List<string> emptyPotions = PotionValueEvaluator.BuildSuggestions(snapshot, Array.Empty<TurnPlanOption>(), baselineDefense, estimatedRemainingTurns);
             List<string> emptyControls = EvaluateDeckControlSuggestions(snapshot, drawNames.Count > 0, drawLookahead);
             return new CombatSolutionSummary(baselineDefense, drawNames.Count > 0, drawNames, Array.Empty<TurnPlanOption>(), emptyPotions, emptyControls, Math.Round(estimatedRemainingTurns, 1));
@@ -622,8 +633,8 @@ public static class TurnPlanSolver
         SimNode rootNode = CreateRootNode(snapshot, enemyProfiles, initialPlayableCount);
         var allCandidates = new List<SimNode> { rootNode };
         var frontier = new List<SimNode> { rootNode };
-        int maxDepth = ctx.ClairvoyantMode ? 14 : MaxDepth;
-        int beamWidth = ctx.ClairvoyantMode ? 36 : BeamWidth;
+        int maxDepth = isNestedRollout ? 7 : (ctx.ClairvoyantMode ? 14 : MaxDepth);
+        int beamWidth = isNestedRollout ? 10 : (ctx.ClairvoyantMode ? 36 : BeamWidth);
 
         for (int depth = 0; depth < maxDepth && frontier.Count > 0; depth++)
         {
@@ -759,7 +770,13 @@ public static class TurnPlanSolver
             frontier = merged;
         }
 
-        List<TurnPlanOption> plans = SelectParetoPlans(allCandidates, ctx);
+        List<TurnPlanOption> plans = (!isNestedRollout && ctx.ClairvoyantMode)
+            ? SelectTwoTurnClairvoyantPlans(allCandidates, ctx)
+            : SelectParetoPlans(allCandidates, ctx);
+        if (isNestedRollout)
+        {
+            return new CombatSolutionSummary(baselineDefense, false, Array.Empty<string>(), plans, Array.Empty<string>(), Array.Empty<string>(), Math.Round(estimatedRemainingTurns, 1));
+        }
         List<string> potionTips = PotionValueEvaluator.BuildSuggestions(snapshot, plans, baselineDefense, estimatedRemainingTurns);
         List<string> controlTips = EvaluateDeckControlSuggestions(snapshot, drawNames.Count > 0, drawLookahead);
         return new CombatSolutionSummary(baselineDefense, drawNames.Count > 0, drawNames, plans, potionTips, controlTips, Math.Round(estimatedRemainingTurns, 1));
@@ -1552,6 +1569,11 @@ public static class TurnPlanSolver
             AddedDexterity = parent.AddedDexterity + card.GainsDexterity * playCount + relicBonusDex,
             AddedIntangible = parent.AddedIntangible + Math.Max(0, card.GainsIntangible) * playCount,
             RemainingBuffer = parent.RemainingBuffer + Math.Max(0, card.GainsBuffer) * playCount,
+            AddedRetainsBlock = parent.AddedRetainsBlock || card.Id.Equals("BARRICADE", StringComparison.OrdinalIgnoreCase) || card.Id.Equals("BLUR", StringComparison.OrdinalIgnoreCase),
+            AddedMaxEnergyPerTurn = parent.AddedMaxEnergyPerTurn + (card.Id.Equals("PYRE", StringComparison.OrdinalIgnoreCase)
+                ? (card.IsUpgraded ? 2 : 1) * playCount
+                : (card.Category == CardCategory.Power ? Math.Max(0, card.PerTurnEnergy) * playCount : 0)),
+            FeedMaxHpGained = parent.FeedMaxHpGained,
             RemainingOstyHp = parent.RemainingOstyHp,
             OstyDamageTakenInTurn = parent.OstyDamageTakenInTurn,
             SelfHpLost = parent.SelfHpLost + immediateSelfHpLoss * playCount,
@@ -2328,6 +2350,21 @@ public static class TurnPlanSolver
                 {
                     child.TacticalBonus += 28.0;
                 }
+
+                // Feed permanent MaxHP fatal bonus (non-minion, non-Adaptable, non-partial-Reattach)
+                if (card.Id.Equals("FEED", StringComparison.OrdinalIgnoreCase) &&
+                    hpBefore > 0 && enemy.Hp <= 0 &&
+                    !enemy.IsMinion &&
+                    !enemy.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable))
+                {
+                    bool partialReattach = enemy.Profile.Has(EnemyTraitFlags.Reattach) &&
+                        child.Enemies.Any(o => o != enemy && o.Profile.Has(EnemyTraitFlags.Reattach) && !o.IsTrulyDeadByEndOfTurn);
+                    if (!partialReattach)
+                    {
+                        child.FeedMaxHpGained += card.IsUpgraded ? 4 : 3;
+                        child.TacticalBonus += card.IsUpgraded ? 52.0 : 45.0;
+                    }
+                }
             }
 
             // Apply debuffs in exact sts2.dll order, gated by ArtifactPower!
@@ -2604,7 +2641,8 @@ public static class TurnPlanSolver
             | (node.HasTheGambit ? 4096 : 0)
             | (node.PlayedTheGambitThisTurn ? 8192 : 0)
             | (node.ExhaustedAllHandInSim ? (1 << 14) : 0)
-            | (node.ExhaustedNonAttacksInSim ? (1 << 15) : 0);
+            | (node.ExhaustedNonAttacksInSim ? (1 << 15) : 0)
+            | (node.AddedRetainsBlock ? (1 << 16) : 0);
 
         // Compact collision-free per-enemy state hash (Hp/Block/Vuln/Weak/Poison/Doom/HasBeenHit/Str/Stunned/Slippery/Shell/Artifact)
         int enemyHash = 17;
@@ -2643,7 +2681,7 @@ public static class TurnPlanSolver
             | (node.CannotDrawMore ? (1 << 24) : 0)
             | (node.PlayedBoundCardThisTurn ? (1 << 25) : 0);
 
-        return $"{node.PlayedMask}:{node.UpgradedMask}:{node.InHandMask}:{node.DrawCursor}:{node.ActiveDarkEmbrace}:{node.RandomTargetCursor}:{flags}:{node.Energy}:{node.Stars}:{node.Block}:{node.SelfHpLost}:{defLayerSig}:{relicSig}:{node.AddedStrength}:{node.AddedDexterity}:{node.AddedPlating}:{node.ActiveRuptureStacks}:{node.HandAttackCostReduction}:{node.AddedFlameBarrier}:{node.CurrentFacing}:{node.EchoFormRemaining}:{node.RemainingUnmovableCharges}:{node.AddedPlayerTainted}:{node.AddedCrimsonMantleSelfDamage}:{node.RemainingArtifact}:{node.AddedDazedToDraw}:{node.ExhaustedSelectedCardsInSim}:{node.WitherCountdown}:{node.GeneratedWitherInHandCount}:{enemyHash}";
+        return $"{node.PlayedMask}:{node.UpgradedMask}:{node.InHandMask}:{node.DrawCursor}:{node.ActiveDarkEmbrace}:{node.RandomTargetCursor}:{flags}:{node.Energy}:{node.Stars}:{node.Block}:{node.SelfHpLost}:{defLayerSig}:{relicSig}:{node.AddedStrength}:{node.AddedDexterity}:{node.AddedPlating}:{node.ActiveRuptureStacks}:{node.AddedMaxEnergyPerTurn}:{node.FeedMaxHpGained}:{node.HandAttackCostReduction}:{node.AddedFlameBarrier}:{node.CurrentFacing}:{node.EchoFormRemaining}:{node.RemainingUnmovableCharges}:{node.AddedPlayerTainted}:{node.AddedCrimsonMantleSelfDamage}:{node.RemainingArtifact}:{node.AddedDazedToDraw}:{node.ExhaustedSelectedCardsInSim}:{node.WitherCountdown}:{node.GeneratedWitherInHandCount}:{enemyHash}";
     }
 
     private static void AddIfBest(
@@ -2927,6 +2965,7 @@ public static class TurnPlanSolver
         {
             SimNode bestLethal = safeLethals
                 .OrderBy(n => n.EvaluateDefense(ctx).ExactHpLost)
+                .ThenByDescending(n => n.FeedMaxHpGained)
                 .ThenBy(n => n.Steps.Count)
                 .First();
             return new List<TurnPlanOption> { ToOption("全清斩杀", bestLethal, ctx) };
@@ -2984,7 +3023,454 @@ public static class TurnPlanSolver
         };
     }
 
-    private static TurnPlanOption ToOption(string tag, SimNode node, SolverContext ctx)
+    private static List<TurnPlanOption> SelectTwoTurnClairvoyantPlans(List<SimNode> candidates, SolverContext ctx)
+    {
+        CombatSnapshot root = ctx.Snapshot;
+        var nonEmpty = candidates.Where(c => c.Steps.Count > 0).ToList();
+        if (nonEmpty.Count == 0)
+        {
+            return new List<TurnPlanOption>();
+        }
+
+        var safeLethals = nonEmpty
+            .Where(n => n.AllTrulyDead && n.EvaluateDefense(ctx).ExactHpLost < root.PlayerHp)
+            .ToList();
+        bool hasValidFeedTarget = root.Enemies.Any(e =>
+            e.Hp > 0 && !e.IsMinion && !EnemyTacticsClassifier.Classify(e).Has(EnemyTraitFlags.MultiPhaseAdaptable));
+        bool feedInNextDraw = hasValidFeedTarget &&
+            root.SafeClairvoyantDrawStream.Take(Math.Max(6, root.BaseDrawPerTurn + 2))
+                .Any(c => c.Id.Equals("FEED", StringComparison.OrdinalIgnoreCase));
+
+        SimNode? bestSafeLethal = safeLethals.Count > 0
+            ? safeLethals
+                .OrderBy(n => n.EvaluateDefense(ctx).ExactHpLost)
+                .ThenByDescending(n => n.FeedMaxHpGained)
+                .ThenBy(n => n.Steps.Count)
+                .First()
+            : null;
+
+        // Fast-path short-circuit when Turn-1 full lethal already succeeds safely and no Turn-2 FEED upgrade is waiting
+        if (bestSafeLethal != null &&
+            bestSafeLethal.EvaluateDefense(ctx).ExactHpLost <= ctx.FreeHealBuffer &&
+            (!feedInNextDraw || bestSafeLethal.FeedMaxHpGained > 0))
+        {
+            int lHp = bestSafeLethal.EvaluateDefense(ctx).ExactHpLost;
+            return new List<TurnPlanOption> { ToOption("全清斩杀", bestSafeLethal, ctx, lHp, null) };
+        }
+
+        // Gather Top-K (<= 8) diverse Turn-1 candidates
+        var selected = new List<SimNode>();
+        var seenSigs = new HashSet<string>();
+        void TryAdd(SimNode? n)
+        {
+            if (n == null || selected.Count >= 8) return;
+            string sig = BuildNodeSignature(n);
+            if (seenSigs.Add(sig)) selected.Add(n);
+        }
+
+        if (bestSafeLethal != null) TryAdd(bestSafeLethal);
+
+        foreach (SimNode n in candidates.OrderByDescending(n => ScoreDefensive(n, ctx)).Take(3))
+            TryAdd(n);
+        foreach (SimNode n in candidates.OrderByDescending(n => ScoreAggressive(n, ctx)).Take(3))
+            TryAdd(n);
+
+        TryAdd(candidates
+            .Where(n => !n.AllTrulyDead && (n.ScalingValue > 0 || n.AddedRetainsBlock || n.AddedMaxEnergyPerTurn > 0))
+            .OrderByDescending(n => n.ScalingValue + (n.AddedRetainsBlock ? 25.0 : 0.0) + n.AddedMaxEnergyPerTurn * 15.0)
+            .FirstOrDefault());
+
+        TryAdd(candidates
+            .Where(n => !n.AllTrulyDead && n.Steps.Any(s => s.CardId.Equals("HEADBUTT", StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(n => ScoreDefensive(n, ctx))
+            .FirstOrDefault());
+
+        if (feedInNextDraw && bestSafeLethal != null)
+        {
+            TryAdd(candidates
+                .Where(n => !n.AllTrulyDead && n.Enemies.Any(e => !e.IsMinion && !e.IsTrulyDeadByEndOfTurn && !e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable)))
+                .OrderBy(n => n.EvaluateDefense(ctx).ExactHpLost)
+                .ThenByDescending(n => n.Block)
+                .FirstOrDefault());
+        }
+
+        if (selected.Count == 0)
+        {
+            return SelectParetoPlans(candidates, ctx);
+        }
+
+        var evaluated = new List<(SimNode Node, double JointDef, double JointAgg, int TwoTurnHp, string? HeadbuttId)>(selected.Count);
+        foreach (SimNode n1 in selected)
+        {
+            var eval = EvaluateTwoTurnCandidate(n1, ctx);
+            evaluated.Add((n1, eval.JointDef, eval.JointAgg, eval.TwoTurnHp, eval.PreferredHeadbuttCardId));
+        }
+
+        var bestDefEntry = evaluated.OrderByDescending(x => x.JointDef).First();
+        var bestAggEntry = evaluated.OrderByDescending(x => x.JointAgg).First();
+
+        // If winning Turn-1 plan is a clean safe lethal, emit single Lethal option
+        if (bestDefEntry.Node.AllTrulyDead && bestDefEntry.TwoTurnHp < root.PlayerHp)
+        {
+            return new List<TurnPlanOption>
+            {
+                ToOption("全清斩杀", bestDefEntry.Node, ctx, bestDefEntry.TwoTurnHp, bestDefEntry.HeadbuttId)
+            };
+        }
+
+        if (bestDefEntry.Node.Steps.Count == 0 && bestAggEntry.Node.Steps.Count == 0)
+        {
+            return new List<TurnPlanOption>
+            {
+                ToOption("最优推荐(留空过)", bestDefEntry.Node, ctx, bestDefEntry.TwoTurnHp, bestDefEntry.HeadbuttId)
+            };
+        }
+
+        if (bestDefEntry.Node.Steps.Count == 0)
+        {
+            DefenseOutcome rootDef = bestDefEntry.Node.EvaluateDefense(ctx);
+            DefenseOutcome aggDef = bestAggEntry.Node.EvaluateDefense(ctx);
+            if (aggDef.ExactHpLost - rootDef.ExactHpLost >= 1 || bestAggEntry.TwoTurnHp - bestDefEntry.TwoTurnHp >= 2)
+            {
+                return new List<TurnPlanOption>
+                {
+                    ToOption("稳健保血(直接结束)", bestDefEntry.Node, ctx, bestDefEntry.TwoTurnHp, bestDefEntry.HeadbuttId),
+                    ToOption("竞速抢攻", bestAggEntry.Node, ctx, bestAggEntry.TwoTurnHp, bestAggEntry.HeadbuttId)
+                };
+            }
+            bestDefEntry = bestAggEntry;
+        }
+
+        bool meaningfullyDifferent =
+            bestAggEntry.Node.PlayedMask != bestDefEntry.Node.PlayedMask &&
+            (bestAggEntry.TwoTurnHp - bestDefEntry.TwoTurnHp >= 2) &&
+            ((bestAggEntry.Node.TotalDamageDealt + bestAggEntry.Node.ScalingValue) -
+             (bestDefEntry.Node.TotalDamageDealt + bestDefEntry.Node.ScalingValue) >= 6.0 ||
+             bestAggEntry.Node.EffectiveKilledCount > bestDefEntry.Node.EffectiveKilledCount);
+
+        if (!meaningfullyDifferent)
+        {
+            return new List<TurnPlanOption>
+            {
+                ToOption("最优推荐", bestDefEntry.Node, ctx, bestDefEntry.TwoTurnHp, bestDefEntry.HeadbuttId)
+            };
+        }
+
+        return new List<TurnPlanOption>
+        {
+            ToOption("稳健保血", bestDefEntry.Node, ctx, bestDefEntry.TwoTurnHp, bestDefEntry.HeadbuttId),
+            ToOption("竞速抢攻", bestAggEntry.Node, ctx, bestAggEntry.TwoTurnHp, bestAggEntry.HeadbuttId)
+        };
+    }
+
+    private static (double JointDef, double JointAgg, int TwoTurnHp, string? PreferredHeadbuttCardId) EvaluateTwoTurnCandidate(
+        SimNode n1,
+        SolverContext ctx)
+    {
+        CombatSnapshot root = ctx.Snapshot;
+        if (n1.AllTrulyDead)
+        {
+            int lHp = n1.EvaluateDefense(ctx).ExactHpLost;
+            return (ScoreDefensive(n1, ctx), ScoreAggressive(n1, ctx), lHp, null);
+        }
+
+        DetailedDefenseOutcome t1Detail = n1.EvaluateDefenseDetailed(ctx);
+        int t1Hp = t1Detail.Outcome.ExactHpLost;
+        if (t1Hp >= root.PlayerHp)
+        {
+            return (-10000.0, -10000.0, t1Hp, null);
+        }
+
+        bool playedHeadbutt = n1.Steps.Any(s => s.CardId.Equals("HEADBUTT", StringComparison.OrdinalIgnoreCase));
+        var headbuttCandidates = new List<CardSnapshot?>();
+        if (playedHeadbutt)
+        {
+            var discardPool = new List<CardSnapshot>(root.DiscardPile);
+            // Include non-exhaust, non-Power cards played before HEADBUTT in Turn 1 (they enter discard pile)
+            foreach (PlannedCardAction step in n1.Steps)
+            {
+                if (step.CardId.Equals("HEADBUTT", StringComparison.OrdinalIgnoreCase)) break;
+                CardSnapshot? playedCard = ctx.PlayableHand.FirstOrDefault(c =>
+                    c.Id.Equals(step.CardId, StringComparison.OrdinalIgnoreCase) && c.IsUpgraded == step.IsUpgraded);
+                if (playedCard != null &&
+                    playedCard.Category != CardCategory.Power &&
+                    !playedCard.Dynamics.HasFlag(CardDynamics.Exhaust))
+                {
+                    discardPool.Add(playedCard);
+                }
+            }
+
+            var usableDiscard = discardPool
+                .Where(c => c.Category is not (CardCategory.Status or CardCategory.Curse) &&
+                            !c.Dynamics.HasFlag(CardDynamics.Unplayable))
+                .GroupBy(c => c.Id, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.OrderByDescending(c => c.IsUpgraded).First())
+                .ToList();
+
+            var topPicks = new List<CardSnapshot>();
+            var addedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddCand(CardSnapshot? c)
+            {
+                if (c != null && topPicks.Count < 3 && addedIds.Add(c.Id)) topPicks.Add(c);
+            }
+
+            AddCand(usableDiscard.OrderByDescending(c => c.EffectiveBlock).FirstOrDefault(c => c.EffectiveBlock > 0));
+            AddCand(usableDiscard.OrderByDescending(c => c.Id.Equals("FEED", StringComparison.OrdinalIgnoreCase) ? 1000 : c.BaseDamage * Math.Max(1, c.Hits)).FirstOrDefault(c => c.BaseDamage > 0));
+            AddCand(usableDiscard.OrderByDescending(c => c.DrawAmount * 10 + (c.Category == CardCategory.Power ? 20 : 0) + (c.AppliesWeak + c.AppliesVulnerable) * 8).FirstOrDefault());
+
+            foreach (CardSnapshot c in topPicks) headbuttCandidates.Add(c);
+        }
+
+        if (headbuttCandidates.Count == 0)
+        {
+            headbuttCandidates.Add(null);
+        }
+
+        double bestJointDef = double.NegativeInfinity;
+        double bestJointAgg = double.NegativeInfinity;
+        int bestTwoTurnHp = t1Hp;
+        string? bestHeadbuttId = null;
+
+        double t1DefScore = ScoreDefensive(n1, ctx);
+        double t1AggScore = ScoreAggressive(n1, ctx);
+
+        foreach (CardSnapshot? hbCard in headbuttCandidates)
+        {
+            CombatSnapshot t2Snap = BuildNextTurnSnapshot(n1, ctx, t1Detail, hbCard);
+            double jDef, jAgg;
+            int twoTurnHp;
+
+            if (t2Snap.Enemies.Count == 0)
+            {
+                twoTurnHp = t1Hp;
+                jDef = t1DefScore;
+                jAgg = t1AggScore;
+            }
+            else
+            {
+                CombatSolutionSummary t2Sol = SolveInternal(t2Snap, isNestedRollout: true);
+                TurnPlanOption? t2Opt = t2Sol.RecommendedPlans.FirstOrDefault();
+                int t2Hp = t2Opt?.ExpectedHpLost ?? t2Sol.CurrentDefenseIfEndNow.ExactHpLost;
+                bool t2Lethal = t2Opt?.IsFullLethal ?? false;
+                int t2Dmg = t2Opt?.TotalDamageDealt ?? 0;
+                int t2Kills = t2Opt?.EnemiesKilled ?? 0;
+                double t2Scaling = t2Opt?.ScalingValue ?? 0.0;
+
+                twoTurnHp = t1Hp + t2Hp;
+                if (twoTurnHp >= root.PlayerHp)
+                {
+                    jDef = -8500.0 - twoTurnHp * 10.0;
+                    jAgg = -8500.0 - twoTurnHp * 10.0;
+                }
+                else if (t2Lethal)
+                {
+                    double t2FeedBonus = 0.0;
+                    if (t2Opt != null)
+                    {
+                        var feedStep = t2Opt.Steps.FirstOrDefault(s => s.CardId.Equals("FEED", StringComparison.OrdinalIgnoreCase));
+                        bool validFeedEnemy = t2Snap.Enemies.Any(e =>
+                            !e.IsMinion && !EnemyTacticsClassifier.Classify(e).Has(EnemyTraitFlags.MultiPhaseAdaptable));
+                        if (feedStep != null && validFeedEnemy)
+                        {
+                            t2FeedBonus = feedStep.IsUpgraded ? 52.0 : 45.0;
+                        }
+                    }
+                    double twoTurnLethalBase = (t2FeedBonus > 0 && twoTurnHp <= Math.Max(6, ctx.FreeHealBuffer))
+                        ? (5040.0 + t2FeedBonus)
+                        : 4960.0;
+                    jDef = twoTurnLethalBase - ComputeBufferedHpPenalty(twoTurnHp, ctx.DefHpWeight, ctx) + n1.FeedMaxHpGained * 12.0;
+                    jAgg = twoTurnLethalBase - ComputeBufferedHpPenalty(twoTurnHp, ctx.AggHpWeight, ctx) + n1.FeedMaxHpGained * 12.0;
+                }
+                else
+                {
+                    double t2DefMarginal = -ComputeBufferedHpPenalty(t2Hp, ctx.DefHpWeight, ctx)
+                                           + t2Kills * 20.0 + t2Dmg * 0.85 + t2Scaling * 0.90;
+                    double t2AggMarginal = -ComputeBufferedHpPenalty(t2Hp, ctx.AggHpWeight, ctx)
+                                           + t2Kills * 24.0 + t2Dmg * 1.65 + t2Scaling * 1.40;
+                    jDef = t1DefScore + 0.72 * t2DefMarginal;
+                    jAgg = t1AggScore + 0.72 * t2AggMarginal;
+                }
+            }
+
+            if (jDef > bestJointDef)
+            {
+                bestJointDef = jDef;
+                bestJointAgg = jAgg;
+                bestTwoTurnHp = twoTurnHp;
+                bestHeadbuttId = hbCard?.Id;
+            }
+        }
+
+        return (bestJointDef, bestJointAgg, bestTwoTurnHp, bestHeadbuttId);
+    }
+
+    private static CombatSnapshot BuildNextTurnSnapshot(
+        SimNode n1,
+        SolverContext ctx,
+        DetailedDefenseOutcome t1Detail,
+        CardSnapshot? headbuttTopCard)
+    {
+        CombatSnapshot root = ctx.Snapshot;
+        int nextHp = Math.Max(1, root.PlayerHp - t1Detail.Outcome.ExactHpLost);
+        bool retainsBlock = root.PlayerPowers.RetainsBlock || n1.AddedRetainsBlock;
+        int nextBlock = retainsBlock ? Math.Max(0, t1Detail.Outcome.Overblock) : 0;
+        int nextEnergy = Math.Max(0, root.MaxEnergy + n1.AddedMaxEnergyPerTurn);
+
+        int nextPlating = Math.Max(0, root.PlayerPowers.Plating + n1.AddedPlating - (t1Detail.UnblockedAttackDamage > 0 ? 1 : 0));
+        int nextVuln = root.PlayerPowers.Vulnerable >= 90 ? root.PlayerPowers.Vulnerable : Math.Max(0, root.PlayerPowers.Vulnerable - 1);
+        int nextWeak = root.PlayerPowers.Weak >= 90 ? root.PlayerPowers.Weak : Math.Max(0, root.PlayerPowers.Weak - 1);
+        int nextFrail = root.PlayerPowers.Frail >= 90 ? root.PlayerPowers.Frail : Math.Max(0, root.PlayerPowers.Frail - 1);
+        bool nextNoBlock = n1.AppliedNoBlockThisTurn;
+
+        bool minionKilledThisTurn = n1.Enemies.Any(e => e.IsMinion && e.IsTrulyDeadByEndOfTurn);
+        bool constrictApplierDead = root.PlayerPowers.ConstrictApplierIndex >= 0 &&
+            n1.Enemies.Any(e => e.Index == root.PlayerPowers.ConstrictApplierIndex && e.IsDeadBeforeAttack);
+
+        PlayerDefensePowers nextPowers = root.PlayerPowers with
+        {
+            Plating = nextPlating,
+            Buffer = Math.Max(0, n1.RemainingBuffer),
+            Intangible = Math.Max(0, root.PlayerPowers.Intangible + n1.AddedIntangible - 1),
+            Strength = root.PlayerPowers.Strength + n1.AddedStrength,
+            Dexterity = root.PlayerPowers.Dexterity + n1.AddedDexterity,
+            Weak = nextWeak,
+            Frail = nextFrail,
+            Vulnerable = nextVuln,
+            NoBlock = nextNoBlock,
+            RetainsBlock = retainsBlock,
+            FreeAttackStacks = Math.Max(0, n1.RemainingFreeAttacks),
+            FreeCardStacks = Math.Max(0, n1.RemainingFreeCards),
+            NoDraw = false,
+            CardPlayLimitRemaining = -1,
+            SmoggyActive = false,
+            PaelsLegionReady = false,
+            HasColossus = n1.AddedColossus,
+            FlameBarrier = 0,
+            Artifact = Math.Max(0, n1.RemainingArtifact),
+            HasTheGambit = n1.HasTheGambit,
+            CrimsonMantleSelfDamage = root.PlayerPowers.CrimsonMantleSelfDamage + n1.AddedCrimsonMantleSelfDamage,
+            Constrict = constrictApplierDead ? 0 : root.PlayerPowers.Constrict,
+            ConstrictApplierIndex = constrictApplierDead ? -1 : root.PlayerPowers.ConstrictApplierIndex,
+            DarkEmbrace = n1.ActiveDarkEmbrace
+        };
+
+        var nextAllPowers = new List<PowerInfoSnapshot>();
+        if (n1.ActiveDarkEmbrace > 0) nextAllPowers.Add(new PowerInfoSnapshot("DARK_EMBRACE_POWER", "黑暗之拥", n1.ActiveDarkEmbrace, false));
+        if (n1.ActiveExhaustBlock > 0) nextAllPowers.Add(new PowerInfoSnapshot("FEEL_NO_PAIN_POWER", "无惧疼痛", n1.ActiveExhaustBlock, false));
+        if (n1.ActiveRuptureStacks > 0) nextAllPowers.Add(new PowerInfoSnapshot("RUPTURE_POWER", "撕裂", n1.ActiveRuptureStacks, false));
+        if (n1.ActiveOnCardPlayDamage > 0) nextAllPowers.Add(new PowerInfoSnapshot("THOUSAND_CUTS_POWER", "千刀万剐", n1.ActiveOnCardPlayDamage, false));
+        if (n1.ActiveOnCardPlayBlock > 0) nextAllPowers.Add(new PowerInfoSnapshot("AFTER_IMAGE_POWER", "余像", n1.ActiveOnCardPlayBlock, false));
+
+        // Build Turn-2 Hand from remaining ClairvoyantDrawStream (+ Pocketwatch bonus, + optional Headbutt top card)
+        int drawCount = Math.Max(1, root.BaseDrawPerTurn) + (n1.Relics.HasPocketwatch && n1.Relics.CardsPlayedThisTurn <= 3 ? 3 : 0);
+        IReadOnlyList<CardSnapshot> fullStream = root.SafeClairvoyantDrawStream;
+        int cursor = Math.Clamp(n1.DrawCursor, 0, fullStream.Count);
+
+        CardSnapshot AdjustCardForNextTurn(CardSnapshot c)
+        {
+            int dmg = c.BaseDamage > 0 ? Math.Max(0, c.BaseDamage + n1.AddedStrength) : c.BaseDamage;
+            int blk = c.EffectiveBlock > 0 ? Math.Max(0, c.EffectiveBlock + n1.AddedDexterity) : c.EffectiveBlock;
+            if (nextNoBlock && blk > 0) blk = 0;
+            bool playable = !c.Dynamics.HasFlag(CardDynamics.Unplayable);
+            return c with { BaseDamage = dmg, EffectiveBlock = blk, IsPlayable = playable };
+        }
+
+        var nextHand = new List<CardSnapshot>(drawCount);
+        if (headbuttTopCard != null)
+        {
+            nextHand.Add(AdjustCardForNextTurn(headbuttTopCard));
+        }
+        while (nextHand.Count < drawCount && cursor < fullStream.Count)
+        {
+            nextHand.Add(AdjustCardForNextTurn(fullStream[cursor]));
+            cursor++;
+        }
+
+        var remainingStream = new List<CardSnapshot>();
+        while (cursor < fullStream.Count)
+        {
+            remainingStream.Add(AdjustCardForNextTurn(fullStream[cursor]));
+            cursor++;
+        }
+
+        var remainingTargets = root.SafeClairvoyantRandomTargetIndices.Skip(n1.RandomTargetCursor).ToList();
+
+        var nextEnemies = new List<EnemyCombatSnapshot>(n1.Enemies.Length);
+        foreach (EnemySimState e in n1.Enemies)
+        {
+            if (e.IsTrulyDeadByEndOfTurn) continue;
+
+            IReadOnlyList<AttackHitGroup> nextHits;
+            int eNextHp;
+            int eNextPoison = Math.Max(0, e.Poison - 1);
+            int eNextStr = e.Source.Strength + e.AddedStrengthUp - e.AddedStrengthDown;
+
+            if (e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) && e.Hp <= 0)
+            {
+                nextHits = Array.Empty<AttackHitGroup>();
+                eNextHp = Math.Max(150, e.Source.MaxHp);
+                eNextPoison = 0;
+            }
+            else if (e.Profile.Has(EnemyTraitFlags.Reattach) && e.IsDeadBeforeAttack)
+            {
+                nextHits = Array.Empty<AttackHitGroup>();
+                eNextHp = Math.Max(1, e.Source.MaxHp / 2);
+                eNextPoison = 0;
+            }
+            else if (e.Source.Id.Equals("QUEEN", StringComparison.OrdinalIgnoreCase) && minionKilledThisTurn)
+            {
+                nextHits = Array.Empty<AttackHitGroup>();
+                eNextHp = Math.Max(1, e.Hp - Math.Max(0, e.Poison));
+            }
+            else
+            {
+                nextHits = e.Source.HasNextTurnPrediction ? e.Source.SafeNextTurnHits : e.Source.SafeHits;
+                eNextHp = Math.Max(1, e.Hp - Math.Max(0, e.Poison));
+            }
+
+            nextEnemies.Add(e.Source with
+            {
+                Hp = eNextHp,
+                Block = Math.Max(0, e.Source.Plating),
+                Poison = eNextPoison,
+                Weak = e.IsWeak ? Math.Max(0, (e.Source.Weak > 0 ? e.Source.Weak : 1) - 1) : 0,
+                Vulnerable = e.IsVulnerable ? Math.Max(0, (e.Source.Vulnerable > 0 ? e.Source.Vulnerable : 1) - 1) : 0,
+                Strength = eNextStr,
+                Artifact = e.Artifact,
+                SlipperyStacks = e.Slippery,
+                HardenedShellRemaining = e.HardenedShell,
+                WitherCountdown = n1.WitherCountdown,
+                AttackHits = nextHits,
+                HasNextTurnPrediction = false,
+                NextTurnAttackHits = null
+            });
+        }
+
+        return root with
+        {
+            RoundNumber = root.RoundNumber + 1,
+            TurnNumber = root.TurnNumber + 1,
+            PlayerHp = nextHp,
+            PlayerBlock = nextBlock,
+            Energy = nextEnergy,
+            PlayerPowers = nextPowers,
+            AllPlayerPowers = nextAllPowers,
+            Enemies = nextEnemies,
+            Hand = nextHand,
+            DrawPile = remainingStream,
+            ClairvoyantMode = true,
+            ClairvoyantDrawStream = remainingStream,
+            ClairvoyantRandomTargetIndices = remainingTargets,
+            PostCombatHeal = root.PostCombatHeal
+        };
+    }
+
+    private static TurnPlanOption ToOption(
+        string tag,
+        SimNode node,
+        SolverContext ctx,
+        int expectedTwoTurnHpLost = -1,
+        string? preferredHeadbuttCardId = null)
     {
         DefenseOutcome def = node.EvaluateDefense(ctx);
         return new TurnPlanOption(
@@ -2995,6 +3481,8 @@ public static class TurnPlanSolver
             EnemiesKilled: node.EffectiveKilledCount,
             RemainingEnergy: node.Energy,
             ScalingValue: Math.Round(node.ScalingValue, 1),
-            Steps: node.Steps);
+            Steps: node.Steps,
+            ExpectedTwoTurnHpLost: expectedTwoTurnHpLost,
+            PreferredHeadbuttCardId: preferredHeadbuttCardId);
     }
 }

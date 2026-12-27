@@ -253,6 +253,11 @@ public static class PotionValueEvaluator
 
         int bestHpLost = plans.Count > 0 ? plans.Min(p => p.ExpectedHpLost) : baselineDefense.ExactHpLost;
         bool alreadyFullLethal = plans.Any(p => p.IsFullLethal);
+        int bestTwoTurnHpLost = snap.ClairvoyantMode
+            ? plans.Where(p => p.ExpectedTwoTurnHpLost >= 0).Select(p => p.ExpectedTwoTurnHpLost).DefaultIfEmpty(-1).Min()
+            : -1;
+        bool twoTurnLethalCrisis = snap.ClairvoyantMode && !alreadyFullLethal &&
+                                   bestTwoTurnHpLost >= snap.PlayerHp && bestHpLost < snap.PlayerHp;
         int bestDmgDealt = plans.Count > 0 ? plans.Max(p => p.TotalDamageDealt) : 0;
         bool hasNonMinionAlive = snap.Enemies.Any(e => e.Hp > 0 && !IsMinionEnemy(e));
         var primaryEnemies = hasNonMinionAlive
@@ -1220,6 +1225,29 @@ public static class PotionValueEvaluator
             {
                 ev = Math.Max(ev, threshold + 1.0);
                 reasonTag = "Act 3 终局Boss战不再囤药";
+            }
+
+            // L2 Layer 2: 2-turn Clairvoyant lethal crisis — trigger defensive carryover or tempo/race potions BEFORE Turn 2 kills us!
+            if (twoTurnLethalCrisis && !cannotUseNow)
+            {
+                bool isDefensiveCarryover =
+                    p.BlockNextTurn > 0 || p.Plating > 0 || p.Regen > 0 || p.Heal > 0 ||
+                    p.GrantsIntangibleOrBuffer ||
+                    (p.Block > 0 && (snap.PlayerPowers.RetainsBlock || bestHpLost > 0));
+                bool isTempoOrRace =
+                    p.Energy > 0 || p.Draw > 0 || p.Strength > 0 || p.Dexterity > 0 ||
+                    p.Vulnerable > 0 || p.Damage > 0 ||
+                    id.Contains("DUPLICATION") || id.Contains("LIQUID_MEMORIES");
+                if (isDefensiveCarryover)
+                {
+                    ev = Math.Max(ev, threshold + 18.0);
+                    reasonTag = $"2回合必死危机(2T预计掉{bestTwoTurnHpLost})：提前交防/续航药保命";
+                }
+                else if (isTempoOrRace)
+                {
+                    ev = Math.Max(ev, Math.Max(ev + 14.0, threshold + 6.0));
+                    reasonTag = $"2回合必死危机(2T预计掉{bestTwoTurnHpLost})：交节奏/输出药抢杀或改防线";
+                }
             }
 
             // Guard Tier-S reactive defensive potions on Act 3 Boss Round 1-2 against cheap chip-damage dumps (e.g. Shackling for 7 HP)

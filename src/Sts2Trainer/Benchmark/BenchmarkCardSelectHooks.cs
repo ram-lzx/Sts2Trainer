@@ -41,6 +41,7 @@ public static class BenchmarkCardSelectHooks
 {
     private static CardSelectIntent _pendingIntent = CardSelectIntent.Unknown;
     private static string _pendingSourceId = string.Empty;
+    public static string? PendingPreferredHeadbuttCardId { get; set; }
 
     private static void SetIntent(CardSelectIntent intent, string sourceId = "")
     {
@@ -194,6 +195,18 @@ public static class BenchmarkCardSelectHooks
         int incomingDamageNow = cs != null && player != null
             ? StateReader.TryReadCombat(cs)?.Enemies.Sum(e => e.TotalRawAttackDamage) ?? 0
             : 0;
+        int nextTurnIncomingNow = 0;
+        string? preferredFetchId = null;
+        if (intent == CardSelectIntent.FetchFromCombatPile)
+        {
+            preferredFetchId = PendingPreferredHeadbuttCardId;
+            PendingPreferredHeadbuttCardId = null;
+            if (cs != null && player != null)
+            {
+                nextTurnIncomingNow = StateReader.TryReadCombat(cs)?.Enemies
+                    .Sum(e => e.SafeNextTurnHits.Sum(h => h.Total)) ?? 0;
+            }
+        }
 
         bool enemiesAliveNow = cs == null || cs.Enemies.Any(e => e.IsAlive);
         int totalCombatDamageCards = -1;
@@ -212,7 +225,7 @@ public static class BenchmarkCardSelectHooks
                 CardSnapshot snap = snaps[idx];
                 double sc = isKnowledgeDemonChoice
                     ? CardSelectionScorer.ScoreKnowledgeDemonCurse(snap, playerDeckForKd, kdMaxEnergy, kdHasBarricadeOrBuffer)
-                    : ScoreForIntent(snap, intent, cs, player, incomingDamageNow, totalCombatDamageCards, enemiesAliveNow);
+                    : ScoreForIntent(snap, intent, cs, player, incomingDamageNow, totalCombatDamageCards, enemiesAliveNow, preferredFetchId, nextTurnIncomingNow);
                 return (Card: c, Snap: snap, Score: sc);
             })
             .OrderByDescending(x => x.Score)
@@ -280,7 +293,9 @@ public static class BenchmarkCardSelectHooks
         Player? player,
         int incomingDamageNow = 0,
         int totalCombatDamageCards = -1,
-        bool enemiesAliveNow = true)
+        bool enemiesAliveNow = true,
+        string? preferredFetchId = null,
+        int nextTurnIncomingNow = 0)
     {
         switch (intent)
         {
@@ -316,23 +331,7 @@ public static class BenchmarkCardSelectHooks
             }
 
             case CardSelectIntent.FetchFromCombatPile:
-            {
-                // e.g. Headbutt (put discard card on top of draw pile) or Hologram / Secret Technique
-                if (c.Category is CardCategory.Status or CardCategory.Curse || c.Dynamics.HasFlag(CardDynamics.Unplayable)) return -100.0;
-                if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
-                    c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) return 5.0;
-                if (c.RandomAutoPlayTopDeckAndExhaust || c.RequiresOnlyCardInHand) return 8.0;
-
-                double val = 30.0;
-                if (c.Category == CardCategory.Power) val += 26.0;
-                if (c.DrawAmount > 0) val += 14.0 + c.DrawAmount * 5.0;
-                if (c.GainsEnergy > 0 && !c.RequiresExhaustThisTurnForEnergy) val += c.GainsEnergy * 10.0 - c.SelfHpLoss * 1.8;
-                val += c.BaseDamage * Math.Max(1, c.Hits) * 1.15;
-                val += c.EffectiveBlock * 1.25;
-                val += (c.AppliesVulnerable + c.AppliesWeak) * 6.0 + c.AppliesStrengthDown * 4.0;
-                if (c.Cost == 0 && !c.CostsX) val += 8.0;
-                return val;
-            }
+                return CardSelectionScorer.ScoreForFetchFromCombatPile(c, preferredFetchId, nextTurnIncomingNow);
 
             case CardSelectIntent.ChooseGeneratedCard:
             default:
