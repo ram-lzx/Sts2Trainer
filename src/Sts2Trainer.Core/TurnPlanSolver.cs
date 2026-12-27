@@ -91,6 +91,10 @@ public static class TurnPlanSolver
         public int EstimatedWitherDamage;
         public int NonHandDamageCards;
         public bool PlayerHasPassiveDamagePower;
+        public bool ClairvoyantMode;
+        public int ClairvoyantStreamStart;
+        public int ClairvoyantStreamCount;
+        public IReadOnlyList<int> ClairvoyantRandomTargetIndices = Array.Empty<int>();
     }
 
     private sealed class EnemySimState
@@ -178,6 +182,10 @@ public static class TurnPlanSolver
     {
         public ulong PlayedMask;
         public ulong UpgradedMask;
+        public ulong InHandMask;
+        public int DrawCursor;
+        public int ActiveDarkEmbrace;
+        public int RandomTargetCursor;
         public bool TurnEnded;
         public int Energy;
         public int Stars;
@@ -325,13 +333,24 @@ public static class TurnPlanSolver
                 if (e.AddedStrengthUp > 0) addedStrUp[e.Index] = e.AddedStrengthUp;
             }
 
+            // If all non-minion bosses/enemies are directly killed (HP <= 0), remaining MinionPower enemies flee/die immediately.
+            bool allNonMinionsDirectlyKilled = Enemies.Any(e => !e.IsMinion) &&
+                Enemies.Where(e => !e.IsMinion).All(e => !e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) && e.Hp <= 0);
+            if (allNonMinionsDirectlyKilled)
+            {
+                foreach (EnemySimState e in Enemies)
+                {
+                    if (e.IsMinion) deadBeforeAttackSet.Add(e.Index);
+                }
+            }
+
             // Ethereal cards in hand auto-exhaust at player turn end BEFORE Orichalcum & enemy attacks,
             // triggering FeelNoPainPower (ValueProp.Unpowered, unaffected by NoBlockPower).
             int endBlock = Block;
             if (!AllDeadBeforeAttack && ActiveExhaustBlock > 0)
             {
                 int unplayedEthereal = CountUnplayedEtherealCards(
-                    ctx, PlayedMask, ExhaustedAllHandInSim, ExhaustedNonAttacksInSim, ExhaustedSelectedCardsInSim);
+                    ctx, PlayedMask, InHandMask, ExhaustedAllHandInSim, ExhaustedNonAttacksInSim, ExhaustedSelectedCardsInSim);
                 if (unplayedEthereal > 0)
                 {
                     endBlock += unplayedEthereal * ActiveExhaustBlock;
@@ -356,7 +375,7 @@ public static class TurnPlanSolver
             int handUnblockable = 0;
             if (!AllDeadBeforeAttack)
             {
-                ComputeUnplayedHandPenalties(ctx, PlayedMask, out handBlockable, out handUnblockable, out _);
+                ComputeUnplayedHandPenalties(ctx, PlayedMask, InHandMask, out handBlockable, out handUnblockable, out _);
                 if (GeneratedWitherInHandCount > 0)
                 {
                     handBlockable += GeneratedWitherInHandCount * ctx.EstimatedWitherDamage;
@@ -534,10 +553,30 @@ public static class TurnPlanSolver
             ? maxWitherDmg
             : 3 + Math.Min(4, Math.Max(0, snapshot.RoundNumber - 1) / 3);
 
+        int initialPlayableCount = playableHand.Count;
+        bool clairvoyantMode = snapshot.ClairvoyantMode;
+        IReadOnlyList<CardSnapshot> expandedCards = playableHand;
+        int clairvoyantStreamCount = 0;
+        if (clairvoyantMode && snapshot.SafeClairvoyantDrawStream.Count > 0)
+        {
+            int maxAdd = Math.Max(0, Math.Min(12, Math.Min(snapshot.SafeClairvoyantDrawStream.Count, 60 - initialPlayableCount)));
+            if (maxAdd > 0)
+            {
+                var combined = new List<CardSnapshot>(initialPlayableCount + maxAdd);
+                combined.AddRange(playableHand);
+                for (int k = 0; k < maxAdd; k++)
+                {
+                    combined.Add(snapshot.SafeClairvoyantDrawStream[k]);
+                }
+                expandedCards = combined;
+                clairvoyantStreamCount = maxAdd;
+            }
+        }
+
         var ctx = new SolverContext
         {
             Snapshot = snapshot,
-            PlayableHand = playableHand,
+            PlayableHand = expandedCards,
             UnplayableHand = unplayableHand,
             DeckProfile = deckProfile,
             DrawLookahead = drawLookahead,
@@ -564,21 +603,29 @@ public static class TurnPlanSolver
                 return u.Contains("COMBUST") || u.Contains("THORNS") || u.Contains("NOXIOUS_FUMES") ||
                        u.Contains("JUGGERNAUT") || u.Contains("THOUSAND_CUTS") || u.Contains("OMEGA") ||
                        u.Contains("CALTROPS");
-            })
+            }),
+            ClairvoyantMode = clairvoyantMode,
+            ClairvoyantStreamStart = initialPlayableCount,
+            ClairvoyantStreamCount = clairvoyantStreamCount,
+            ClairvoyantRandomTargetIndices = clairvoyantMode
+                ? snapshot.SafeClairvoyantRandomTargetIndices
+                : Array.Empty<int>()
         };
 
-        if (playableHand.Count == 0 || snapshot.Enemies.Count == 0)
+        if (initialPlayableCount == 0 || snapshot.Enemies.Count == 0)
         {
             List<string> emptyPotions = PotionValueEvaluator.BuildSuggestions(snapshot, Array.Empty<TurnPlanOption>(), baselineDefense, estimatedRemainingTurns);
             List<string> emptyControls = EvaluateDeckControlSuggestions(snapshot, drawNames.Count > 0, drawLookahead);
             return new CombatSolutionSummary(baselineDefense, drawNames.Count > 0, drawNames, Array.Empty<TurnPlanOption>(), emptyPotions, emptyControls, Math.Round(estimatedRemainingTurns, 1));
         }
 
-        SimNode rootNode = CreateRootNode(snapshot, enemyProfiles);
+        SimNode rootNode = CreateRootNode(snapshot, enemyProfiles, initialPlayableCount);
         var allCandidates = new List<SimNode> { rootNode };
         var frontier = new List<SimNode> { rootNode };
+        int maxDepth = ctx.ClairvoyantMode ? 14 : MaxDepth;
+        int beamWidth = ctx.ClairvoyantMode ? 36 : BeamWidth;
 
-        for (int depth = 0; depth < MaxDepth && frontier.Count > 0; depth++)
+        for (int depth = 0; depth < maxDepth && frontier.Count > 0; depth++)
         {
             var nextDefMap = new Dictionary<string, SimNode>();
             var nextAggMap = new Dictionary<string, SimNode>();
@@ -610,18 +657,18 @@ public static class TurnPlanSolver
                 }
 
                 // Normality / Sloth in-hand card play limit (e.g. max 3 cards per turn while Normality is in hand)
-                int inHandCardCap = GetActiveInHandCardCap(ctx, node.PlayedMask);
+                int inHandCardCap = GetActiveInHandCardCap(ctx, node.PlayedMask, node.InHandMask);
                 if (inHandCardCap > 0 && node.Relics.CardsPlayedThisTurn >= inHandCardCap)
                 {
                     continue;
                 }
 
                 // Enthralled: if an unplayed MustPlayFirst card exists in hand, only that card may be played next
-                int forcedIdx = FindForcedMustPlayIndex(ctx, node.PlayedMask);
+                int forcedIdx = FindForcedMustPlayIndex(ctx, node.PlayedMask, node.InHandMask);
 
-                for (int i = 0; i < playableHand.Count; i++)
+                for (int i = 0; i < expandedCards.Count; i++)
                 {
-                    if ((node.PlayedMask & (1UL << i)) != 0)
+                    if ((node.InHandMask & (1UL << i)) == 0 || (node.PlayedMask & (1UL << i)) != 0)
                     {
                         continue;
                     }
@@ -630,7 +677,12 @@ public static class TurnPlanSolver
                         continue;
                     }
 
-                    CardSnapshot card = playableHand[i];
+                    CardSnapshot card = expandedCards[i];
+                    if (card.Dynamics.HasFlag(CardDynamics.Unplayable) ||
+                        (i >= ctx.ClairvoyantStreamStart && !card.IsPlayable))
+                    {
+                        continue;
+                    }
                     // ChainsOfBinding (Queen): at most ONE Bound-afflicted card may be played per turn!
                     if (card.IsBound && node.PlayedBoundCardThisTurn)
                     {
@@ -672,13 +724,13 @@ public static class TurnPlanSolver
                             if (enemy.Hp <= 0) continue;
                             // Skip enemies already dead before attack unless they have Adaptable? If Hp <= 0 already skipped.
                             if (enemy.IsDeadBeforeAttack) continue;
-                            SimNode child = ApplyCard(node, card, i, enemy.Index, ctx, playableHand);
+                            SimNode child = ApplyCard(node, card, i, enemy.Index, ctx, expandedCards);
                             AddIfBest(nextDefMap, nextAggMap, child, ctx);
                         }
                     }
                     else
                     {
-                        SimNode child = ApplyCard(node, card, i, targetEnemyIndex: -1, ctx, playableHand);
+                        SimNode child = ApplyCard(node, card, i, targetEnemyIndex: -1, ctx, expandedCards);
                         AddIfBest(nextDefMap, nextAggMap, child, ctx);
                     }
                 }
@@ -691,11 +743,11 @@ public static class TurnPlanSolver
 
             var topDef = nextDefMap.Values
                 .OrderByDescending(n => ScoreDefensive(n, ctx))
-                .Take(BeamWidth / 2)
+                .Take(beamWidth / 2)
                 .ToList();
             var topAgg = nextAggMap.Values
                 .OrderByDescending(n => ScoreAggressive(n, ctx))
-                .Take(BeamWidth / 2)
+                .Take(beamWidth / 2)
                 .ToList();
 
             var merged = new List<SimNode>(topDef.Count + topAgg.Count);
@@ -973,6 +1025,7 @@ public static class TurnPlanSolver
     private static void ComputeUnplayedHandPenalties(
         SolverContext ctx,
         ulong playedMask,
+        ulong inHandMask,
         out int blockableDamage,
         out int unblockableHpLoss,
         out int debuffPenalty)
@@ -985,7 +1038,7 @@ public static class TurnPlanSolver
 
         for (int i = 0; i < ctx.PlayableHand.Count; i++)
         {
-            if ((playedMask & (1UL << i)) != 0) continue;
+            if ((inHandMask & (1UL << i)) == 0 || (playedMask & (1UL << i)) != 0) continue;
             remainingHandCount++;
             CardSnapshot c = ctx.PlayableHand[i];
             if (c.EndOfTurnSelfDamage > 0) blockableDamage += c.EndOfTurnSelfDamage;
@@ -1012,6 +1065,7 @@ public static class TurnPlanSolver
     private static int CountUnplayedEtherealCards(
         SolverContext ctx,
         ulong playedMask,
+        ulong inHandMask,
         bool exhaustedAllHand,
         bool exhaustedNonAttacks,
         int exhaustedSelectedCards)
@@ -1021,7 +1075,7 @@ public static class TurnPlanSolver
         int count = 0;
         for (int i = 0; i < ctx.PlayableHand.Count; i++)
         {
-            if ((playedMask & (1UL << i)) != 0) continue;
+            if ((inHandMask & (1UL << i)) == 0 || (playedMask & (1UL << i)) != 0) continue;
             CardSnapshot c = ctx.PlayableHand[i];
             if (!c.Dynamics.HasFlag(CardDynamics.Ethereal)) continue;
             if (exhaustedNonAttacks && c.Category != CardCategory.Attack) continue;
@@ -1043,12 +1097,12 @@ public static class TurnPlanSolver
         return Math.Max(0, count);
     }
 
-    private static int GetActiveInHandCardCap(SolverContext ctx, ulong playedMask)
+    private static int GetActiveInHandCardCap(SolverContext ctx, ulong playedMask, ulong inHandMask)
     {
         int cap = 0;
         for (int i = 0; i < ctx.PlayableHand.Count; i++)
         {
-            if ((playedMask & (1UL << i)) != 0) continue;
+            if ((inHandMask & (1UL << i)) == 0 || (playedMask & (1UL << i)) != 0) continue;
             int c = ctx.PlayableHand[i].MaxCardsPerTurnWhileInHand;
             if (c > 0 && (cap == 0 || c < cap)) cap = c;
         }
@@ -1060,14 +1114,43 @@ public static class TurnPlanSolver
         return cap;
     }
 
-    private static int FindForcedMustPlayIndex(SolverContext ctx, ulong playedMask)
+    private static int FindForcedMustPlayIndex(SolverContext ctx, ulong playedMask, ulong inHandMask)
     {
         for (int i = 0; i < ctx.PlayableHand.Count; i++)
         {
-            if ((playedMask & (1UL << i)) != 0) continue;
-            if (ctx.PlayableHand[i].MustPlayFirst) return i;
+            if ((inHandMask & (1UL << i)) == 0 || (playedMask & (1UL << i)) != 0) continue;
+            CardSnapshot c = ctx.PlayableHand[i];
+            if (c.MustPlayFirst && c.IsPlayable && !c.Dynamics.HasFlag(CardDynamics.Unplayable)) return i;
         }
         return -1;
+    }
+
+    private static int DrawClairvoyantCards(SimNode child, int count, SolverContext ctx, bool ignoreChildCannotDrawMore = false)
+    {
+        if (!ctx.ClairvoyantMode || count <= 0 || (!ignoreChildCannotDrawMore && child.CannotDrawMore))
+        {
+            return 0;
+        }
+
+        int inHandActive = System.Numerics.BitOperations.PopCount(child.InHandMask & ~child.PlayedMask);
+        int initUnplayableRem = child.ExhaustedAllHandInSim
+            ? 0
+            : (child.ExhaustedNonAttacksInSim
+                ? ctx.UnplayableHand.Count(c => c.Category == CardCategory.Attack)
+                : ctx.UnplayableHand.Count);
+        int handCount = Math.Max(0, inHandActive + initUnplayableRem - child.ExhaustedSelectedCardsInSim);
+
+        int drawn = 0;
+        for (int d = 0; d < count; d++)
+        {
+            if (handCount >= 10 || child.DrawCursor >= ctx.ClairvoyantStreamCount) break;
+            int poolIdx = ctx.ClairvoyantStreamStart + child.DrawCursor;
+            child.InHandMask |= (1UL << poolIdx);
+            child.DrawCursor++;
+            handCount++;
+            drawn++;
+        }
+        return drawn;
     }
 
     private static int ResolveEffectiveEnergyCost(
@@ -1119,7 +1202,7 @@ public static class TurnPlanSolver
         return energy >= eCost && stars >= sCost;
     }
 
-    private static SimNode CreateRootNode(CombatSnapshot s, EnemyTacticsProfile[] enemyProfiles)
+    private static SimNode CreateRootNode(CombatSnapshot s, EnemyTacticsProfile[] enemyProfiles, int initialHandCount)
     {
         var simEnemies = new EnemySimState[s.Enemies.Count];
         for (int i = 0; i < s.Enemies.Count; i++)
@@ -1156,7 +1239,10 @@ public static class TurnPlanSolver
             };
         }
 
-        bool rootExhaustDraw = false;
+        int rootDarkEmbrace = Math.Max(
+            Math.Max(0, s.PlayerPowers.DarkEmbrace),
+            s.SafePlayerPowers.Where(p => EnemyTacticsClassifier.NormalizePowerId(p.Id).Contains("DARK_EMBRACE")).Sum(p => Math.Max(0, p.Amount)));
+        bool rootExhaustDraw = rootDarkEmbrace > 0;
         int rootExhaustBlock = 0;
         int rootOnAttackBlock = 0;
         int rootOnCardPlayBlock = 0;
@@ -1168,7 +1254,6 @@ public static class TurnPlanSolver
             if (p.Amount <= 0) continue;
             string pid = EnemyTacticsClassifier.NormalizePowerId(p.Id);
             if (pid.Contains("FEEL_NO_PAIN")) rootExhaustBlock += p.Amount;
-            else if (pid.Contains("DARK_EMBRACE")) rootExhaustDraw = true;
             else if (pid == "RAGE") rootOnAttackBlock += p.Amount;
             else if (pid.Contains("AFTER_IMAGE")) rootOnCardPlayBlock += p.Amount;
             else if (pid.Contains("THOUSAND_CUTS")) rootOnCardPlayDamage += p.Amount;
@@ -1179,6 +1264,10 @@ public static class TurnPlanSolver
         {
             PlayedMask = 0,
             UpgradedMask = 0,
+            InHandMask = initialHandCount >= 64 ? ulong.MaxValue : ((1UL << initialHandCount) - 1UL),
+            DrawCursor = 0,
+            ActiveDarkEmbrace = rootDarkEmbrace,
+            RandomTargetCursor = 0,
             TurnEnded = false,
             Energy = s.Energy,
             Stars = s.Stars,
@@ -1363,7 +1452,7 @@ public static class TurnPlanSolver
         int unplayedNonAttacksInHand = ctx.UnplayableHand.Count(c => c.Category != CardCategory.Attack);
         for (int j = 0; j < playableHand.Count; j++)
         {
-            if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
+            if (j == handIdx || (parent.InHandMask & (1UL << j)) == 0 || (parent.PlayedMask & (1UL << j)) != 0) continue;
             unplayedRemainingInHand++;
             if (playableHand[j].Category != CardCategory.Attack) unplayedNonAttacksInHand++;
         }
@@ -1404,7 +1493,7 @@ public static class TurnPlanSolver
         {
             for (int j = 0; j < playableHand.Count; j++)
             {
-                if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
+                if (j == handIdx || (parent.InHandMask & (1UL << j)) == 0 || (parent.PlayedMask & (1UL << j)) != 0) continue;
                 nextPlayedMask |= (1UL << j);
             }
         }
@@ -1412,7 +1501,7 @@ public static class TurnPlanSolver
         {
             for (int j = 0; j < playableHand.Count; j++)
             {
-                if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
+                if (j == handIdx || (parent.InHandMask & (1UL << j)) == 0 || (parent.PlayedMask & (1UL << j)) != 0) continue;
                 if (playableHand[j].Category != CardCategory.Attack)
                 {
                     nextPlayedMask |= (1UL << j);
@@ -1430,7 +1519,11 @@ public static class TurnPlanSolver
         {
             PlayedMask = nextPlayedMask,
             UpgradedMask = parent.UpgradedMask,
-            TurnEnded = card.EndsTurn || card.ExhaustsAllOtherHandCards, // Fiend Fire / Stoke consumes remaining hand!
+            InHandMask = parent.InHandMask,
+            DrawCursor = parent.DrawCursor,
+            ActiveDarkEmbrace = parent.ActiveDarkEmbrace,
+            RandomTargetCursor = parent.RandomTargetCursor,
+            TurnEnded = card.EndsTurn || (card.ExhaustsAllOtherHandCards && !(ctx.ClairvoyantMode && parent.ActiveDarkEmbrace > 0 && !parent.CannotDrawMore && unplayedRemainingInHand > 0)),
             Energy = Math.Max(0, parent.Energy - spentEnergy) + immediateGainsEnergy * playCount + relicBonusEnergy,
             Stars = Math.Max(0, parent.Stars - Math.Max(0, card.StarCost)) + Math.Max(0, card.GainsStars) * playCount,
             RemainingFreeAttacks = Math.Max(0, parent.RemainingFreeAttacks - (consumesFreeAttack ? 1 : 0)),
@@ -1689,7 +1782,7 @@ public static class TurnPlanSolver
             int upgradedCount = 0;
             for (int j = 0; j < playableHand.Count; j++)
             {
-                if ((child.PlayedMask & (1UL << j)) != 0) continue;
+                if ((child.InHandMask & (1UL << j)) == 0 || (child.PlayedMask & (1UL << j)) != 0) continue;
                 if (playableHand[j].IsUpgraded || (child.UpgradedMask & (1UL << j)) != 0) continue;
                 if (playableHand[j].Category is CardCategory.Status or CardCategory.Curse) continue;
 
@@ -1708,7 +1801,7 @@ public static class TurnPlanSolver
             double bestScore = double.NegativeInfinity;
             for (int j = 0; j < playableHand.Count; j++)
             {
-                if ((child.PlayedMask & (1UL << j)) != 0) continue;
+                if ((child.InHandMask & (1UL << j)) == 0 || (child.PlayedMask & (1UL << j)) != 0) continue;
                 if (playableHand[j].IsUpgraded || (child.UpgradedMask & (1UL << j)) != 0) continue;
                 if (playableHand[j].Category is CardCategory.Status or CardCategory.Curse) continue;
 
@@ -1728,6 +1821,7 @@ public static class TurnPlanSolver
 
         // Activate this card's own intra-turn triggers for subsequent plays
         if (card.TriggerOnExhaustDraw) child.ActiveExhaustDraw = true;
+        if (card.Id.Equals("DARK_EMBRACE", StringComparison.OrdinalIgnoreCase)) child.ActiveDarkEmbrace += playCount;
         if (card.TriggerOnExhaustBlock > 0) child.ActiveExhaustBlock += card.TriggerOnExhaustBlock * playCount;
         if (card.TriggerOnAttackBlock > 0) child.ActiveOnAttackBlock += card.TriggerOnAttackBlock * playCount;
         if (card.TriggerOnCardPlayBlock > 0) child.ActiveOnCardPlayBlock += card.TriggerOnCardPlayBlock * playCount;
@@ -1808,36 +1902,65 @@ public static class TurnPlanSolver
 
         if (card.GainsStars > 0) child.ScalingValue += card.GainsStars * 2.5 * playCount;
 
-        // Draw card info-value coupled with remaining energy + draw-pile 0-cost ratio!
-        // Respects NoDraw (Battle Trance), and discounts paid pure-draw when a 0-cost draw card is already playable in hand.
+        // Draw card handling:
+        // - Clairvoyant mode: draw real cards from ClairvoyantDrawStream into InHandMask (no blind constant bonus).
+        // - Standard zero-cheat mode: keep exact existing infoVal heuristic.
         if (card.Roles.HasFlag(CardRoles.Draw) && !card.EndsTurn && effectiveDrawAmount > 0 && !parent.CannotDrawMore)
         {
             int drawAmt = Math.Max(1, effectiveDrawAmount);
-            double infoVal = child.Energy == 0
-                ? drawAmt * (0.6 + ctx.DrawLookahead.ZeroCostRatio * 2.5)
-                : drawAmt * (1.2 + Math.Min(4, child.Energy) * 2.4 + ctx.DrawLookahead.ZeroCostRatio * 3.0);
-
-            bool isPaidPureDraw = spentEnergy > 0 && card.BaseDamage == 0 && immediateCardBlock == 0 && card.Category != CardCategory.Power;
-            if (isPaidPureDraw && parent.Energy <= 3)
+            if (ctx.ClairvoyantMode)
             {
-                bool hasPlayableZeroCostDraw = false;
-                for (int j = 0; j < playableHand.Count; j++)
+                int totalReqDraw = drawAmt * playCount;
+                int drawn = DrawClairvoyantCards(child, totalReqDraw, ctx, ignoreChildCannotDrawMore: true);
+                if (drawn > 0)
                 {
-                    if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
-                    CardSnapshot other = playableHand[j];
-                    if (!other.CostsX && other.Cost == 0 && other.DrawAmount >= 2 && !other.EndsTurn && !other.RequiresOnlyCardInHand)
-                    {
-                        hasPlayableZeroCostDraw = true;
-                        break;
-                    }
+                    child.ScalingValue += 0.25 * drawn;
                 }
-                if (hasPlayableZeroCostDraw)
+                int undrawn = Math.Max(0, totalReqDraw - drawn);
+                if (undrawn > 0 && child.DrawCursor >= ctx.ClairvoyantStreamCount && child.Energy > 0)
                 {
-                    infoVal *= 0.22;
+                    double remInfo = undrawn * (0.4 + Math.Min(3, child.Energy) * 0.6);
+                    child.ScalingValue += remInfo;
                 }
             }
+            else
+            {
+                double infoVal = child.Energy == 0
+                    ? drawAmt * (0.6 + ctx.DrawLookahead.ZeroCostRatio * 2.5)
+                    : drawAmt * (1.2 + Math.Min(4, child.Energy) * 2.4 + ctx.DrawLookahead.ZeroCostRatio * 3.0);
 
-            child.ScalingValue += infoVal * playCount;
+                bool isPaidPureDraw = spentEnergy > 0 && card.BaseDamage == 0 && immediateCardBlock == 0 && card.Category != CardCategory.Power;
+                if (isPaidPureDraw && parent.Energy <= 3)
+                {
+                    bool hasPlayableZeroCostDraw = false;
+                    for (int j = 0; j < playableHand.Count; j++)
+                    {
+                        if (j == handIdx || (parent.InHandMask & (1UL << j)) == 0 || (parent.PlayedMask & (1UL << j)) != 0) continue;
+                        CardSnapshot other = playableHand[j];
+                        if (!other.CostsX && other.Cost == 0 && other.DrawAmount >= 2 && !other.EndsTurn && !other.RequiresOnlyCardInHand)
+                        {
+                            hasPlayableZeroCostDraw = true;
+                            break;
+                        }
+                    }
+                    if (hasPlayableZeroCostDraw)
+                    {
+                        infoVal *= 0.22;
+                    }
+                }
+
+                child.ScalingValue += infoVal * playCount;
+            }
+        }
+
+        // Dark Embrace real exhaust-draw chain (Clairvoyant mode only)
+        if (ctx.ClairvoyantMode && cardsExhaustedByPlay > 0 && parent.ActiveDarkEmbrace > 0 && !child.CannotDrawMore)
+        {
+            int deDrawn = DrawClairvoyantCards(child, parent.ActiveDarkEmbrace * cardsExhaustedByPlay, ctx);
+            if (deDrawn > 0)
+            {
+                child.ScalingValue += 0.25 * deDrawn;
+            }
         }
 
         // Resolve target enemies
@@ -1905,6 +2028,112 @@ public static class TurnPlanSolver
         }
 
         int multiRandTotalHits = Math.Max(1, card.Hits) * xMultiplier * playCount;
+        if (card.TargetRandomEnemy && ctx.ClairvoyantMode && ctx.ClairvoyantRandomTargetIndices.Count > 0)
+        {
+            for (int hitIdx = 0; hitIdx < multiRandTotalHits; hitIdx++)
+            {
+                var aliveNow = child.Enemies.Where(e => !e.IsDeadBeforeAttack && e.Hp > 0).ToList();
+                if (aliveNow.Count == 0) break;
+
+                EnemySimState hitEnemy;
+                if (aliveNow.Count == 1)
+                {
+                    hitEnemy = aliveNow[0];
+                    child.RandomTargetCursor++;
+                }
+                else
+                {
+                    int predictedOrigIdx = child.RandomTargetCursor < ctx.ClairvoyantRandomTargetIndices.Count
+                        ? ctx.ClairvoyantRandomTargetIndices[child.RandomTargetCursor]
+                        : -1;
+                    child.RandomTargetCursor++;
+                    hitEnemy = aliveNow.FirstOrDefault(e => e.Index == predictedOrigIdx)
+                        ?? aliveNow[Math.Abs(predictedOrigIdx) % aliveNow.Count];
+                }
+
+                double enemyVulnMult = hitEnemy.HasDebilitate ? (baseVulnMult + (baseVulnMult - 1.0)) : baseVulnMult;
+                if (effectiveBaseDmg > 0)
+                {
+                    int hpBefore = hitEnemy.Hp;
+                    int blkBefore = hitEnemy.Block;
+                    int dealt = CombatDamageCalculator.SimulateAttackOnEnemyExtended(
+                        basePreviewDamage: effectiveBaseDmg,
+                        hits: 1,
+                        enemyWasAlreadyVulnerable: hitEnemy.WasAlreadyVulnerable,
+                        enemyIsNowVulnerable: hitEnemy.IsVulnerable,
+                        addedPlayerStrength: parent.AddedStrength,
+                        playerIsWeak: playerWeak,
+                        enemyIsIntangible: hitEnemy.Profile.Has(EnemyTraitFlags.EnemyIntangible),
+                        firstHitBlockAmount: hitEnemy.Profile.Has(EnemyTraitFlags.FirstHitBlock) ? hitEnemy.Profile.FirstHitBlockAmount : 0,
+                        thornsDamage: hitEnemy.Profile.Has(EnemyTraitFlags.Thorns) ? hitEnemy.Profile.ThornsDamage : 0,
+                        enemyHp: ref hitEnemy.Hp,
+                        enemyBlock: ref hitEnemy.Block,
+                        enemySlippery: ref hitEnemy.Slippery,
+                        enemyHardenedShellRemaining: ref hitEnemy.HardenedShell,
+                        enemyHasBeenHit: ref hitEnemy.HasBeenHit,
+                        totalThornsHitsTriggered: out int thornsHits,
+                        damageMultiplier: penNibMultPlays[0],
+                        baseDamagePreScale: attackBasePreScale,
+                        enemyHardToKillCap: hitEnemy.HardToKillCap,
+                        vulnerableMultiplier: enemyVulnMult);
+
+                    int totalEffect = dealt + Math.Max(0, blkBefore - hitEnemy.Block);
+                    child.TotalDamageDealt += totalEffect;
+
+                    if (hitEnemy.Profile.Has(EnemyTraitFlags.DazedOnHit) && !hitEnemy.IsDeadBeforeAttack)
+                    {
+                        int dazedAdded = Math.Max(1, hitEnemy.Profile.PersonalHiveAmount);
+                        child.AddedDazedToDraw += dazedAdded;
+                        child.TacticalBonus -= (parent.ActiveExhaustBlock > 0 ? 1.75 : 3.5) * dazedAdded;
+                    }
+
+                    if (thornsHits > 0 && hitEnemy.Profile.ThornsDamage > 0)
+                    {
+                        int perThorn = playerIntangible ? 1 : hitEnemy.Profile.ThornsDamage;
+                        for (int t = 0; t < thornsHits; t++)
+                        {
+                            int rem = perThorn;
+                            if (child.Block >= rem) { child.Block -= rem; continue; }
+                            rem -= child.Block;
+                            child.Block = 0;
+                            if (rem > 0)
+                            {
+                                if (child.RemainingBuffer > 0) child.RemainingBuffer--;
+                                else child.SelfHpLost += rem;
+                            }
+                        }
+                    }
+
+                    if (hitEnemy.Profile.Has(EnemyTraitFlags.BreakBlockStuns) &&
+                        hitEnemy.InitialBlock > 0 && hitEnemy.Block == 0 && !hitEnemy.StunnedByBreakBlock && hitEnemy.Hp > 0)
+                    {
+                        hitEnemy.StunnedByBreakBlock = true;
+                        child.TacticalBonus += 26.0;
+                    }
+                    if (hitEnemy.Profile.Has(EnemyTraitFlags.HpThresholdStun) &&
+                        hitEnemy.InitialHp > hitEnemy.Profile.PlowThreshold &&
+                        hitEnemy.Hp > 0 && hitEnemy.Hp <= hitEnemy.Profile.PlowThreshold &&
+                        !hitEnemy.StunnedByHpThreshold)
+                    {
+                        hitEnemy.StunnedByHpThreshold = true;
+                        child.TacticalBonus += 24.0;
+                    }
+                    if (hitEnemy.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) && hpBefore > 0 && hitEnemy.Hp <= 0)
+                    {
+                        child.TacticalBonus += 28.0;
+                    }
+                }
+
+                if (card.AppliesPoison > 0 && !hitEnemy.IsDeadBeforeAttack && TryApplyDebuff(hitEnemy, child))
+                {
+                    hitEnemy.Poison += card.AppliesPoison;
+                    child.TotalDamageDealt += card.AppliesPoison;
+                    child.ScalingValue += card.AppliesPoison * 1.2;
+                }
+            }
+            affectedEnemies = new List<EnemySimState>();
+        }
+
         int multiRandCount = affectedEnemies.Count;
         for (int affectedIdx = 0; affectedIdx < multiRandCount; affectedIdx++)
         {
@@ -2215,7 +2444,7 @@ public static class TurnPlanSolver
 
             for (int j = 0; j < playableHand.Count; j++)
             {
-                if (j == handIdx) continue;
+                if (j == handIdx || (parent.InHandMask & (1UL << j)) == 0) continue;
                 CardSnapshot hc = playableHand[j];
                 bool isDmg = CardSelectionScorer.IsCombatDamageSource(hc);
                 if ((parent.PlayedMask & (1UL << j)) != 0)
@@ -2299,7 +2528,7 @@ public static class TurnPlanSolver
 
                 for (int j = 0; j < playableHand.Count; j++)
                 {
-                    if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
+                    if (j == handIdx || (parent.InHandMask & (1UL << j)) == 0 || (parent.PlayedMask & (1UL << j)) != 0) continue;
                     burnPenalty += ScoreBurnedCardPenalty(playableHand[j], earlyBossMult);
                 }
 
@@ -2414,7 +2643,7 @@ public static class TurnPlanSolver
             | (node.CannotDrawMore ? (1 << 24) : 0)
             | (node.PlayedBoundCardThisTurn ? (1 << 25) : 0);
 
-        return $"{node.PlayedMask}:{node.UpgradedMask}:{flags}:{node.Energy}:{node.Stars}:{node.Block}:{node.SelfHpLost}:{defLayerSig}:{relicSig}:{node.AddedStrength}:{node.AddedDexterity}:{node.AddedPlating}:{node.ActiveRuptureStacks}:{node.HandAttackCostReduction}:{node.AddedFlameBarrier}:{node.CurrentFacing}:{node.EchoFormRemaining}:{node.RemainingUnmovableCharges}:{node.AddedPlayerTainted}:{node.AddedCrimsonMantleSelfDamage}:{node.RemainingArtifact}:{node.AddedDazedToDraw}:{node.ExhaustedSelectedCardsInSim}:{node.WitherCountdown}:{node.GeneratedWitherInHandCount}:{enemyHash}";
+        return $"{node.PlayedMask}:{node.UpgradedMask}:{node.InHandMask}:{node.DrawCursor}:{node.ActiveDarkEmbrace}:{node.RandomTargetCursor}:{flags}:{node.Energy}:{node.Stars}:{node.Block}:{node.SelfHpLost}:{defLayerSig}:{relicSig}:{node.AddedStrength}:{node.AddedDexterity}:{node.AddedPlating}:{node.ActiveRuptureStacks}:{node.HandAttackCostReduction}:{node.AddedFlameBarrier}:{node.CurrentFacing}:{node.EchoFormRemaining}:{node.RemainingUnmovableCharges}:{node.AddedPlayerTainted}:{node.AddedCrimsonMantleSelfDamage}:{node.RemainingArtifact}:{node.AddedDazedToDraw}:{node.ExhaustedSelectedCardsInSim}:{node.WitherCountdown}:{node.GeneratedWitherInHandCount}:{enemyHash}";
     }
 
     private static void AddIfBest(
@@ -2595,7 +2824,7 @@ public static class TurnPlanSolver
         // 7. Unplayed end-of-turn Status/Curse non-HP debuff penalties (Doubt / Shame / Debt)
         if (!node.AllDeadBeforeAttack)
         {
-            ComputeUnplayedHandPenalties(ctx, node.PlayedMask, out _, out _, out int debuffPen);
+            ComputeUnplayedHandPenalties(ctx, node.PlayedMask, node.InHandMask, out _, out _, out int debuffPen);
             bonus -= debuffPen;
         }
 

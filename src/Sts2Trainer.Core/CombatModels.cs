@@ -80,7 +80,8 @@ public sealed record PlayerDefensePowers(
     int Vulnerable = 0,
     int CrimsonMantleSelfDamage = 0,
     int Constrict = 0,
-    int ConstrictApplierIndex = -1);
+    int ConstrictApplierIndex = -1,
+    int DarkEmbrace = 0);
 
 public sealed record AttackHitGroup(int SingleDamage, int Repeats)
 {
@@ -351,12 +352,17 @@ public sealed record CombatSnapshot(
     int WuppyHp = 0,
     int WuppyMaxHp = 0,
     int AscensionLevel = 0,
-    bool IsFinalAct3Boss = true)
+    bool IsFinalAct3Boss = true,
+    bool ClairvoyantMode = false,
+    IReadOnlyList<CardSnapshot>? ClairvoyantDrawStream = null,
+    IReadOnlyList<int>? ClairvoyantRandomTargetIndices = null)
 {
     public IReadOnlyList<PotionSnapshot> SafePotions => Potions ?? Array.Empty<PotionSnapshot>();
     public IReadOnlyList<RelicSnapshot> SafeRelics => Relics ?? Array.Empty<RelicSnapshot>();
     public IReadOnlyList<PowerInfoSnapshot> SafePlayerPowers => AllPlayerPowers ?? Array.Empty<PowerInfoSnapshot>();
     public IReadOnlyList<OrbSnapshot> SafeOrbs => Orbs ?? Array.Empty<OrbSnapshot>();
+    public IReadOnlyList<CardSnapshot> SafeClairvoyantDrawStream => ClairvoyantDrawStream ?? Array.Empty<CardSnapshot>();
+    public IReadOnlyList<int> SafeClairvoyantRandomTargetIndices => ClairvoyantRandomTargetIndices ?? Array.Empty<int>();
 }
 
 public sealed record DefenseOutcome(

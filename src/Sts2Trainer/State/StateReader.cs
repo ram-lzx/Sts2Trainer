@@ -9,6 +9,7 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Powers;
 using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.Extensions;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Map;
@@ -64,7 +65,7 @@ public static class StateReader
         _ => CardCategory.Other
     };
 
-    public static CardSnapshot ToCardSnapshot(CardModel card, CombatState? combatState = null, Player? player = null, bool inHand = false, bool computeUpgradeDelta = false)
+    public static CardSnapshot ToCardSnapshot(CardModel card, CombatState? combatState = null, Player? player = null, bool inHand = false, bool computeUpgradeDelta = false, bool computeCombatStats = false)
     {
         int cost = 0;
         int baseCost = -1;
@@ -604,15 +605,18 @@ public static class StateReader
         int effectiveBlock = baseBlock;
         bool isPlayable = !dynamics.HasFlag(CardDynamics.Unplayable);
 
-        if (inHand && combatState != null && player != null)
+        if ((inHand || computeCombatStats) && combatState != null && player != null)
         {
-            try
+            if (inHand)
             {
-                isPlayable = card.CanPlay();
-            }
-            catch
-            {
-                isPlayable = !dynamics.HasFlag(CardDynamics.Unplayable);
+                try
+                {
+                    isPlayable = card.CanPlay();
+                }
+                catch
+                {
+                    isPlayable = !dynamics.HasFlag(CardDynamics.Unplayable);
+                }
             }
 
             if (baseDamage > 0)
@@ -1233,6 +1237,60 @@ public static class StateReader
         }
         catch { }
 
+        bool clairvoyantMode = Benchmark.BenchmarkConfig.IsEnabled
+            ? Benchmark.BenchmarkConfig.ClairvoyantMode
+            : Settings.ModSettingsStore.Instance.EnableClairvoyantLookahead;
+        IReadOnlyList<CardSnapshot>? clairvoyantDrawStream = null;
+        IReadOnlyList<int>? clairvoyantRandomTargets = null;
+        if (clairvoyantMode)
+        {
+            var streamModels = new List<CardModel>(12);
+            try
+            {
+                foreach (CardModel cm in pcs.DrawPile.Cards)
+                {
+                    if (streamModels.Count >= 12) break;
+                    streamModels.Add(cm);
+                }
+                if (streamModels.Count < 12 && pcs.DiscardPile.Cards.Count > 0 && player.RunState?.Rng?.Shuffle != null)
+                {
+                    var clonedShuffle = new MegaCrit.Sts2.Core.Random.Rng(player.RunState.Rng.Shuffle.ToSerializable());
+                    var discardCopy = pcs.DiscardPile.Cards.ToList();
+                    discardCopy.StableShuffle(clonedShuffle);
+                    foreach (CardModel cm in discardCopy)
+                    {
+                        if (streamModels.Count >= 12) break;
+                        streamModels.Add(cm);
+                    }
+                }
+                clairvoyantDrawStream = streamModels
+                    .Select(cm => ToCardSnapshot(cm, combatState, player, inHand: false, computeCombatStats: true))
+                    .ToList();
+            }
+            catch { }
+
+            try
+            {
+                var aliveOrigIndices = new List<int>();
+                for (int ei = 0; ei < combatState.Enemies.Count; ei++)
+                {
+                    if (combatState.Enemies[ei].IsAlive) aliveOrigIndices.Add(ei);
+                }
+                if (aliveOrigIndices.Count >= 1 && player.RunState?.Rng?.CombatTargets != null)
+                {
+                    var clonedTargets = new MegaCrit.Sts2.Core.Random.Rng(player.RunState.Rng.CombatTargets.ToSerializable());
+                    var predicted = new List<int>(16);
+                    for (int k = 0; k < 16; k++)
+                    {
+                        int pickPos = clonedTargets.NextInt(0, aliveOrigIndices.Count);
+                        predicted.Add(aliveOrigIndices[pickPos]);
+                    }
+                    clairvoyantRandomTargets = predicted;
+                }
+            }
+            catch { }
+        }
+
         return new CombatSnapshot(
             EncounterId: encounterId,
             ActIndex: actIndex,
@@ -1268,7 +1326,10 @@ public static class StateReader
             WuppyHp: wuppyHp,
             WuppyMaxHp: wuppyMaxHp,
             AscensionLevel: ascensionLevel,
-            IsFinalAct3Boss: isFinalAct3Boss);
+            IsFinalAct3Boss: isFinalAct3Boss,
+            ClairvoyantMode: clairvoyantMode,
+            ClairvoyantDrawStream: clairvoyantDrawStream,
+            ClairvoyantRandomTargetIndices: clairvoyantRandomTargets);
     }
 
     private static string SummarizeNonAttackIntent(AbstractIntent intent) => intent switch
@@ -1844,7 +1905,8 @@ public static class StateReader
             Vulnerable: SafePowerAmount<VulnerablePower>(c),
             CrimsonMantleSelfDamage: crimsonMantleSelfDmg,
             Constrict: constrict,
-            ConstrictApplierIndex: constrictApplierIndex);
+            ConstrictApplierIndex: constrictApplierIndex,
+            DarkEmbrace: SafePowerAmount<DarkEmbracePower>(c));
     }
 
     public static bool TryReadWuppyRelicHp(Player? player, out int currentHp, out int maxHp, out string title)

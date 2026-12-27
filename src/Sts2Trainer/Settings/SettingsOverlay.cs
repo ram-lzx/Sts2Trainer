@@ -153,6 +153,13 @@ public sealed class SettingsOverlay : IDisposable
             enabled => ModSettingsStore.Instance.Update(s => s.EnableOverworld = enabled),
             vbox);
 
+        CreateModuleToggle(
+            "【可选】辉眼模式（局内预读抽牌序与随机目标）",
+            "默认关闭（零作弊）；开启后无副作用克隆 RNG 预演本回合真抽牌链、黑暗之拥连锁与随机目标命中",
+            current.EnableClairvoyantLookahead,
+            enabled => ModSettingsStore.Instance.Update(s => s.EnableClairvoyantLookahead = enabled),
+            vbox);
+
         // Section 2: AI Coach Settings
         var aiPanel = new PanelContainer { MouseFilter = Control.MouseFilterEnum.Pass };
         aiPanel.AddThemeStyleboxOverride("panel", new StyleBoxFlat

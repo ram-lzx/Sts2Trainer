@@ -25,6 +25,7 @@ public static class BenchmarkConfig
     public static int AscensionLevel { get; } = ReadNonNegIntEnvOrDefault("STS2TRAINER_BENCH_ASCENSION", 0);
     public static ulong WorkerPlayerId { get; } = ReadUlongEnvOrDefault("STS2TRAINER_BENCH_WORKER_UID", 0UL);
     public static bool UnlockNeow { get; } = ReadEnvOrDefault("STS2TRAINER_BENCH_NO_NEOW", "0") != "1";
+    public static bool ClairvoyantMode { get; } = ReadEnvOrDefault("STS2TRAINER_BENCH_CLAIRVOYANT", "0") == "1";
     public static string? OutputPath { get; } = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_OUT")?.Trim();
     public static string? LogFile { get; } = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_LOG")?.Trim();
     public static int MaxTurnsPerCombat { get; } = ReadIntEnvOrDefault("STS2TRAINER_BENCH_MAX_TURNS", 60);

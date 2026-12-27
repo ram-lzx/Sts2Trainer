@@ -17,6 +17,9 @@ public sealed class TrainerSettingsData
     /// <summary>3. 局外模块（合并 3+4）：地图路线分析 + 事件决策建议</summary>
     public bool EnableOverworld { get; set; } = true;
 
+    /// <summary>4. 可选辉眼模式（默认关闭/零作弊）：无副作用克隆 RNG 预读抽牌序与随机目标</summary>
+    public bool EnableClairvoyantLookahead { get; set; } = false;
+
     // --- AI Coach settings (disabled by default for public Workshop users so offline play never errors) ---
     public bool EnableAiCoach { get; set; } = false;
 
@@ -39,6 +42,7 @@ public sealed class TrainerSettingsData
         EnableCombat = EnableCombat,
         EnableDraft = EnableDraft,
         EnableOverworld = EnableOverworld,
+        EnableClairvoyantLookahead = EnableClairvoyantLookahead,
         EnableAiCoach = EnableAiCoach,
         AutoQueryDraftAndEvent = AutoQueryDraftAndEvent,
         AutoQueryCombatTurnStart = AutoQueryCombatTurnStart,
@@ -87,6 +91,7 @@ public sealed class ModSettingsStore
     public bool EnableCombat => Current.EnableCombat;
     public bool EnableDraft => Current.EnableDraft;
     public bool EnableOverworld => Current.EnableOverworld;
+    public bool EnableClairvoyantLookahead => Current.EnableClairvoyantLookahead;
     public bool EnableAiCoach => Current.EnableAiCoach;
     public bool AutoQueryDraftAndEvent => Current.AutoQueryDraftAndEvent;
     public bool AutoQueryCombatTurnStart => Current.AutoQueryCombatTurnStart;

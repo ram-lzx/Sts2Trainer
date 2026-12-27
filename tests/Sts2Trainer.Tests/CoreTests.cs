@@ -3737,4 +3737,111 @@ public class CoreTests
             deadEnemyIndices: new HashSet<int> { 0 });
         Assert.Equal(0, deadDetail.Outcome.ExactHpLost);
     }
+
+    [Fact]
+    public void V55_Clairvoyant_ExactDrawLethal_AndZeroCheatDefaultUnaffected()
+    {
+        var shrug = new CardSnapshot(
+            "SHRUG_IT_OFF", "耸肩无视", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block | CardRoles.Draw, DrawAmount: 1, EffectiveBlock: 8);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var bludgeon = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 32);
+        var enemy = new EnemyCombatSnapshot(0, "CULTIST", "邪教徒", Hp: 25, MaxHp: 50, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(12, 1) });
+
+        var baseSnap = new CombatSnapshot(
+            "DRAW_LETHAL", 1, 10, 1, 1, 60, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: new[] { bludgeon },
+            Hand: new[] { shrug, strike },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: false,
+            ClairvoyantDrawStream: new[] { bludgeon });
+
+        // Zero-cheat default: must NOT peek into ClairvoyantDrawStream
+        var blindSol = TurnPlanSolver.Solve(baseSnap);
+        Assert.False(blindSol.RecommendedPlans[0].IsFullLethal);
+
+        // Clairvoyant mode: draws BLUDGEON via SHRUG_IT_OFF and plays it for exact full lethal
+        var clairSol = TurnPlanSolver.Solve(baseSnap with { ClairvoyantMode = true });
+        var top = clairSol.RecommendedPlans[0];
+        Assert.True(top.IsFullLethal);
+        Assert.Equal("SHRUG_IT_OFF", top.Steps[0].CardId);
+        Assert.Equal("BLUDGEON", top.Steps[1].CardId);
+    }
+
+    [Fact]
+    public void V55_Clairvoyant_DarkEmbraceExhaustChainDrawsAndPlaysKeyCard()
+    {
+        var trueGritPlus = new CardSnapshot(
+            "TRUE_GRIT", "坚韧+", CardCategory.Skill, 1, false, 0, true,
+            CardRoles.Block, EffectiveBlock: 9, ExhaustsSelectedHandCards: 1);
+        var defend = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+        var impervious = new CardSnapshot(
+            "IMPERVIOUS", "岿然不动", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, Dynamics: CardDynamics.Exhaust, EffectiveBlock: 30);
+        var enemy = new EnemyCombatSnapshot(0, "SLAVER", "奴隶主", Hp: 60, MaxHp: 60, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(30, 1) });
+
+        var snap = new CombatSnapshot(
+            "DE_CHAIN", 1, 12, 2, 2, 50, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(DarkEmbrace: 1),
+            new[] { enemy },
+            DrawPile: new[] { impervious },
+            Hand: new[] { trueGritPlus, defend },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            AllPlayerPowers: new[] { new PowerInfoSnapshot("DARK_EMBRACE_POWER", "黑暗之拥", 1, false) },
+            ClairvoyantMode: true,
+            ClairvoyantDrawStream: new[] { impervious });
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        Assert.Equal(0, top.ExpectedHpLost);
+        Assert.Equal("TRUE_GRIT", top.Steps[0].CardId);
+        Assert.Equal("IMPERVIOUS", top.Steps[1].CardId);
+    }
+
+    [Fact]
+    public void V55_Clairvoyant_RandomTargetExactLethalOnQueenWithMinion()
+    {
+        var queen = new EnemyCombatSnapshot(0, "QUEEN", "女王", Hp: 12, MaxHp: 419, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(20, 1) });
+        var minion = new EnemyCombatSnapshot(1, "TORCH_HEAD_AMALGAM", "火把头缝合怪", Hp: 90, MaxHp: 90, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) },
+            IsMinion: true,
+            AllPowers: new[] { new PowerInfoSnapshot("MINION_POWER", "随从", 1, false) });
+        var swordBoomerangPlus = new CardSnapshot(
+            "SWORD_BOOMERANG", "剑刃风暴+", CardCategory.Attack, 1, false, 0, true,
+            CardRoles.FrontloadDamage, BaseDamage: 3, Hits: 4, TargetRandomEnemy: true);
+
+        var snap = new CombatSnapshot(
+            "QUEEN_BOSS", 2, 49, 5, 5, 40, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(),
+            new[] { queen, minion },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { swordBoomerangPlus },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss",
+            ClairvoyantMode: false,
+            ClairvoyantRandomTargetIndices: new[] { 0, 0, 0, 0 });
+
+        // Standard mode must stay conservative and NOT assume all 4 hits land on Queen
+        var blindSol = TurnPlanSolver.Solve(snap);
+        Assert.False(blindSol.RecommendedPlans[0].IsFullLethal);
+
+        // Clairvoyant mode knows all 4 random hits land on Queen (idx 0) -> kills Queen, ignores Minion -> full lethal!
+        var clairSol = TurnPlanSolver.Solve(snap with { ClairvoyantMode = true });
+        var top = clairSol.RecommendedPlans[0];
+        Assert.True(top.IsFullLethal);
+        Assert.Equal(0, top.ExpectedHpLost);
+    }
 }
