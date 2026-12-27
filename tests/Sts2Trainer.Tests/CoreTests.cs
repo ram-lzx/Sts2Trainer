@@ -3453,19 +3453,23 @@ public class CoreTests
         int antler = RelicEvaluator.ScoreRelic("BLESSED_ANTLER", "赐福鹿角", "每回合开始获得1点能量。第一回合洗入3张眩晕。", deck, actIndex: 2, 70, 80, currentMaxEnergy: 3);
         int gauntlets = RelicEvaluator.ScoreRelic("SPIKED_GAUNTLETS", "尖刺护手", "每回合开始获得1点能量。能力牌费用+1。", deck, actIndex: 2, 70, 80, currentMaxEnergy: 3);
         int ring = RelicEvaluator.ScoreRelic("SIGNET_RING", "印章戒指", "获得888金币。", deck, actIndex: 2, 70, 80, currentMaxEnergy: 3);
+        int looming = RelicEvaluator.ScoreRelic("LOOMING_FRUIT", "逼近之果", "获得31最大生命。", deck, actIndex: 2, 70, 80, currentMaxEnergy: 3);
 
-        Assert.True(antler > ring, $"Expected BLESSED_ANTLER ({antler}) > SIGNET_RING ({ring})");
-        Assert.True(gauntlets > ring, $"Expected SPIKED_GAUNTLETS ({gauntlets}) > SIGNET_RING ({ring})");
+        // V54 recalibration from 212-run A10 holdout: downside energy relics are scored conservatively below LOOMING_FRUIT / SIGNET_RING
+        Assert.Equal(64, antler);
+        Assert.Equal(78, gauntlets);
+        Assert.True(looming > antler && looming > gauntlets, $"Expected LOOMING_FRUIT ({looming}) > BLESSED_ANTLER ({antler}) & SPIKED_GAUNTLETS ({gauntlets})");
+        Assert.True(ring > antler && ring > gauntlets, $"Expected SIGNET_RING ({ring}) > BLESSED_ANTLER ({antler}) & SPIKED_GAUNTLETS ({gauntlets})");
 
-        // Through EventAnalyzer (Ancient choice) — no double-counting SignetRing gold!
+        // Through EventAnalyzer (Ancient choice) — no double-counting SignetRing gold or relic downsides
         var opts = new[]
         {
             new EventOptionSnapshot(0, "赐福鹿角", "获得1点能量。第一回合洗入3张眩晕。", false, false, RelicId: "BLESSED_ANTLER", RelicTitle: "赐福鹿角"),
             new EventOptionSnapshot(1, "尖刺护手", "获得1点能量。能力牌费用+1。", false, false, RelicId: "SPIKED_GAUNTLETS", RelicTitle: "尖刺护手"),
-            new EventOptionSnapshot(2, "印章戒指", "获得888金币。", false, false, RelicId: "SIGNET_RING", RelicTitle: "印章戒指")
+            new EventOptionSnapshot(2, "逼近之果", "获得31最大生命。", false, false, RelicId: "LOOMING_FRUIT", RelicTitle: "逼近之果")
         };
         var ev = EventAnalyzer.Analyze("先古赐福", opts, 70, 80, 100, 18, actIndex: 2, deck, currentMaxEnergy: 3);
-        Assert.NotEqual(2, ev.RankedOptions[0].OptionIndex);
+        Assert.Equal(2, ev.RankedOptions[0].OptionIndex);
     }
 
     [Fact]
@@ -3601,5 +3605,136 @@ public class CoreTests
         Assert.NotNull(topPlan);
         Assert.Contains(topPlan!.Steps, s => s.CardId == "DEFEND_IRONCLAD");
         Assert.Equal(0, topPlan.ExpectedHpLost);
+    }
+
+    [Fact]
+    public void V54_AncientRelics_DownsideRelicsRecalibrated_AndEventAnalyzerNoDoubleCount()
+    {
+        var baseDeck = Enumerable.Repeat(new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6), 5)
+            .Concat(Enumerable.Repeat(new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5), 5))
+            .ToList();
+        var fnpDeck = baseDeck.Append(new CardSnapshot("FEEL_NO_PAIN", "无惧疼痛", CardCategory.Power, 1, false, 0, false, CardRoles.BuffScaling)).ToList();
+        var power2Deck = fnpDeck.Append(new CardSnapshot("INFLAME", "燃烧", CardCategory.Power, 1, false, 0, false, CardRoles.BuffScaling)).ToList();
+        var power3Deck = power2Deck.Append(new CardSnapshot("BARRICADE", "壁垒", CardCategory.Power, 3, false, 0, false, CardRoles.BuffScaling)).ToList();
+
+        Assert.Equal(64, RelicEvaluator.ScoreRelic("BLESSED_ANTLER", "赐福鹿角", "每回合开始获得1点能量。第一回合洗入3张眩晕。", baseDeck, 1, 70, 80));
+        Assert.Equal(76, RelicEvaluator.ScoreRelic("BLESSED_ANTLER", "赐福鹿角", "每回合开始获得1点能量。第一回合洗入3张眩晕。", fnpDeck, 1, 70, 80));
+
+        Assert.Equal(78, RelicEvaluator.ScoreRelic("SPIKED_GAUNTLETS", "尖刺护手", "能力牌费用+1", baseDeck, 1, 70, 80));
+        Assert.Equal(72, RelicEvaluator.ScoreRelic("SPIKED_GAUNTLETS", "尖刺护手", "能力牌费用+1", fnpDeck, 1, 70, 80));
+        Assert.Equal(64, RelicEvaluator.ScoreRelic("SPIKED_GAUNTLETS", "尖刺护手", "能力牌费用+1", power2Deck, 1, 70, 80));
+        Assert.Equal(52, RelicEvaluator.ScoreRelic("SPIKED_GAUNTLETS", "尖刺护手", "能力牌费用+1", power3Deck, 1, 70, 80));
+
+        Assert.Equal(68, RelicEvaluator.ScoreRelic("PUMPKIN_CANDLE", "南瓜蜡烛", "前5场战斗+1能量", baseDeck, 1, 70, 80));
+        Assert.Equal(72, RelicEvaluator.ScoreRelic("PAELS_TOOTH", "佩尔之牙", "移除5张可升级牌，每场战斗后升级1张返回", baseDeck, 1, 70, 80));
+
+        int claws = RelicEvaluator.ScoreRelic("CLAWS", "利爪", "变化最多6张牌为爪击", baseDeck, 1, 70, 80);
+        int looming = RelicEvaluator.ScoreRelic("LOOMING_FRUIT", "逼近之果", "最大生命+31", baseDeck, 1, 70, 80);
+        int cookie = RelicEvaluator.ScoreRelic("YUMMY_COOKIE", "美味曲奇", "升级4张牌", baseDeck, 1, 70, 80);
+        int hug = RelicEvaluator.ScoreRelic("BIIIG_HUG", "大大拥抱", "移除4张牌", baseDeck, 1, 70, 80);
+        int paelsBlood = RelicEvaluator.ScoreRelic("PAELS_BLOOD", "佩尔之血", "每回合多抽1张牌", baseDeck, 1, 70, 80);
+        int paelsClaw = RelicEvaluator.ScoreRelic("PAELS_CLAW", "佩尔之爪", "附魔黏糊", baseDeck, 1, 70, 80);
+
+        Assert.True(claws > 78);
+        Assert.True(looming > 64);
+        Assert.True(cookie > 68 && hug > 68);
+        Assert.True(paelsBlood > 72 && paelsClaw > 72);
+
+        // EventAnalyzer must NOT double-count Pael's Tooth remove/upgrade text into 99
+        var paelOpts = new[]
+        {
+            new EventOptionSnapshot(0, "佩尔之牙", "移除5张可升级牌，每场战斗后升级1张返回", false, false, RelicId: "PAELS_TOOTH", RelicTitle: "佩尔之牙"),
+            new EventOptionSnapshot(1, "佩尔之血", "每回合多抽1张牌", false, false, RelicId: "PAELS_BLOOD", RelicTitle: "佩尔之血")
+        };
+        var paelEv = EventAnalyzer.Analyze("佩尔", paelOpts, 70, 80, 100, 18, actIndex: 1, baseDeck);
+        Assert.Equal(1, paelEv.RankedOptions[0].OptionIndex);
+        Assert.True(paelEv.RankedOptions.First(o => o.OptionIndex == 0).Score < 80,
+            $"PAELS_TOOTH should not double-count remove/upgrade text, got {paelEv.RankedOptions.First(o => o.OptionIndex == 0).Score}");
+
+        // RestSiteAnalyzer prioritizes KINDLE over SMITH when candle is extinguished before Boss
+        var restOpts = new[]
+        {
+            new RestSiteOptionSnapshot("HEAL", "休息", "回复生命", true),
+            new RestSiteOptionSnapshot("SMITH", "锻造", "升级卡牌", true),
+            new RestSiteOptionSnapshot("KINDLE", "重燃", "重燃南瓜蜡烛+5场", true)
+        };
+        var upgradables = new[]
+        {
+            new CardSnapshot("UPPERCUT", "上勾拳", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage | CardRoles.Vulnerable | CardRoles.Weak, BaseDamage: 13)
+        };
+        var restSummary = RestSiteAnalyzer.Analyze(restOpts, upgradables, 75, 80, actIndex: 2, bossSoon: true, pumpkinCandleCharges: 0);
+        Assert.Equal("KINDLE", restSummary.RankedOptions[0].OptionId);
+    }
+
+    [Fact]
+    public void V54_FiendFire_AvoidsBurningCoreHandInLongBossFight_AllowsLethalAndJunkHand()
+    {
+        var fiendFire = new CardSnapshot("FIEND_FIRE", "恶魔之焰", CardCategory.Attack, 2, false, 0, false,
+            CardRoles.FrontloadDamage, Dynamics: CardDynamics.Exhaust, RequiresEnemyTarget: true,
+            BaseDamage: 7, Hits: 3, HitsEqualRemainingHand: true, ExhaustsAllOtherHandCards: true);
+        var inflame = new CardSnapshot("INFLAME", "燃烧", CardCategory.Power, 1, false, 0, false,
+            CardRoles.BuffScaling, GainsStrength: 2);
+        var barricade = new CardSnapshot("BARRICADE", "壁垒", CardCategory.Power, 3, false, 0, false,
+            CardRoles.BuffScaling);
+        var shrug = new CardSnapshot("SHRUG_IT_OFF", "耸肩无视", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block | CardRoles.Draw, EffectiveBlock: 8, DrawAmount: 1);
+        var uppercut = new CardSnapshot("UPPERCUT", "上勾拳", CardCategory.Attack, 2, false, 0, false,
+            CardRoles.FrontloadDamage | CardRoles.Weak | CardRoles.Vulnerable, RequiresEnemyTarget: true,
+            BaseDamage: 13, AppliesWeak: 1, AppliesVulnerable: 1);
+        var dazed = new CardSnapshot("DAZED", "眩晕", CardCategory.Status, -1, false, 0, false,
+            Dynamics: CardDynamics.Ethereal | CardDynamics.Unplayable);
+        var burn = new CardSnapshot("BURN", "灼伤", CardCategory.Status, -1, false, 0, false,
+            Dynamics: CardDynamics.Unplayable, EndOfTurnSelfDamage: 2);
+        var strike = new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var spareDraw = new[] { strike, strike };
+
+        var testSubject = new EnemyCombatSnapshot(0, "TEST_SUBJECT_BOSS", "实验体", Hp: 212, MaxHp: 212, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(12, 1) },
+            AllPowers: new[] { new PowerInfoSnapshot("ADAPTABLE", "适应", 1, false) });
+
+        // Case A: Long multi-phase Boss T1 with core Powers & cards -> must NOT blindly Fiend Fire
+        var caseASnap = new CombatSnapshot("TEST_SUBJECT_BOSS", 2, 48, 1, 1, 80, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { testSubject }, spareDraw,
+            new[] { fiendFire, inflame, barricade, shrug, uppercut },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(), RoomTypeTag: "Boss");
+        var caseASol = TurnPlanSolver.Solve(caseASnap);
+        Assert.DoesNotContain(caseASol.RecommendedPlans[0].Steps, s => s.CardId == "FIEND_FIRE");
+
+        // Case B: Junk hand on Boss T1 -> Fiend Fire clears junk and deals strong burst
+        var caseBSnap = new CombatSnapshot("TEST_SUBJECT_BOSS", 2, 48, 1, 1, 80, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { testSubject }, spareDraw,
+            new[] { fiendFire, dazed, dazed, burn, strike },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(), RoomTypeTag: "Boss");
+        var caseBSol = TurnPlanSolver.Solve(caseBSnap);
+        Assert.Contains(caseBSol.RecommendedPlans[0].Steps, s => s.CardId == "FIEND_FIRE");
+
+        // Case C: Full lethal on low-HP Boss -> Fiend Fire executes lethal even with core Powers in hand
+        var lowBoss = testSubject with { Hp = 20, MaxHp = 212, AllPowers = Array.Empty<PowerInfoSnapshot>() };
+        var caseCSnap = caseASnap with { Enemies = new[] { lowBoss }, Hand = new[] { fiendFire, inflame, barricade, uppercut } };
+        var caseCSol = TurnPlanSolver.Solve(caseCSnap);
+        Assert.True(caseCSol.RecommendedPlans[0].IsFullLethal);
+        Assert.Contains(caseCSol.RecommendedPlans[0].Steps, s => s.CardId == "FIEND_FIRE");
+    }
+
+    [Fact]
+    public void V54_ConstrictPower_DealsUnpoweredEndOfTurnDamage_ClearedOnApplierDeath()
+    {
+        var strangler = new EnemyCombatSnapshot(0, "SLITHERING_STRANGLER", "滑行绞杀者", Hp: 80, MaxHp: 80, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>());
+        var powers = new PlayerDefensePowers(HasTheGambit: true, Constrict: 10, ConstrictApplierIndex: 0);
+
+        // Applier alive: 10 unpowered constrict vs 4 block -> 6 HP lost, Osty does NOT absorb, TheGambit NOT triggered
+        var aliveDetail = CombatDamageCalculator.SimulateEndOfTurnDefenseDetailed(
+            currentBlock: 4, powers, new[] { strangler }, ostyHp: 30);
+        Assert.Equal(6, aliveDetail.Outcome.ExactHpLost);
+        Assert.Equal(0, aliveDetail.Outcome.OstyHpAbsorbed);
+        Assert.Equal(0, aliveDetail.UnblockedAttackDamage);
+
+        // Applier killed this turn: Constrict removed immediately -> 0 HP lost
+        var deadDetail = CombatDamageCalculator.SimulateEndOfTurnDefenseDetailed(
+            currentBlock: 0, powers, new[] { strangler },
+            deadEnemyIndices: new HashSet<int> { 0 });
+        Assert.Equal(0, deadDetail.Outcome.ExactHpLost);
     }
 }

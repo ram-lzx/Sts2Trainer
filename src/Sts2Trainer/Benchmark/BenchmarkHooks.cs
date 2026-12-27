@@ -117,6 +117,14 @@ public static class BenchmarkHooks
         BenchmarkConfig.AutoSlayLaunched = true;
         BenchmarkConfig.ResetRunStats();
         ApplyInstantSpeed();
+        try
+        {
+            string savePath = SaveManager.Instance.IsProfileInitialized
+                ? SaveManager.Instance.GetProfileScopedPath("saves")
+                : UserDataPathProvider.GetAccountScopedBasePath(null);
+            Log.Info($"[Sts2Trainer.Bench] WorkerPlayerId={BenchmarkConfig.WorkerPlayerId}, LocalPlayerId={PlatformUtil.GetLocalPlayerId(PlatformUtil.PrimaryPlatform)}, SavePath={savePath}");
+        }
+        catch { }
         return true;
     }
 
@@ -726,6 +734,9 @@ public static class BenchmarkHooks
             bossSoon = rs.CurrentMapPoint != null && rs.CurrentMapPoint.coord.row >= 12;
             MapLookaheadSnapshot? mapLookahead = StateReader.ReadMapLookahead(rs);
             bool hasWuppy = StateReader.TryReadWuppyRelicHp(player, out int wuppyHp, out int wuppyMaxHp, out string wuppyTitle);
+            int pumpkinCandleCharges = player.Relics
+                .OfType<MegaCrit.Sts2.Core.Models.Relics.PumpkinCandle>()
+                .FirstOrDefault()?.KindleCount ?? -1;
 
             RestSiteAnalysisSummary summary = RestSiteAnalyzer.Analyze(
                 options: optSnaps,
@@ -738,7 +749,8 @@ public static class BenchmarkHooks
                 petMaxHp: hasWuppy ? wuppyMaxHp : 0,
                 petName: wuppyTitle,
                 mapLookahead: mapLookahead,
-                ascensionLevel: rs.AscensionLevel);
+                ascensionLevel: rs.AscensionLevel,
+                pumpkinCandleCharges: pumpkinCandleCharges);
 
             restOptionsAudit = summary.RankedOptions
                 .Select(o => (object)new { id = o.OptionId, score = o.Score })

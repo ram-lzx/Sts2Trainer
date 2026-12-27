@@ -142,6 +142,25 @@ public static class CombatDamageCalculator
                 out _);
         }
 
+        // 1.2 ConstrictPower triggers at player turn end (ValueProp.Unpowered: blockable, Buffer, Intangible; no Osty, no TheGambit).
+        // Removed immediately when Applier dies (AfterDeath).
+        int constrict = Math.Max(0, playerPowers.Constrict);
+        if (constrict > 0)
+        {
+            bool anyEnemyAlive = enemies.Any(e => e.Hp > 0 && (deadEnemyIndices == null || !deadEnemyIndices.Contains(e.Index)));
+            bool applierDead = playerPowers.ConstrictApplierIndex >= 0 &&
+                ((deadEnemyIndices != null && deadEnemyIndices.Contains(playerPowers.ConstrictApplierIndex)) ||
+                 enemies.Any(e => e.Index == playerPowers.ConstrictApplierIndex && e.Hp <= 0));
+            if (anyEnemyAlive && !applierDead)
+            {
+                ApplySingleHitToPlayer(
+                    constrict, intangible, isPoweredAttack: false,
+                    ref remainingBlock, ref remainingOstyHp, ref ostyAbsorbed,
+                    ref remainingBuffer, ref hpLost, ref buffersUsed,
+                    out _);
+            }
+        }
+
         // 1.5 End-of-turn Status/Curse cards still in hand:
         // - Blockable damage (Toxic 5, Burn 2/4, Infection 3, Wither 3, Decay 2) hits Block -> Buffer -> HP (unpowered, no Osty)
         // - Unblockable HP loss (Beckon 6, Bad Luck 13, Regret N) bypasses Block directly to HP!

@@ -2263,6 +2263,50 @@ public static class TurnPlanSolver
             }
         }
 
+        // Long / multi-phase fight guard: avoid Fiend Fire / Stoke permanently burning core Powers & non-basic cards
+        // on non-lethal turns against high-HP or multi-phase enemies (exempts lethal clears, short fights, and junk hands).
+        if (card.ExhaustsAllOtherHandCards && !child.AllTrulyDead)
+        {
+            bool hasNonMinionAlive = child.Enemies.Any(e =>
+                !e.IsDeadBeforeAttack &&
+                !e.Source.SafePowers.Any(p => p.Id.Contains("MINION", StringComparison.OrdinalIgnoreCase)));
+            int remainingNonMinionHp = child.Enemies
+                .Where(e => !e.IsDeadBeforeAttack &&
+                            (!hasNonMinionAlive || !e.Source.SafePowers.Any(p => p.Id.Contains("MINION", StringComparison.OrdinalIgnoreCase))))
+                .Sum(e => Math.Max(0, e.Hp) + Math.Max(0, e.Block));
+            bool hasMultiPhaseAlive = child.Enemies.Any(e =>
+                !e.IsDeadBeforeAttack && e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable));
+
+            if (remainingNonMinionHp >= 140 || hasMultiPhaseAlive)
+            {
+                double earlyBossMult = (ctx.Snapshot.RoomTypeTag == "Boss" && ctx.Snapshot.RoundNumber <= 2) ? 1.4 : 1.0;
+                double burnPenalty = 0.0;
+
+                static double ScoreBurnedCardPenalty(CardSnapshot burned, double mult)
+                {
+                    if (burned.Category is CardCategory.Status or CardCategory.Curse) return 0.0;
+                    if (burned.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
+                        burned.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) return 0.0;
+                    if (burned.Category == CardCategory.Power) return 15.0 * mult;
+                    if (burned.Category is CardCategory.Attack or CardCategory.Skill) return 6.0 * mult;
+                    return 0.0;
+                }
+
+                foreach (CardSnapshot uc in ctx.UnplayableHand)
+                {
+                    burnPenalty += ScoreBurnedCardPenalty(uc, earlyBossMult);
+                }
+
+                for (int j = 0; j < playableHand.Count; j++)
+                {
+                    if (j == handIdx || (parent.PlayedMask & (1UL << j)) != 0) continue;
+                    burnPenalty += ScoreBurnedCardPenalty(playableHand[j], earlyBossMult);
+                }
+
+                child.TacticalBonus -= burnPenalty;
+            }
+        }
+
         int origEnemyIndex = targetEnemyIndex >= 0 ? targetEnemyIndex : -1;
         child.Steps.Add(new PlannedCardAction(card.Title, targetName, card.Id, origEnemyIndex, card.IsUpgraded));
         return child;

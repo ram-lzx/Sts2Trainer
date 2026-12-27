@@ -42,7 +42,8 @@ public static class RestSiteAnalyzer
         int petMaxHp = 0,
         string petName = "瓦皮",
         MapLookaheadSnapshot? mapLookahead = null,
-        int ascensionLevel = 0)
+        int ascensionLevel = 0,
+        int pumpkinCandleCharges = -1)
     {
         double ascFactor = Math.Clamp(ascensionLevel / 10.0, 0.0, 1.0);
         int actNumber = Math.Max(1, actIndex + 1);
@@ -168,6 +169,37 @@ public static class RestSiteAnalyzer
             {
                 score = hpRatio >= 0.55 ? 80.0 : 50.0;
                 reason = "复制附魔/核心卡可产生质变";
+            }
+            else if (id.Contains("KINDLE") || full.Contains("点燃") || full.Contains("重燃"))
+            {
+                double safeHp = actNumber >= 3 ? 0.68 + 0.08 * ascFactor : 0.55 + 0.07 * ascFactor;
+                if (hpRatio < safeHp)
+                {
+                    score = 48.0;
+                    reason = $"血线偏低({hpRatio * 100:F0}%)，优先回血后再考虑续燃南瓜蜡烛";
+                }
+                else if (pumpkinCandleCharges == 0 && (bossSoon || actNumber >= 2))
+                {
+                    score = 84.0;
+                    reason = "南瓜蜡烛已熄灭，续燃恢复 +1 能量收益高于常规升级";
+                }
+                else if (pumpkinCandleCharges == 1 && bossSoon && actNumber >= 2)
+                {
+                    score = 83.0;
+                    reason = "南瓜蜡烛仅剩 1 场且临近 Boss，提前续燃确保 Boss 全程 +1 能量";
+                }
+                else if (pumpkinCandleCharges >= 3)
+                {
+                    score = 45.0;
+                    reason = $"南瓜蜡烛剩余 {pumpkinCandleCharges} 场，无需过早浪费火堆";
+                }
+                else
+                {
+                    score = (bossSoon && actNumber >= 2) ? 74.0 : 62.0;
+                    reason = pumpkinCandleCharges >= 0
+                        ? $"南瓜蜡烛剩余 {pumpkinCandleCharges} 场，按后续精英/Boss 节奏权衡续燃"
+                        : "续燃南瓜蜡烛延长 5 场 +1 能量";
+                }
             }
             else
             {

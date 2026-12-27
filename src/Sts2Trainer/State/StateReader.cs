@@ -1792,6 +1792,28 @@ public static class StateReader
             if (c.HasPower<CrimsonMantlePower>()) crimsonMantleSelfDmg = 1;
         }
 
+        int constrict = 0;
+        int constrictApplierIndex = -1;
+        try
+        {
+            if (c.GetPower<ConstrictPower>() is ConstrictPower cp && cp.Amount > 0)
+            {
+                constrict = cp.Amount;
+                if (cp.Applier != null)
+                {
+                    for (int ei = 0; ei < combatState.Enemies.Count; ei++)
+                    {
+                        if (combatState.Enemies[ei] == cp.Applier)
+                        {
+                            constrictApplierIndex = ei;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
         return new PlayerDefensePowers(
             Plating: SafePowerAmount<PlatingPower>(c),
             FrostOrbBlock: frostBlock,
@@ -1820,7 +1842,9 @@ public static class StateReader
             Artifact: SafePowerAmount<ArtifactPower>(c),
             HasTheGambit: c.HasPower<TheGambitPower>(),
             Vulnerable: SafePowerAmount<VulnerablePower>(c),
-            CrimsonMantleSelfDamage: crimsonMantleSelfDmg);
+            CrimsonMantleSelfDamage: crimsonMantleSelfDmg,
+            Constrict: constrict,
+            ConstrictApplierIndex: constrictApplierIndex);
     }
 
     public static bool TryReadWuppyRelicHp(Player? player, out int currentHp, out int maxHp, out string title)

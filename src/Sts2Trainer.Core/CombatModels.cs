@@ -78,7 +78,9 @@ public sealed record PlayerDefensePowers(
     int Artifact = 0,
     bool HasTheGambit = false,
     int Vulnerable = 0,
-    int CrimsonMantleSelfDamage = 0);
+    int CrimsonMantleSelfDamage = 0,
+    int Constrict = 0,
+    int ConstrictApplierIndex = -1);
 
 public sealed record AttackHitGroup(int SingleDamage, int Repeats)
 {

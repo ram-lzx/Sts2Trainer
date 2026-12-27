@@ -228,50 +228,53 @@ public static partial class EventAnalyzer
                 }
             }
 
-            // 1. Positive rewards
-            if (full.Contains("移除") || lower.Contains("remove a card") || lower.Contains("remove "))
+            // 1. Positive rewards (skip when explicit relic was already scored by RelicEvaluator to prevent double-counting, e.g. Pael's Tooth!)
+            if (!evaluatedExplicitRelic)
             {
-                double b = deckSize >= 15 ? 19.0 : 14.0;
-                score += b;
-                positives.Add((b, "删牌精简牌库(高保值)"));
-            }
+                if (full.Contains("移除") || lower.Contains("remove a card") || lower.Contains("remove "))
+                {
+                    double b = deckSize >= 15 ? 19.0 : 14.0;
+                    score += b;
+                    positives.Add((b, "删牌精简牌库(高保值)"));
+                }
 
-            if (full.Contains("升级") || lower.Contains("upgrade"))
-            {
-                double b = full.Contains("所有") || lower.Contains("all ") ? 24.0 : (actIndex == 0 ? 16.0 : 13.0);
-                score += b;
-                positives.Add((b, "升级卡牌稳定提战力"));
-            }
+                if (full.Contains("升级") || lower.Contains("upgrade"))
+                {
+                    double b = full.Contains("所有") || lower.Contains("all ") ? 24.0 : (actIndex == 0 ? 16.0 : 13.0);
+                    score += b;
+                    positives.Add((b, "升级卡牌稳定提战力"));
+                }
 
-            if (!evaluatedExplicitRelic && (full.Contains("遗物") || lower.Contains("relic")))
-            {
-                double b = full.Contains("稀有") || lower.Contains("rare") ? 22.0 : 18.0;
-                score += b;
-                positives.Add((b, "获取遗物长期收益高"));
-            }
+                if (full.Contains("遗物") || lower.Contains("relic"))
+                {
+                    double b = full.Contains("稀有") || lower.Contains("rare") ? 22.0 : 18.0;
+                    score += b;
+                    positives.Add((b, "获取遗物长期收益高"));
+                }
 
-            if (full.Contains("附魔") || lower.Contains("enchant"))
-            {
-                score += 15.0;
-                positives.Add((15.0, "卡牌附魔提升单卡上限"));
-            }
+                if (full.Contains("附魔") || lower.Contains("enchant"))
+                {
+                    score += 15.0;
+                    positives.Add((15.0, "卡牌附魔提升单卡上限"));
+                }
 
-            if (full.Contains("变化") || full.Contains("转化") || lower.Contains("transform"))
-            {
-                score += 11.0;
-                positives.Add((11.0, "转化基础牌有高上限"));
-            }
+                if (full.Contains("变化") || full.Contains("转化") || lower.Contains("transform"))
+                {
+                    score += 11.0;
+                    positives.Add((11.0, "转化基础牌有高上限"));
+                }
 
-            if (full.Contains("复制") || lower.Contains("duplicate"))
-            {
-                score += 13.0;
-                positives.Add((13.0, "复制核心卡放大体系"));
-            }
+                if (full.Contains("复制") || lower.Contains("duplicate"))
+                {
+                    score += 13.0;
+                    positives.Add((13.0, "复制核心卡放大体系"));
+                }
 
-            if (full.Contains("最大生命") && (full.Contains("获得") || full.Contains("提高") || lower.Contains("gain") || lower.Contains("max hp")))
-            {
-                score += 10.0;
-                positives.Add((10.0, "提高最大生命上限"));
+                if (full.Contains("最大生命") && (full.Contains("获得") || full.Contains("提高") || lower.Contains("gain") || lower.Contains("max hp")))
+                {
+                    score += 10.0;
+                    positives.Add((10.0, "提高最大生命上限"));
+                }
             }
 
             Match healMatch = HealRegex().Match(full);

@@ -120,24 +120,74 @@ public static class RelicEvaluator
             return exhaustCards >= 2 ? 74 : 68;
         }
 
-        // Permanent/semi-permanent Ancient Energy relics with manageable downsides
+        // Ancient relics recalibrated against 212-run A10 blind holdout + sts2.dll mechanics
         if (id.Contains("BLESSED_ANTLER") || title.Contains("赐福鹿角"))
         {
-            // +1 MaxEnergy per turn; shuffles 3 Dazed on Turn 1 only
-            return currentMaxEnergy <= 3 ? 94 : 86;
+            // +1 MaxEnergy per turn; BeforeHandDraw shuffles 3 Dazed into DrawPile on Turn 1.
+            bool hasDazedEngine = deck.Any(c =>
+            {
+                string cid = c.Id.ToUpperInvariant();
+                return cid is "FEEL_NO_PAIN" or "DARK_EMBRACE" or "EVOLVE" or "MEDKIT";
+            });
+            return hasDazedEngine ? 76 : 64;
         }
 
         if (id.Contains("SPIKED_GAUNTLETS") || title.Contains("尖刺护手"))
         {
-            // +1 MaxEnergy per turn; Power cards cost +1
+            // +1 MaxEnergy per turn; all Power cards cost +1 energy.
             int powerCount = deck.Count(c => c.Category == CardCategory.Power);
-            return currentMaxEnergy <= 3 ? (powerCount >= 5 ? 86 : 92) : 84;
+            return powerCount == 0 ? 78
+                : powerCount == 1 ? 72
+                : powerCount == 2 ? 64
+                : 52;
         }
 
         if (id.Contains("PUMPKIN_CANDLE") || title.Contains("南瓜蜡烛"))
         {
-            // +1 MaxEnergy for 5 combats (rekindleable at rest sites)
-            return currentMaxEnergy <= 3 ? 91 : 84;
+            // +1 MaxEnergy for 5 combats only (extinguishes unless rekindled at campfires, costing Smith/Rest).
+            return 68;
+        }
+
+        if (id.Contains("PAELS_TOOTH") || title.Contains("佩尔之牙"))
+        {
+            // Removes 5 upgradable cards for 1..5 combats before returning them upgraded.
+            return 72;
+        }
+
+        if (id.Contains("PAELS_BLOOD") || title.Contains("佩尔之血"))
+        {
+            // Permanent +1 card draw every turn.
+            return 90;
+        }
+
+        if (id.Contains("PAELS_CLAW") || title.Contains("佩尔之爪"))
+        {
+            // Goopy enchantment across eligible deck cards.
+            return 82;
+        }
+
+        if (id.Contains("CLAWS") || title.Contains("利爪"))
+        {
+            // Transforms up to 6 chosen cards into Maul.
+            return basicCards >= 3 ? 88 : 80;
+        }
+
+        if (id.Contains("LOOMING_FRUIT") || title.Contains("逼近之果"))
+        {
+            // Permanent +31 MaxHP.
+            return playerMaxHp <= 85 ? 90 : 87;
+        }
+
+        if (id.Contains("YUMMY_COOKIE") || title.Contains("美味曲奇"))
+        {
+            // Immediately upgrades 4 chosen cards.
+            return 87;
+        }
+
+        if (id.Contains("BIIIG_HUG") || title.Contains("大大拥抱"))
+        {
+            // Immediately removes 4 chosen cards (adds 1 Soot per shuffle).
+            return (basicCards + curses) >= 3 ? 84 : 76;
         }
 
         if (id.Contains("SIGNET_RING") || title.Contains("印章戒指"))

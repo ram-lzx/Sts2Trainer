@@ -105,6 +105,9 @@ public static class RestSiteHooks
         bool bossSoon = rs.CurrentMapPoint != null && rs.CurrentMapPoint.coord.row >= 12;
         MapLookaheadSnapshot? mapLookahead = StateReader.ReadMapLookahead(rs);
         bool hasWuppy = StateReader.TryReadWuppyRelicHp(player, out int wuppyHp, out int wuppyMaxHp, out string wuppyTitle);
+        int pumpkinCandleCharges = player.Relics
+            .OfType<MegaCrit.Sts2.Core.Models.Relics.PumpkinCandle>()
+            .FirstOrDefault()?.KindleCount ?? -1;
 
         RestSiteAnalysisSummary summary = RestSiteAnalyzer.Analyze(
             options: options,
@@ -117,7 +120,8 @@ public static class RestSiteHooks
             petMaxHp: hasWuppy ? wuppyMaxHp : 0,
             petName: wuppyTitle,
             mapLookahead: mapLookahead,
-            ascensionLevel: rs.AscensionLevel);
+            ascensionLevel: rs.AscensionLevel,
+            pumpkinCandleCharges: pumpkinCandleCharges);
 
         if (_overlay == null || !_overlay.IsValid)
         {

@@ -8,10 +8,11 @@ with STS2TRAINER_BENCH_* environment variables so Sts2Trainer's BenchmarkHooks t
 Mega Crit's AutoSlayer, strip all cheat buffs, and play every combat/draft/map/event/rest/shop
 decision strictly with Sts2Trainer.Core's local C# algorithms (NO external LLM calls).
 
-Multi-Worker Parallel Isolation (--workers 5):
-- Each concurrent worker slot (1..N) receives a unique STS2TRAINER_BENCH_WORKER_UID (9001..9000+N).
-- BenchmarkHooks patches PlatformUtil.GetLocalPlayerId() to redirect each worker's saves/prefs/progress
+Multi-Worker Parallel Isolation (--workers N):
+- Each concurrent worker slot (1..N) receives a unique --clientId={worker_uid} (9001..9000+N),
+  which NullPlatformUtilStrategy parses before SaveManager binds _saveStore, redirecting saves/prefs/progress
   into its own isolated %APPDATA%\\SlayTheSpire2\\default\\900{i}\\ directory, with per-seed output files.
+- Stale current_run.save and *.tmp files in that worker's save directories are removed before each launch.
 - Steam Cloud saves (%APPDATA%\\SlayTheSpire2\\steam) are NEVER touched, and %APPDATA%\\SlayTheSpire2\\default
   is backed up and restored unconditionally in finally{}.
 """
@@ -105,6 +106,28 @@ def prepare_benchmark_worker_profiles(appdata_sts2: Path, workers: int) -> list[
     return worker_uids
 
 
+def clean_worker_run_saves(appdata_sts2: Path | None, worker_uid: int) -> None:
+    if appdata_sts2 is None:
+        return
+    worker_root = appdata_sts2 / "default" / str(worker_uid)
+    for rel in ("modded/profile1/saves", "profile1/saves"):
+        saves_dir = worker_root / rel
+        if not saves_dir.exists():
+            continue
+        for name in ("current_run.save", "current_run.save.backup", "current_run_mp.save"):
+            target = saves_dir / name
+            if target.exists():
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+        for tmp in saves_dir.glob("*.tmp"):
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def run_single_seed(
     idx: int,
     game_exe: Path,
@@ -117,7 +140,9 @@ def run_single_seed(
     timeout_sec: int,
     time_scale: float,
     max_turns: int,
+    appdata_sts2: Path | None = None,
 ) -> dict:
+    clean_worker_run_saves(appdata_sts2, worker_uid)
     run_log = log_dir / f"seed_{seed}_{character}_A{ascension}.log"
     stdout_log = log_dir / f"seed_{seed}_{character}_A{ascension}_stdout.log"
     audit_jsonl = log_dir / f"seed_{seed}_{character}_A{ascension}_audit.jsonl"
@@ -143,6 +168,7 @@ def run_single_seed(
         str(game_exe),
         "--headless",
         "--force-steam=off",
+        f"--clientId={worker_uid}",
         "--autoslay",
         f"--seed={seed}",
         f"--log-file={run_log}",
@@ -331,6 +357,7 @@ def main() -> int:
                 timeout_sec=args.timeout,
                 time_scale=args.timescale,
                 max_turns=args.max_turns,
+                appdata_sts2=appdata_sts2 if appdata_sts2.exists() else None,
             )
             if (
                 rec.get("outcome") == "crash_or_no_result"
@@ -352,6 +379,7 @@ def main() -> int:
                     timeout_sec=args.timeout,
                     time_scale=args.timescale,
                     max_turns=args.max_turns,
+                    appdata_sts2=appdata_sts2 if appdata_sts2.exists() else None,
                 )
             with print_lock:
                 completed_count += 1
