@@ -108,6 +108,8 @@ public static class RestSiteHooks
         int pumpkinCandleCharges = player.Relics
             .OfType<MegaCrit.Sts2.Core.Models.Relics.PumpkinCandle>()
             .FirstOrDefault()?.KindleCount ?? -1;
+        bool hasUpgradedApotheosis = player.Deck.Cards.Any(c =>
+            c.Id.Entry.Equals("APOTHEOSIS", StringComparison.OrdinalIgnoreCase) && c.IsUpgraded);
 
         RestSiteAnalysisSummary summary = RestSiteAnalyzer.Analyze(
             options: options,
@@ -121,7 +123,8 @@ public static class RestSiteHooks
             petName: wuppyTitle,
             mapLookahead: mapLookahead,
             ascensionLevel: rs.AscensionLevel,
-            pumpkinCandleCharges: pumpkinCandleCharges);
+            pumpkinCandleCharges: pumpkinCandleCharges,
+            hasUpgradedApotheosis: hasUpgradedApotheosis);
 
         if (_overlay == null || !_overlay.IsValid)
         {
@@ -131,6 +134,7 @@ public static class RestSiteHooks
 
         _overlay.UpdateAnalysis(summary);
         _overlay.SetAiAdvice(null);
+        ApplyRestSiteHighlight(room, summary);
 
         if (ModSettingsStore.Instance.EnableAiCoach && ModSettingsStore.Instance.AutoQueryDraftAndEvent)
         {
@@ -179,6 +183,30 @@ public static class RestSiteHooks
             _aiCts.Token,
             text => { if (overlayRef.IsValid) overlayRef.SetAiAdvice(text); },
             bypassCache: bypassCache);
+    }
+
+    private static void ApplyRestSiteHighlight(NRestSiteRoom room, RestSiteAnalysisSummary summary)
+    {
+        if (!GodotObject.IsInstanceValid(room)) return;
+        UI.InGameHighlighter.ClearHighlightsInSubtree(room);
+        if (!UI.InGameHighlighter.IsActive) return;
+
+        RestSiteOptionEvaluation? top = summary.RankedOptions.FirstOrDefault();
+        if (top == null) return;
+
+        Callable.From(() =>
+        {
+            if (!GodotObject.IsInstanceValid(room) || !UI.InGameHighlighter.IsActive) return;
+            UI.InGameHighlighter.ClearHighlightsInSubtree(room);
+            var match = UI.InGameHighlighter
+                .FindDescendantsOfType<MegaCrit.Sts2.Core.Nodes.RestSite.NRestSiteButton>(room)
+                .FirstOrDefault(b => GodotObject.IsInstanceValid(b) && b.Option != null &&
+                    string.Equals(b.Option.OptionId, top.OptionId, StringComparison.OrdinalIgnoreCase));
+            if (match != null)
+            {
+                UI.InGameHighlighter.HighlightRecommended(match, "★ 推荐");
+            }
+        }).CallDeferred();
     }
 
     private static void CancelAi()

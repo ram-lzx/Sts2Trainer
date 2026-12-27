@@ -49,6 +49,11 @@ public static class DraftHooks
         {
             AttachOverlayAndRefresh(screen);
         }
+        if (!settings.EnableInGameHighlights && _activeScreenRef != null &&
+            _activeScreenRef.TryGetTarget(out NCardRewardSelectionScreen? s) && GodotObject.IsInstanceValid(s))
+        {
+            InGameHighlighter.ClearHighlightsInSubtree(s);
+        }
     }
 
     [HarmonyPatch(typeof(NCardRewardSelectionScreen), nameof(NCardRewardSelectionScreen.RefreshOptions))]
@@ -242,6 +247,48 @@ public static class DraftHooks
             ascensionLevel: rs?.AscensionLevel ?? 0);
 
         _activeOverlay.SetRecommendation(summary, focusedCardId);
+        ApplyDraftHighlights(summary);
+    }
+
+    private static void ApplyDraftHighlights(DraftRecommendationSummary summary)
+    {
+        if (_activeScreenRef == null || !_activeScreenRef.TryGetTarget(out NCardRewardSelectionScreen? screen) ||
+            !GodotObject.IsInstanceValid(screen))
+        {
+            return;
+        }
+        InGameHighlighter.ClearHighlightsInSubtree(screen);
+        if (!InGameHighlighter.IsActive) return;
+
+        DraftOptionScore? top = summary.RankedOptions.FirstOrDefault();
+        if (top == null) return;
+
+        Callable.From(() =>
+        {
+            if (!GodotObject.IsInstanceValid(screen) || !InGameHighlighter.IsActive) return;
+            InGameHighlighter.ClearHighlightsInSubtree(screen);
+            if (top.IsSkip)
+            {
+                NCardRewardAlternativeButton? skipBtn = InGameHighlighter
+                    .FindDescendantsOfType<NCardRewardAlternativeButton>(screen)
+                    .FirstOrDefault(b => GodotObject.IsInstanceValid(b));
+                if (skipBtn != null)
+                {
+                    InGameHighlighter.HighlightRecommended(skipBtn, "★ 推荐跳过");
+                }
+            }
+            else
+            {
+                NGridCardHolder? match = InGameHighlighter
+                    .FindDescendantsOfType<NGridCardHolder>(screen)
+                    .FirstOrDefault(h => GodotObject.IsInstanceValid(h) && h.CardModel != null &&
+                        string.Equals(h.CardModel.Id.Entry, top.CardId, StringComparison.OrdinalIgnoreCase));
+                if (match != null)
+                {
+                    InGameHighlighter.HighlightRecommended(match, "★ 推荐");
+                }
+            }
+        }).CallDeferred();
     }
 
     private static void LogDraftDecision(string chosenId, string chosen, string chosenRoles, bool skipped)

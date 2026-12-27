@@ -67,6 +67,38 @@ public static class ChooseCardHooks
             _activeOverlay = new DraftCompareOverlay(onAskAiClicked: () => { });
             __instance.AddChild(_activeOverlay.RootNode);
             _activeOverlay.SetRecommendation(summary, _offered[0].Id);
+
+            if (InGameHighlighter.IsActive)
+            {
+                DraftOptionScore? top = summary.RankedOptions.FirstOrDefault();
+                if (top != null)
+                {
+                    Callable.From(() =>
+                    {
+                        if (!GodotObject.IsInstanceValid(__instance) || !InGameHighlighter.IsActive) return;
+                        InGameHighlighter.ClearHighlightsInSubtree(__instance);
+                        if (top.IsSkip)
+                        {
+                            Control? skipBtn = AccessTools.Field(typeof(NChooseACardSelectionScreen), "_skipButton")?.GetValue(__instance) as Control;
+                            if (skipBtn != null && GodotObject.IsInstanceValid(skipBtn))
+                            {
+                                InGameHighlighter.HighlightRecommended(skipBtn, "★ 推荐跳过");
+                            }
+                        }
+                        else
+                        {
+                            NGridCardHolder? match = InGameHighlighter
+                                .FindDescendantsOfType<NGridCardHolder>(__instance)
+                                .FirstOrDefault(h => GodotObject.IsInstanceValid(h) && h.CardModel != null &&
+                                    string.Equals(h.CardModel.Id.Entry, top.CardId, StringComparison.OrdinalIgnoreCase));
+                            if (match != null)
+                            {
+                                InGameHighlighter.HighlightRecommended(match, "★ 推荐");
+                            }
+                        }
+                    }).CallDeferred();
+                }
+            }
         }
         catch (Exception ex)
         {

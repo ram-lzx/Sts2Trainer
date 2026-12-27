@@ -43,11 +43,14 @@ public static class RestSiteAnalyzer
         string petName = "瓦皮",
         MapLookaheadSnapshot? mapLookahead = null,
         int ascensionLevel = 0,
-        int pumpkinCandleCharges = -1)
+        int pumpkinCandleCharges = -1,
+        bool hasUpgradedApotheosis = false)
     {
         double ascFactor = Math.Clamp(ascensionLevel / 10.0, 0.0, 1.0);
         int actNumber = Math.Max(1, actIndex + 1);
         double hpRatio = playerMaxHp > 0 ? Math.Clamp((double)playerHp / playerMaxHp, 0.0, 1.0) : 1.0;
+        bool hasUnupgradedApotheosis = upgradableCards.Any(c =>
+            c.Id.Equals("APOTHEOSIS", StringComparison.OrdinalIgnoreCase));
 
         // Rank upgradable cards by practical impact (Engine / Debuff / AoE / Scaling > basic Strike/Defend)
         List<string> topUpgrades = upgradableCards
@@ -152,6 +155,23 @@ public static class RestSiteAnalyzer
                         ? (actNumber >= 3 && (eliteAhead || bossSoon) && hpRatio < smithSafeHp + 0.02 ? 78.0 : 82.0)
                         : 56.0;
                     string top = topUpgrades.Count > 0 ? $"建议优先升级【{topUpgrades[0]}】" : "稳定提升核心卡强度";
+                    if (hasUnupgradedApotheosis)
+                    {
+                        if (hpRatio >= 0.45)
+                        {
+                            score = Math.Max(score, 91.0);
+                            top = "优先升级【神话】(2→1费固有质变)";
+                        }
+                        else
+                        {
+                            top = "【神话】升级收益极高，但当前血线偏低先保命";
+                        }
+                    }
+                    else if (hasUpgradedApotheosis)
+                    {
+                        score = Math.Max(22.0, score - 35.0);
+                        top = "牌组已有【神话+】开局全牌升级，敲牌边际收益极低";
+                    }
                     reason = top;
                 }
             }
@@ -228,6 +248,7 @@ public static class RestSiteAnalyzer
         if (c.IsUpgraded || c.Category is CardCategory.Status or CardCategory.Curse) return -100.0;
 
         string id = c.Id.ToUpperInvariant();
+        if (id == "APOTHEOSIS") return 120.0;
         bool isBasicStrikeOrDefend = id.StartsWith("STRIKE_", StringComparison.Ordinal) ||
                                      id.StartsWith("DEFEND_", StringComparison.Ordinal);
         if (isBasicStrikeOrDefend) return -15.0;

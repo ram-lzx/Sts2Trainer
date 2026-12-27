@@ -3996,4 +3996,309 @@ public class CoreTests
         Assert.Single(decisions);
         Assert.True(decisions[0].ShouldUse);
     }
+
+    // -------------------------------------------------------------------------
+    // v4.2.0 Regression Tests (A1 - A10)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void V57_A1_AlreadyVulnerableEnemy_Applies15xMultiplier()
+    {
+        var vulnEnemy = new EnemyCombatSnapshot(0, "SLIME", "易伤史莱姆", Hp: 12, MaxHp: 40, Block: 0, Vulnerable: 2,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+        var boomerang = new CardSnapshot(
+            "SWORD_BOOMERANG", "飞剑回旋镖", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, BaseDamage: 3, Hits: 3, TargetRandomEnemy: true);
+
+        var snap = new CombatSnapshot(
+            "A1_VULN", 0, 5, 1, 1, 60, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { vulnEnemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { boomerang },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>());
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        // 3 * 1.5 = 4 (floored) * 3 hits = 12 dmg -> kills 12 HP enemy!
+        Assert.True(top.IsFullLethal, $"Expected lethal on 12HP Vulnerable enemy with 3x3 boomerang, got dmg={top.TotalDamageDealt}");
+        Assert.Equal(12, top.TotalDamageDealt);
+    }
+
+    [Fact]
+    public void V57_A2_FlutterPower_HalvesDamageAndStunsOnBreak()
+    {
+        // Part 1: 30 HP with 5 Flutter -> two 15 dmg Giant Rocks only deal 7 + 7 = 14 (NOT lethal!)
+        int hp = 30, blk = 0, slip = 0, shell = -1, flutter = 5;
+        bool hit = false;
+        int dealt = CombatDamageCalculator.SimulateAttackOnEnemyExtended(
+            15, 2, false, false, 0, false, false, 0, 0,
+            ref hp, ref blk, ref slip, ref shell, ref hit, ref flutter, out _, out bool broke);
+        Assert.Equal(14, dealt);
+        Assert.Equal(16, hp);
+        Assert.Equal(3, flutter);
+        Assert.False(broke);
+
+        // Part 2: 6 hits of 10 dmg vs 5 Flutter -> first 5 hits deal 5 each (25 dmg, break Flutter -> stun), 6th hit deals full 10!
+        int hp2 = 50, blk2 = 0, slip2 = 0, shell2 = -1, flutter2 = 5;
+        bool hit2 = false;
+        int dealt2 = CombatDamageCalculator.SimulateAttackOnEnemyExtended(
+            10, 6, false, false, 0, false, false, 0, 0,
+            ref hp2, ref blk2, ref slip2, ref shell2, ref hit2, ref flutter2, out _, out bool broke2);
+        Assert.Equal(35, dealt2);
+        Assert.Equal(0, flutter2);
+        Assert.True(broke2);
+
+        // Solver integration: breaking 2 Flutter on an attacking hopper stuns it -> 0 HP lost
+        var hopper = new EnemyCombatSnapshot(0, "THIEVING_HOPPER", "偷窃草蜢", Hp: 40, MaxHp: 40, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(18, 1) }, FlutterStacks: 2);
+        var twinStrike = new CardSnapshot(
+            "TWIN_STRIKE", "双打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6, Hits: 2);
+        var snap = new CombatSnapshot(
+            "A2_FLUTTER", 1, 20, 1, 1, 60, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { hopper },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { twinStrike },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>());
+        var sol = TurnPlanSolver.Solve(snap);
+        Assert.Equal(0, sol.RecommendedPlans[0].ExpectedHpLost);
+    }
+
+    [Fact]
+    public void V57_A3_SecondWind_ZeroNonAttacksInHand_GivesZeroBlock()
+    {
+        var secondWind = new CardSnapshot(
+            "SECOND_WIND", "重振精神", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block | CardRoles.ExhaustSynergy, EffectiveBlock: 5, ExhaustsNonAttackHandCards: true);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var enemy = new EnemyCombatSnapshot(0, "CULTIST", "邪教徒", Hp: 50, MaxHp: 50, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+
+        var snap = new CombatSnapshot(
+            "A3_SW", 0, 5, 1, 1, 60, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { secondWind, strike },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>());
+
+        var sol = TurnPlanSolver.Solve(snap);
+        // With 0 non-attack cards left, Second Wind produces 0 block -> solver must NOT waste energy playing it for fake +5 block
+        Assert.DoesNotContain(sol.RecommendedPlans[0].Steps, s => s.CardId == "SECOND_WIND");
+    }
+
+    [Fact]
+    public void V57_A4_Stoke_ReplacesJunkHand_DoesNotEndTurn_AndDraftsHigh()
+    {
+        var stoke = new CardSnapshot(
+            "STOKE", "添柴", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.ExhaustSynergy, Dynamics: CardDynamics.Exhaust,
+            ReplacesHandWithRandomCards: true, Rarity: "Rare");
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var wound = new CardSnapshot(
+            "WOUND", "伤口", CardCategory.Status, -2, false, 0, false,
+            Dynamics: CardDynamics.Unplayable, IsPlayable: false);
+        var enemy = new EnemyCombatSnapshot(0, "BOSS", "测试Boss", Hp: 200, MaxHp: 200, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>());
+
+        var snap = new CombatSnapshot(
+            "A4_STOKE", 1, 20, 1, 1, 70, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { stoke, strike, wound },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss",
+            AllPlayerPowers: new[] { new PowerInfoSnapshot("FEEL_NO_PAIN_POWER", "无惧疼痛", 4, false) });
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        Assert.Contains(top.Steps, s => s.CardId == "STOKE");
+        Assert.True(top.ScalingValue > 0);
+        Assert.True(top.RemainingEnergy >= 1); // Stoke must NOT set TurnEnded / burn away energy
+
+        var deck = new[] { strike, strike, strike, strike, new CardSnapshot("FEEL_NO_PAIN", "无惧疼痛", CardCategory.Power, 1, false, 0, false, TriggerOnExhaustBlock: 3) };
+        var draft = DraftSynergyRanker.EvaluateAll(deck, new[] { stoke }, 0, 70, 80);
+        var stokeOpt = draft.RankedOptions.First(o => o.CardId == "STOKE");
+        Assert.True(stokeOpt.Score >= 75, $"Expected Stoke drafted high with Feel No Pain, got {stokeOpt.Score}");
+    }
+
+    [Fact]
+    public void V57_A5_PrimalForce_TransformsHandAttacksToGiantRock()
+    {
+        var primal = new CardSnapshot(
+            "PRIMAL_FORCE", "原始力量", CardCategory.Skill, 0, false, 0, false,
+            CardRoles.BuffScaling, TransformsHandAttacksToGiantRock: true);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var enemy = new EnemyCombatSnapshot(0, "CULTIST", "邪教徒", Hp: 50, MaxHp: 50, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>());
+
+        var snap = new CombatSnapshot(
+            "A5_PRIMAL", 0, 6, 1, 1, 70, 80, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { strike, strike, primal },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>());
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        Assert.Equal("PRIMAL_FORCE", top.Steps[0].CardId);
+        Assert.Equal(40, top.TotalDamageDealt); // 2 Giant Rocks = 20 + 20 = 40 dmg!
+    }
+
+    [Fact]
+    public void V57_A6_ViciousPower_DrawsOnVulnerableApplication()
+    {
+        var vicious = new CardSnapshot(
+            "VICIOUS", "凶恶", CardCategory.Power, 1, false, 0, false,
+            CardRoles.BuffScaling | CardRoles.Draw);
+        var bash = new CardSnapshot(
+            "BASH", "痛击", CardCategory.Attack, 2, false, 0, false,
+            CardRoles.FrontloadDamage | CardRoles.Vulnerable, RequiresEnemyTarget: true, BaseDamage: 8, AppliesVulnerable: 2);
+        var bludgeon = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 0, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 32);
+        var enemy = new EnemyCombatSnapshot(0, "SLAVER", "监工", Hp: 40, MaxHp: 40, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(15, 1) });
+
+        var snap = new CombatSnapshot(
+            "A6_VICIOUS", 1, 15, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: new[] { bludgeon },
+            Hand: new[] { bash, vicious },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true,
+            ClairvoyantDrawStream: new[] { bludgeon });
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        // Vicious (1E) -> Bash (2E, applies Vuln -> draws 0E Bludgeon) -> Bludgeon (32*1.5=48) = 56 dmg lethal!
+        Assert.True(top.IsFullLethal);
+        Assert.Equal("VICIOUS", top.Steps[0].CardId);
+        Assert.Equal("BASH", top.Steps[1].CardId);
+        Assert.Equal("BLUDGEON", top.Steps[2].CardId);
+    }
+
+    [Fact]
+    public void V57_A7_Apotheosis_CampfirePriorityAndCombatOrder()
+    {
+        var apo = new CardSnapshot(
+            "APOTHEOSIS", "神话", CardCategory.Skill, 2, false, 0, false,
+            CardRoles.BuffScaling, Dynamics: CardDynamics.Exhaust | CardDynamics.Innate,
+            UpgradeCostDelta: -1, UpgradesAllHand: true, BaseCost: 2);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6, UpgradeDamageDelta: 3);
+        var opts = new[]
+        {
+            new RestSiteOptionSnapshot("HEAL", "休息", "回复生命", true),
+            new RestSiteOptionSnapshot("SMITH", "锻造", "升级一张牌", true)
+        };
+
+        // 1. Unupgraded Apotheosis boosts Smith to #1 (score >= 91) and ranks Apotheosis first for upgrade
+        Assert.Equal(120.0, RestSiteAnalyzer.ScoreCardForUpgrade(apo));
+        var restWithUnup = RestSiteAnalyzer.Analyze(opts, new[] { strike, apo }, playerHp: 45, playerMaxHp: 80, actIndex: 1, hasUpgradedApotheosis: false);
+        Assert.Equal("SMITH", restWithUnup.RankedOptions[0].OptionId);
+        Assert.True(restWithUnup.RankedOptions[0].Score >= 90);
+
+        // 2. Upgraded Apotheosis+ sharply lowers Smith priority (-35 penalty: 82 -> 47, losing to Rest at 50/80 HP)
+        var restWithUp = RestSiteAnalyzer.Analyze(opts, new[] { strike }, playerHp: 50, playerMaxHp: 80, actIndex: 1, hasUpgradedApotheosis: true);
+        Assert.Equal("HEAL", restWithUp.RankedOptions[0].OptionId);
+        Assert.True(restWithUp.RankedOptions.First(o => o.OptionId == "SMITH").Score <= 50);
+
+        // 3. In combat, Apotheosis is played before unupgraded Strike
+        var enemy = new EnemyCombatSnapshot(0, "SLAVER", "监工", Hp: 80, MaxHp: 80, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>());
+        var snap = new CombatSnapshot(
+            "A7_APO", 1, 20, 1, 1, 70, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: new[] { strike, strike, strike, strike },
+            Hand: new[] { strike, apo },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>());
+        var sol = TurnPlanSolver.Solve(snap);
+        Assert.Equal("APOTHEOSIS", sol.RecommendedPlans[0].Steps[0].CardId);
+    }
+
+    [Fact]
+    public void V57_A8_Offering_PlayedOnNonLethalSafeTurn()
+    {
+        var offering = new CardSnapshot(
+            "OFFERING", "祭品", CardCategory.Skill, 0, false, 0, false,
+            CardRoles.Draw | CardRoles.EnergyOrStars, Dynamics: CardDynamics.Exhaust,
+            DrawAmount: 3, GainsEnergy: 2, SelfHpLoss: 6);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var enemy = new EnemyCombatSnapshot(0, "GIANT", "巨人", Hp: 150, MaxHp: 150, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(12, 1) });
+
+        var snap = new CombatSnapshot(
+            "A8_OFFERING", 1, 20, 1, 1, 70, 80, 0, 0, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: new[] { strike, strike, strike },
+            Hand: new[] { offering, strike },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: false);
+
+        var sol = TurnPlanSolver.Solve(snap);
+        Assert.Contains(sol.RecommendedPlans[0].Steps, s => s.CardId == "OFFERING");
+    }
+
+    [Fact]
+    public void V57_A9_SelfHelpBook_DifferentiatesSharpNimbleSwiftByDeck()
+    {
+        var sharpOpt = new EventOptionSnapshot(0, "阅读封底", "给一张攻击牌附魔锋利2", false, false, TextKey: "SELF_HELP_BOOK.READ_THE_BACK");
+        var nimbleOpt = new EventOptionSnapshot(1, "阅读一段", "给一张技能牌附魔灵巧2", false, false, TextKey: "SELF_HELP_BOOK.READ_PASSAGE");
+        var swiftOpt = new EventOptionSnapshot(2, "通读全书", "给一张能力牌附魔迅速2", false, false, TextKey: "SELF_HELP_BOOK.READ_ENTIRE_BOOK");
+
+        var multiHitDeck = new[]
+        {
+            new CardSnapshot("WHIRLWIND", "旋风斩", CardCategory.Attack, 0, true, 0, false, CardRoles.AoE, Hits: 2),
+            new CardSnapshot("SWORD_BOOMERANG", "飞剑回旋镖", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, Hits: 3),
+            new CardSnapshot("SHRUG_IT_OFF", "耸肩无视", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 8)
+        };
+        var resMulti = EventAnalyzer.Analyze("自助指南", new[] { sharpOpt, nimbleOpt, swiftOpt }, 70, 80, 100, 10, 1, multiHitDeck);
+        Assert.Equal(0, resMulti.RankedOptions[0].OptionIndex); // Sharp 2 wins for multi-hit deck; Swift 2 penalized at 0 powers
+        Assert.True(resMulti.RankedOptions.First(o => o.OptionIndex == 2).Score < resMulti.RankedOptions[0].Score - 25);
+
+        var powerDeck = new[]
+        {
+            new CardSnapshot("DEMON_FORM", "恶魔形态", CardCategory.Power, 3, false, 0, false, CardRoles.BuffScaling),
+            new CardSnapshot("FEEL_NO_PAIN", "无惧疼痛", CardCategory.Power, 1, false, 0, false, CardRoles.ExhaustSynergy),
+            new CardSnapshot("DARK_EMBRACE", "黑暗之拥", CardCategory.Power, 2, false, 0, false, CardRoles.ExhaustSynergy),
+            new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6)
+        };
+        var resPower = EventAnalyzer.Analyze("自助指南", new[] { sharpOpt, nimbleOpt, swiftOpt }, 70, 80, 100, 10, 1, powerDeck);
+        Assert.Equal(2, resPower.RankedOptions[0].OptionIndex); // Swift 2 wins for key-Power deck!
+    }
+
+    [Fact]
+    public void V57_A10_ThievingHopper_SkipsReturnedGarbageCard_KeepsGoodCard()
+    {
+        var strike = new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6);
+        var strikePlus = strike with { IsUpgraded = true, BaseDamage = 9 };
+        var defend = new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5);
+        var curse = new CardSnapshot("DOUBT", "疑虑", CardCategory.Curse, -2, false, 0, false);
+        var goodAtk = new CardSnapshot("UPPERCUT", "上勾拳", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 13);
+        var goodBlk = new CardSnapshot("SHRUG_IT_OFF", "耸肩无视", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 8);
+
+        var deck = new[] { goodAtk, goodAtk, goodBlk, goodBlk, strike, defend };
+        Assert.True(CardSelectionScorer.ShouldSkipReturnedStolenCard(curse, deck));
+        Assert.True(CardSelectionScorer.ShouldSkipReturnedStolenCard(strike, deck));
+        Assert.True(CardSelectionScorer.ShouldSkipReturnedStolenCard(defend, deck));
+        Assert.False(CardSelectionScorer.ShouldSkipReturnedStolenCard(strikePlus, deck));
+        Assert.False(CardSelectionScorer.ShouldSkipReturnedStolenCard(goodAtk, deck));
+    }
 }

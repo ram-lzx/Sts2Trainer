@@ -81,7 +81,8 @@ public sealed record PlayerDefensePowers(
     int CrimsonMantleSelfDamage = 0,
     int Constrict = 0,
     int ConstrictApplierIndex = -1,
-    int DarkEmbrace = 0);
+    int DarkEmbrace = 0,
+    int ViciousDraw = 0);
 
 public sealed record AttackHitGroup(int SingleDamage, int Repeats)
 {
@@ -142,7 +143,8 @@ public sealed record EnemyCombatSnapshot(
     int WitherCountdown = 0,
     IReadOnlyList<AttackHitGroup>? NextTurnAttackHits = null,
     string NextTurnIntentSummary = "",
-    bool HasNextTurnPrediction = false)
+    bool HasNextTurnPrediction = false,
+    int FlutterStacks = 0)
 {
     public IReadOnlyList<AttackHitGroup> SafeHits => AttackHits ?? Array.Empty<AttackHitGroup>();
     public IReadOnlyList<AttackHitGroup> SafeNextTurnHits => NextTurnAttackHits ?? Array.Empty<AttackHitGroup>();
@@ -260,7 +262,9 @@ public sealed record CardSnapshot(
     bool TargetRandomEnemy = false,
     int GainsUnmovable = 0,
     int AppliesSelfNoBlockTurns = 0,
-    int TaintedAmount = 0)
+    int TaintedAmount = 0,
+    bool ReplacesHandWithRandomCards = false,
+    bool TransformsHandAttacksToGiantRock = false)
 {
     public bool LeavesCycleAfterFirstPlay =>
         Category == CardCategory.Power || Dynamics.HasFlag(CardDynamics.Exhaust);

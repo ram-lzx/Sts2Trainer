@@ -160,6 +160,13 @@ public sealed class SettingsOverlay : IDisposable
             enabled => ModSettingsStore.Instance.Update(s => s.EnableClairvoyantLookahead = enabled),
             vbox);
 
+        CreateModuleToggle(
+            "【界面】游戏内推荐高亮（手牌①②③ / 选牌与选项★角标）",
+            "在手牌、抓牌、事件、火堆与选牌网格上直接显示非遮挡角标（无头基准模式下自动禁用）",
+            current.EnableInGameHighlights,
+            enabled => ModSettingsStore.Instance.Update(s => s.EnableInGameHighlights = enabled),
+            vbox);
+
         // Section 2: AI Coach Settings
         var aiPanel = new PanelContainer { MouseFilter = Control.MouseFilterEnum.Pass };
         aiPanel.AddThemeStyleboxOverride("panel", new StyleBoxFlat

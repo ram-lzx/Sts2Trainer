@@ -169,6 +169,7 @@ public static class EventDecisionHooks
 
         _overlay.UpdateAnalysis(summary);
         _overlay.SetAiAdvice(null);
+        ApplyEventHighlight(room, options, summary);
 
         if (ModSettingsStore.Instance.EnableAiCoach && ModSettingsStore.Instance.AutoQueryDraftAndEvent)
         {
@@ -213,6 +214,38 @@ public static class EventDecisionHooks
             _aiCts.Token,
             text => { if (overlayRef.IsValid) overlayRef.SetAiAdvice(text); },
             bypassCache: bypassCache);
+    }
+
+    private static void ApplyEventHighlight(NEventRoom room, List<EventOptionSnapshot> options, EventAnalysisSummary summary)
+    {
+        if (!GodotObject.IsInstanceValid(room)) return;
+        UI.InGameHighlighter.ClearHighlightsInSubtree(room);
+        if (!UI.InGameHighlighter.IsActive) return;
+
+        EventOptionEvaluation? top = summary.RankedOptions.FirstOrDefault();
+        if (top == null) return;
+        EventOptionSnapshot? topOpt = options.FirstOrDefault(o => o.Index == top.OptionIndex);
+
+        Callable.From(() =>
+        {
+            if (!GodotObject.IsInstanceValid(room) || !UI.InGameHighlighter.IsActive) return;
+            UI.InGameHighlighter.ClearHighlightsInSubtree(room);
+            var buttons = UI.InGameHighlighter.FindDescendantsOfType<MegaCrit.Sts2.Core.Nodes.Events.NEventOptionButton>(room);
+            var match = buttons.FirstOrDefault(b =>
+                GodotObject.IsInstanceValid(b) && b.Option != null &&
+                topOpt != null && !string.IsNullOrEmpty(topOpt.TextKey) &&
+                string.Equals(b.Option.TextKey, topOpt.TextKey, StringComparison.OrdinalIgnoreCase))
+                ?? buttons.FirstOrDefault(b =>
+                {
+                    if (!GodotObject.IsInstanceValid(b) || b.Option == null) return false;
+                    string bTitle = CardTextSemanticParser.StripFormatting(SafeLoc(() => b.Option.Title.GetFormattedText(), ""));
+                    return string.Equals(bTitle, top.Title, StringComparison.OrdinalIgnoreCase);
+                });
+            if (match != null)
+            {
+                UI.InGameHighlighter.HighlightRecommended(match, "★ 推荐");
+            }
+        }).CallDeferred();
     }
 
     private static void UnsubscribeEvent()

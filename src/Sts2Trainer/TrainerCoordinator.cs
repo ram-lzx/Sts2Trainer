@@ -49,6 +49,9 @@ public sealed class TrainerCoordinator
     private readonly Dictionary<int, List<string>> _enemyIntentHistory = new();
     private int _lastRecordedIntentRound = -1;
 
+    public TurnPlanOption? LastPrimaryPlan { get; private set; }
+    public string? LastPreferredHeadbuttCardId { get; private set; }
+
     private PendingTurnRecord? _pendingTurn;
 
     private sealed class PendingTurnRecord
@@ -99,6 +102,10 @@ public sealed class TrainerCoordinator
         {
             AttachCombatHud();
             RefreshHud(_activeCombatState);
+        }
+        if (!settings.EnableInGameHighlights)
+        {
+            InGameHighlighter.ClearHandHighlights(NCombatRoom.Instance?.Ui?.Hand);
         }
     }
 
@@ -492,6 +499,9 @@ public sealed class TrainerCoordinator
     private void DetachCombatHud()
     {
         CancelCombatAi();
+        LastPrimaryPlan = null;
+        LastPreferredHeadbuttCardId = null;
+        InGameHighlighter.ClearHandHighlights(NCombatRoom.Instance?.Ui?.Hand);
         if (_combatHud == null) return;
         _combatHud.Dispose();
         _combatHud = null;
@@ -575,7 +585,14 @@ public sealed class TrainerCoordinator
         if (snap == null) return;
 
         CombatSolutionSummary solution = TurnPlanSolver.Solve(snap);
+        TurnPlanOption? primary = solution.RecommendedPlans.FirstOrDefault();
+        LastPrimaryPlan = primary;
+        if (!string.IsNullOrEmpty(primary?.PreferredHeadbuttCardId))
+        {
+            LastPreferredHeadbuttCardId = primary.PreferredHeadbuttCardId;
+        }
         _combatHud.UpdateSolution(solution, _sandbox.Tracker.Attempts);
+        InGameHighlighter.ApplyHandPlanHighlights(NCombatRoom.Instance?.Ui?.Hand, primary);
     }
 
     public void HandleToggleHudHotkey()

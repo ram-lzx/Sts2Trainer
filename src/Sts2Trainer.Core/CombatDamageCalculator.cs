@@ -471,32 +471,84 @@ public static class CombatDamageCalculator
         int enemyHardToKillCap = -1,
         double vulnerableMultiplier = 1.5)
     {
+        int ignoredFlutter = 0;
+        return SimulateAttackOnEnemyExtended(
+            basePreviewDamage,
+            hits,
+            enemyWasAlreadyVulnerable,
+            enemyIsNowVulnerable,
+            addedPlayerStrength,
+            playerIsWeak,
+            enemyIsIntangible,
+            firstHitBlockAmount,
+            thornsDamage,
+            ref enemyHp,
+            ref enemyBlock,
+            ref enemySlippery,
+            ref enemyHardenedShellRemaining,
+            ref enemyHasBeenHit,
+            ref ignoredFlutter,
+            out totalThornsHitsTriggered,
+            out _,
+            damageMultiplier: damageMultiplier,
+            baseDamagePreScale: baseDamagePreScale,
+            enemyHardToKillCap: enemyHardToKillCap,
+            vulnerableMultiplier: vulnerableMultiplier);
+    }
+
+    /// <summary>
+    /// Full attack simulation including FlutterPower (50% powered-attack damage reduction, decremented per unblocked hit,
+    /// stuns enemy and drops reduction on subsequent hits once depleted).
+    /// Note: StateReader passes target = null to Hook.ModifyDamage, so basePreviewDamage NEVER includes target Vulnerable;
+    /// enemyIsNowVulnerable ALWAYS multiplies by vulnerableMultiplier regardless of enemyWasAlreadyVulnerable.
+    /// </summary>
+    public static int SimulateAttackOnEnemyExtended(
+        int basePreviewDamage,
+        int hits,
+        bool enemyWasAlreadyVulnerable,
+        bool enemyIsNowVulnerable,
+        int addedPlayerStrength,
+        bool playerIsWeak,
+        bool enemyIsIntangible,
+        int firstHitBlockAmount,
+        int thornsDamage,
+        ref int enemyHp,
+        ref int enemyBlock,
+        ref int enemySlippery,
+        ref int enemyHardenedShellRemaining,
+        ref bool enemyHasBeenHit,
+        ref int enemyFlutterStacks,
+        out int totalThornsHitsTriggered,
+        out bool stunnedByFlutterBreak,
+        double damageMultiplier = 1.0,
+        double baseDamagePreScale = 1.0,
+        int enemyHardToKillCap = -1,
+        double vulnerableMultiplier = 1.5)
+    {
+        _ = enemyWasAlreadyVulnerable;
         totalThornsHitsTriggered = 0;
+        stunnedByFlutterBreak = false;
         if (enemyHp <= 0 || hits <= 0)
         {
             return 0;
         }
 
-        int perHit = basePreviewDamage;
-        if (Math.Abs(baseDamagePreScale - 1.0) > 0.001)
-        {
-            perHit = (int)Math.Floor(perHit * baseDamagePreScale);
-        }
-
+        double rawPerHit = basePreviewDamage * baseDamagePreScale;
         if (addedPlayerStrength != 0)
         {
-            double mult = (enemyWasAlreadyVulnerable ? vulnerableMultiplier : 1.0) * (playerIsWeak ? 0.75 : 1.0);
-            perHit = Math.Max(0, perHit + (int)Math.Floor(addedPlayerStrength * mult));
+            double strScale = playerIsWeak ? 0.75 : 1.0;
+            rawPerHit += addedPlayerStrength * strScale;
         }
+        int perHit = Math.Max(0, (int)Math.Floor(rawPerHit));
 
-        if (!enemyWasAlreadyVulnerable && enemyIsNowVulnerable)
+        if (enemyIsNowVulnerable)
         {
-            perHit = (int)Math.Floor(perHit * vulnerableMultiplier);
+            perHit = Math.Max(0, (int)Math.Floor(perHit * vulnerableMultiplier));
         }
 
         if (Math.Abs(damageMultiplier - 1.0) > 0.001)
         {
-            perHit = (int)Math.Floor(perHit * damageMultiplier);
+            perHit = Math.Max(0, (int)Math.Floor(perHit * damageMultiplier));
         }
 
         int totalHpRemoved = 0;
@@ -504,6 +556,11 @@ public static class CombatDamageCalculator
         {
             int d = Math.Max(0, perHit);
             if (d == 0) continue;
+
+            if (enemyFlutterStacks > 0)
+            {
+                d = (int)Math.Floor(d * 0.5);
+            }
 
             if (enemyIsIntangible)
             {
@@ -516,6 +573,7 @@ public static class CombatDamageCalculator
             }
 
             int unblocked;
+            int actual = 0;
             if (enemyBlock >= d)
             {
                 enemyBlock -= d;
@@ -544,9 +602,19 @@ public static class CombatDamageCalculator
                     unblocked = Math.Min(unblocked, enemyHardToKillCap);
                 }
 
-                int actual = Math.Min(enemyHp, unblocked);
+                actual = Math.Min(enemyHp, unblocked);
                 enemyHp -= actual;
                 totalHpRemoved += actual;
+            }
+
+            // FlutterPower decrements on every powered attack hit with UnblockedDamage > 0; reaching 0 stuns!
+            if (actual > 0 && enemyFlutterStacks > 0)
+            {
+                enemyFlutterStacks--;
+                if (enemyFlutterStacks == 0 && enemyHp > 0)
+                {
+                    stunnedByFlutterBreak = true;
+                }
             }
 
             // Skittish / Curl Up triggers after the first attack hit resolves!

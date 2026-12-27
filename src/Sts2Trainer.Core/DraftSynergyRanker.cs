@@ -255,6 +255,7 @@ public static class DraftSynergyRanker
                      (card.Dynamics.HasFlag(CardDynamics.Exhaust) ||
                       card.ExhaustsSelectedHandCards > 0 ||
                       card.ExhaustsAllOtherHandCards ||
+                      card.ReplacesHandWithRandomCards ||
                       card.ExhaustsNonAttackHandCards ||
                       card.DoublesBlockIfExhaustedThisTurn ||
                       card.RequiresExhaustThisTurnForEnergy))
@@ -898,6 +899,17 @@ public static class DraftSynergyRanker
         {
             note = "高额单段重击，破蜂巢与前中期斩杀利器";
             return 11.0;
+        }
+
+        if (id == "STOKE")
+        {
+            if (existingCopies >= 1)
+            {
+                note = "已有添柴，第二张仍可换牌滤杂";
+                return 8.0;
+            }
+            note = "铁甲顶级金卡：整手消耗换新牌，契合消耗引擎与滤牌爆发";
+            return 28.0 + (trueExhaustPayoffs > 0 ? 10.0 : 0.0);
         }
 
         if (id == "FIEND_FIRE")

@@ -20,6 +20,9 @@ public sealed class TrainerSettingsData
     /// <summary>4. 可选辉眼模式（默认关闭/零作弊）：无副作用克隆 RNG 预读抽牌序与随机目标</summary>
     public bool EnableClairvoyantLookahead { get; set; } = false;
 
+    /// <summary>5. 界面高亮：手牌出牌序号 ①②③ 与选牌/事件/火堆 ★ 推荐角标</summary>
+    public bool EnableInGameHighlights { get; set; } = true;
+
     // --- AI Coach settings (disabled by default for public Workshop users so offline play never errors) ---
     public bool EnableAiCoach { get; set; } = false;
 
@@ -43,6 +46,7 @@ public sealed class TrainerSettingsData
         EnableDraft = EnableDraft,
         EnableOverworld = EnableOverworld,
         EnableClairvoyantLookahead = EnableClairvoyantLookahead,
+        EnableInGameHighlights = EnableInGameHighlights,
         EnableAiCoach = EnableAiCoach,
         AutoQueryDraftAndEvent = AutoQueryDraftAndEvent,
         AutoQueryCombatTurnStart = AutoQueryCombatTurnStart,
@@ -92,6 +96,7 @@ public sealed class ModSettingsStore
     public bool EnableDraft => Current.EnableDraft;
     public bool EnableOverworld => Current.EnableOverworld;
     public bool EnableClairvoyantLookahead => Current.EnableClairvoyantLookahead;
+    public bool EnableInGameHighlights => Current.EnableInGameHighlights;
     public bool EnableAiCoach => Current.EnableAiCoach;
     public bool AutoQueryDraftAndEvent => Current.AutoQueryDraftAndEvent;
     public bool AutoQueryCombatTurnStart => Current.AutoQueryCombatTurnStart;

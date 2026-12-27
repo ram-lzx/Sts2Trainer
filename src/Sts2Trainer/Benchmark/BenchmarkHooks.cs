@@ -370,9 +370,31 @@ public static class BenchmarkHooks
             bool hasPotionSlots = (rs != null ? LocalContext.GetMe(rs) : null)?.HasOpenPotionSlots ?? false;
 
             NRewardButton? nextBtn = UiHelper.FindAll<NRewardButton>(screen).FirstOrDefault(b =>
-                b.IsEnabled &&
-                !AttemptedRewardButtonIds.Contains(b.GetInstanceId()) &&
-                (!(b.Reward is PotionReward) || hasPotionSlots));
+            {
+                if (!b.IsEnabled || AttemptedRewardButtonIds.Contains(b.GetInstanceId())) return false;
+                if (b.Reward is PotionReward && !hasPotionSlots) return false;
+                if (b.Reward is SpecialCardReward scr)
+                {
+                    try
+                    {
+                        var cardModel = AccessTools.Field(typeof(SpecialCardReward), "_card")?.GetValue(scr) as CardModel;
+                        Player? me = rs != null ? LocalContext.GetMe(rs) : null;
+                        if (cardModel != null && me != null)
+                        {
+                            CardSnapshot stolenSnap = StateReader.ToCardSnapshot(cardModel, player: me);
+                            IReadOnlyList<CardSnapshot> deckSnap = StateReader.ReadPile(me.Deck, player: me);
+                            if (CardSelectionScorer.ShouldSkipReturnedStolenCard(stolenSnap, deckSnap))
+                            {
+                                AttemptedRewardButtonIds.Add(b.GetInstanceId());
+                                AutoSlayLog.Action($"[Bench.Reward] Skipped returning stolen junk card {cardModel.Id.Entry} (free remove)");
+                                return false;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                return true;
+            });
 
             if (nextBtn == null)
             {
@@ -737,6 +759,8 @@ public static class BenchmarkHooks
             int pumpkinCandleCharges = player.Relics
                 .OfType<MegaCrit.Sts2.Core.Models.Relics.PumpkinCandle>()
                 .FirstOrDefault()?.KindleCount ?? -1;
+            bool hasUpgradedApotheosis = player.Deck.Cards.Any(c =>
+                c.Id.Entry.Equals("APOTHEOSIS", StringComparison.OrdinalIgnoreCase) && c.IsUpgraded);
 
             RestSiteAnalysisSummary summary = RestSiteAnalyzer.Analyze(
                 options: optSnaps,
@@ -750,7 +774,8 @@ public static class BenchmarkHooks
                 petName: wuppyTitle,
                 mapLookahead: mapLookahead,
                 ascensionLevel: rs.AscensionLevel,
-                pumpkinCandleCharges: pumpkinCandleCharges);
+                pumpkinCandleCharges: pumpkinCandleCharges,
+                hasUpgradedApotheosis: hasUpgradedApotheosis);
 
             restOptionsAudit = summary.RankedOptions
                 .Select(o => (object)new { id = o.OptionId, score = o.Score })

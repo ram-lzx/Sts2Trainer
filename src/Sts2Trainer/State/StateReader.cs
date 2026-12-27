@@ -466,7 +466,10 @@ public static class StateReader
         bool extraHitReqVuln = cardIdUpper == "DISMANTLE";
         bool extraHitReqHpLoss = cardIdUpper == "SPITE";
         int reducesHandAtkCost = cardIdUpper == "EXPECT_A_FIGHT" ? 1 : 0;
-        bool exhaustsAllHand = cardIdUpper is "FIEND_FIRE" or "STOKE";
+        bool exhaustsAllHand = cardIdUpper == "FIEND_FIRE";
+        bool replacesHandWithRandom = cardIdUpper == "STOKE";
+        bool transformsHandAttacksToGiantRock = cardIdUpper == "PRIMAL_FORCE";
+        bool upgradesAllHand = textSem.UpgradesAllHand || cardIdUpper == "APOTHEOSIS";
         bool exhaustsNonAtkHand = cardIdUpper == "SECOND_WIND";
         int exhaustsSelectedHand = cardIdUpper is "BURNING_PACT" or "BRAND" ? 1
             : (cardIdUpper == "TRUE_GRIT" ? 1 : 0);
@@ -787,7 +790,7 @@ public static class StateReader
             UpgradeDamageDelta: upgradeDmgDelta,
             UpgradeBlockDelta: upgradeBlkDelta,
             UpgradeCostDelta: upgradeCostDelta,
-            UpgradesAllHand: textSem.UpgradesAllHand,
+            UpgradesAllHand: upgradesAllHand,
             UpgradesOneHand: textSem.UpgradesOneHand,
             PerTurnBlock: perTurnBlock,
             PerTurnSelfHpLoss: perTurnSelfHpLoss,
@@ -849,7 +852,9 @@ public static class StateReader
             TargetRandomEnemy: targetRandomEnemy,
             GainsUnmovable: gainsUnmovable,
             AppliesSelfNoBlockTurns: appliesSelfNoBlockTurns,
-            TaintedAmount: taintedAmount);
+            TaintedAmount: taintedAmount,
+            ReplacesHandWithRandomCards: replacesHandWithRandom,
+            TransformsHandAttacksToGiantRock: transformsHandAttacksToGiantRock);
     }
 
     private static void ExtractStatusCurseEndOfTurnMechanics(
@@ -1271,7 +1276,8 @@ public static class StateReader
                 WitherCountdown: witherCountdown,
                 NextTurnAttackHits: hasNextTurnPred ? nextPred.Hits : null,
                 NextTurnIntentSummary: hasNextTurnPred ? nextPred.Summary : "",
-                HasNextTurnPrediction: hasNextTurnPred));
+                HasNextTurnPrediction: hasNextTurnPred,
+                FlutterStacks: SafePowerAmount<FlutterPower>(enemy)));
         }
 
         int floor = rs?.TotalFloor ?? 0;
@@ -2017,7 +2023,8 @@ public static class StateReader
             CrimsonMantleSelfDamage: crimsonMantleSelfDmg,
             Constrict: constrict,
             ConstrictApplierIndex: constrictApplierIndex,
-            DarkEmbrace: SafePowerAmount<DarkEmbracePower>(c));
+            DarkEmbrace: SafePowerAmount<DarkEmbracePower>(c),
+            ViciousDraw: SafePowerAmount<ViciousPower>(c));
     }
 
     public static bool TryReadWuppyRelicHp(Player? player, out int currentHp, out int maxHp, out string title)
@@ -2139,7 +2146,8 @@ public static class StateReader
             LostRelicTitle: lostRelicTitle,
             LostRelicDescription: lostRelicDesc,
             LostPotionId: lostPotionId,
-            LostPotionTitle: lostPotionTitle);
+            LostPotionTitle: lostPotionTitle,
+            TextKey: opt.TextKey ?? string.Empty);
     }
 
     private static string SafeFormat(Func<string> getter, string fallback)

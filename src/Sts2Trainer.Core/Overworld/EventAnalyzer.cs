@@ -18,7 +18,8 @@ public sealed record EventOptionSnapshot(
     string? LostRelicTitle = null,
     string? LostRelicDescription = null,
     string? LostPotionId = null,
-    string? LostPotionTitle = null);
+    string? LostPotionTitle = null,
+    string TextKey = "");
 
 public sealed record EventOptionEvaluation(
     int Rank,
@@ -254,8 +255,64 @@ public static partial class EventAnalyzer
 
                 if (full.Contains("附魔") || lower.Contains("enchant"))
                 {
-                    score += 15.0;
-                    positives.Add((15.0, "卡牌附魔提升单卡上限"));
+                    string keyUpper = (opt.TextKey ?? string.Empty).ToUpperInvariant();
+                    bool isSharpEnchant = keyUpper.Contains("READ_THE_BACK") || full.Contains("锋利") || lower.Contains("sharp");
+                    bool isNimbleEnchant = keyUpper.Contains("READ_PASSAGE") || full.Contains("灵巧") || lower.Contains("nimble");
+                    bool isSwiftEnchant = keyUpper.Contains("READ_ENTIRE_BOOK") || full.Contains("迅速") || lower.Contains("swift");
+
+                    if (isSharpEnchant)
+                    {
+                        int multiHitAtks = safeDeck.Count(c =>
+                            c.Category == CardCategory.Attack &&
+                            (c.Hits >= 2 || c.Id.ToUpperInvariant() is "WHIRLWIND" or "SWORD_BOOMERANG" or "TWIN_STRIKE" or "PUMMEL" or "DISMANTLE" or "SPITE"));
+                        int goodAtks = safeDeck.Count(c =>
+                            c.Category == CardCategory.Attack &&
+                            !c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase));
+                        double b = multiHitAtks > 0
+                            ? Math.Min(30.0, 21.0 + multiHitAtks * 4.5)
+                            : (goodAtks >= 2 ? 15.0 : 9.0);
+                        score += b;
+                        positives.Add((b, multiHitAtks > 0
+                            ? $"锋利2附魔攻击牌(牌组有{multiHitAtks}张多段攻击高倍受益)"
+                            : $"锋利2附魔攻击牌(优质攻击{goodAtks}张)"));
+                    }
+                    else if (isSwiftEnchant)
+                    {
+                        int powerCount = safeDeck.Count(c => c.Category == CardCategory.Power);
+                        int keyPowers = safeDeck.Count(c =>
+                            c.Category == CardCategory.Power &&
+                            c.Id.ToUpperInvariant() is "DEMON_FORM" or "FEEL_NO_PAIN" or "DARK_EMBRACE" or "BARRICADE" or "CRIMSON_MANTLE" or "CORRUPTION" or "PYRE" or "INFLAME" or "VICIOUS");
+                        if (powerCount == 0)
+                        {
+                            score -= 15.0;
+                            negatives.Add((15.0, "迅速2附魔需要能力牌，当前牌组0张能力牌"));
+                        }
+                        else
+                        {
+                            double b = keyPowers > 0 ? Math.Min(29.0, 19.0 + keyPowers * 4.0) : 16.0;
+                            score += b;
+                            positives.Add((b, keyPowers > 0
+                                ? $"迅速2附魔能力牌(核心能力{keyPowers}张，打出多抽2)"
+                                : $"迅速2附魔能力牌(能力{powerCount}张，打出多抽2)"));
+                        }
+                    }
+                    else if (isNimbleEnchant)
+                    {
+                        int goodBlockSkills = safeDeck.Count(c =>
+                            c.Category == CardCategory.Skill &&
+                            !c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase) &&
+                            c.EffectiveBlock > 0 && !c.CostsX && c.Cost <= 1);
+                        double b = goodBlockSkills >= 2
+                            ? Math.Min(23.0, 15.0 + goodBlockSkills * 2.5)
+                            : (goodBlockSkills == 1 ? 14.0 : 8.0);
+                        score += b;
+                        positives.Add((b, $"灵巧2附魔技能牌(低费优质防牌{goodBlockSkills}张)"));
+                    }
+                    else
+                    {
+                        score += 15.0;
+                        positives.Add((15.0, "卡牌附魔提升单卡上限"));
+                    }
                 }
 
                 if (full.Contains("变化") || full.Contains("转化") || lower.Contains("transform"))

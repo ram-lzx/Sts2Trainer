@@ -22,6 +22,31 @@ public static partial class CardSelectionScorer
     [GeneratedRegex(@"(\d+)")]
     private static partial Regex FirstNumberRegex();
 
+    public static bool ShouldSkipReturnedStolenCard(CardSnapshot stolen, IReadOnlyList<CardSnapshot> currentDeck)
+    {
+        if (stolen.Category == CardCategory.Curse) return true;
+        if (stolen.IsUpgraded) return false;
+
+        if (stolen.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase))
+        {
+            int nonBasicAtks = currentDeck.Count(c =>
+                c.Category == CardCategory.Attack &&
+                !c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase));
+            return nonBasicAtks >= 2 || currentDeck.Count >= 13;
+        }
+
+        if (stolen.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase))
+        {
+            int nonBasicBlocks = currentDeck.Count(c =>
+                (c.Category == CardCategory.Skill || c.Category == CardCategory.Power) &&
+                !c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase) &&
+                (c.EffectiveBlock > 0 || c.Roles.HasFlag(CardRoles.Block)));
+            return nonBasicBlocks >= 2 || currentDeck.Count >= 13;
+        }
+
+        return false;
+    }
+
     public static double ScoreForEnchantDeck(CardSnapshot c)
     {
         if (c.Category is CardCategory.Status or CardCategory.Curse) return -100.0;
