@@ -9,7 +9,255 @@ import collections
 import json
 import os
 import re
+import struct
 import sys
+
+DEFAULT_STS2_PCK = r"D:\Steam\steamapps\common\Slay the Spire 2\SlayTheSpire2.pck"
+_ZHS_CACHE: dict[str, dict[str, str]] | None = None
+
+
+def _clean_zhs_title(text: str) -> str:
+    s = re.sub(r"\[/?[a-zA-Z0-9_=#-]+\]", "", text or "")
+    s = re.sub(r"#C\{[^}]*\}", "", s)
+    s = re.sub(r"\{[^}]*\}", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _load_zhs_localization() -> dict[str, dict[str, str]]:
+    global _ZHS_CACHE
+    if _ZHS_CACHE is not None:
+        return _ZHS_CACHE
+
+    tables: dict[str, dict[str, str]] = {
+        "cards": {},
+        "relics": {},
+        "potions": {},
+        "monsters": {},
+        "encounters": {},
+        "powers": {},
+        "afflictions": {},
+        "characters": {},
+        "events": {},
+        "ancients": {},
+    }
+    pck_path = os.environ.get("STS2_PCK_PATH") or DEFAULT_STS2_PCK
+    if not os.path.exists(pck_path):
+        _ZHS_CACHE = tables
+        return tables
+
+    want_files = {f"{k}.json": k for k in tables}
+    try:
+        with open(pck_path, "rb") as f:
+            if f.read(4) != b"GDPC":
+                _ZHS_CACHE = tables
+                return tables
+            ver, _maj, _min, _pat = struct.unpack("<4I", f.read(16))
+            file_base = 0
+            if ver >= 2:
+                _flags, file_base = struct.unpack("<IQ", f.read(12))
+            if ver >= 3:
+                dir_base = struct.unpack("<Q", f.read(8))[0]
+                f.seek(dir_base)
+            else:
+                f.read(64)
+            count = struct.unpack("<I", f.read(4))[0]
+            located: list[tuple[str, int, int]] = []
+            for _ in range(count):
+                plen = struct.unpack("<I", f.read(4))[0]
+                path = f.read(plen).rstrip(b"\x00").decode("utf-8", errors="replace")
+                ofs, size = struct.unpack("<QQ", f.read(16))
+                f.read(20 if ver >= 2 else 16)
+                if path.startswith("localization/zhs/"):
+                    fname = path.rsplit("/", 1)[-1]
+                    if fname in want_files:
+                        located.append((want_files[fname], ofs + file_base, size))
+            for cat, offset, size in located:
+                f.seek(offset)
+                raw = json.loads(f.read(size).decode("utf-8"))
+                suffix = ".name" if cat == "monsters" else ".title"
+                dest = tables[cat]
+                for k, v in raw.items():
+                    if isinstance(v, str) and k.count(".") == 1 and k.endswith(suffix):
+                        entry_id = k[: -len(suffix)].upper()
+                        cleaned = _clean_zhs_title(v)
+                        if cleaned:
+                            dest[entry_id] = cleaned
+    except Exception:
+        pass
+
+    _ZHS_CACHE = tables
+    return tables
+
+
+def tr_card(card_id: str) -> str:
+    if not card_id:
+        return "—"
+    s = str(card_id).strip()
+    plus = "+" if s.endswith("+") else ""
+    base = s[:-1] if plus else s
+    up = base.upper()
+    if up == "CARD_REMOVAL":
+        return "删牌服务"
+    zhs = _load_zhs_localization()["cards"]
+    if up in zhs:
+        return zhs[up] + plus
+    return cn_card(base) + plus
+
+
+def tr_relic(relic_id: str) -> str:
+    if not relic_id:
+        return "—"
+    up = str(relic_id).strip().upper()
+    if up == "CARD_REMOVAL":
+        return "删牌服务"
+    zhs = _load_zhs_localization()["relics"]
+    return zhs.get(up, str(relic_id))
+
+
+def tr_potion(potion_id: str) -> str:
+    if not potion_id:
+        return "—"
+    up = str(potion_id).strip().upper()
+    zhs = _load_zhs_localization()["potions"]
+    return zhs.get(up, str(potion_id))
+
+
+def tr_monster(monster_id: str) -> str:
+    if not monster_id:
+        return "—"
+    s = str(monster_id).strip()
+    suffix = ""
+    if "#" in s:
+        base, idx_part = s.split("#", 1)
+        suffix = f"#{idx_part}"
+    else:
+        base = s
+    up = base.upper()
+    locs = _load_zhs_localization()
+    name = locs["monsters"].get(up) or locs["encounters"].get(up)
+    return (name + suffix) if name else s
+
+
+def tr_encounter(enc_id: str) -> str:
+    if not enc_id:
+        return "—"
+    up = str(enc_id).strip().upper()
+    locs = _load_zhs_localization()
+    if up in locs["encounters"]:
+        return locs["encounters"][up]
+    return ENCOUNTER_CN.get(up, str(enc_id))
+
+
+def tr_power(power_id: str) -> str:
+    if not power_id:
+        return "—"
+    up = str(power_id).strip().upper()
+    zhs = _load_zhs_localization()["powers"]
+    if up in zhs:
+        return zhs[up]
+    if not up.endswith("_POWER") and f"{up}_POWER" in zhs:
+        return zhs[f"{up}_POWER"]
+    return str(power_id)
+
+
+def tr_affliction(aff_id: str) -> str:
+    if not aff_id:
+        return ""
+    up = str(aff_id).strip().upper()
+    zhs = _load_zhs_localization()["afflictions"]
+    return zhs.get(up, str(aff_id))
+
+
+def tr_char(char_id: str) -> str:
+    if not char_id:
+        return "—"
+    up = str(char_id).strip().upper()
+    zhs = _load_zhs_localization()["characters"]
+    return zhs.get(up, str(char_id))
+
+
+def tr_room(room_type: str) -> str:
+    return {
+        "Monster": "普通",
+        "Elite": "精英",
+        "Boss": "Boss",
+        "Event": "事件",
+        "Shop": "商店",
+        "RestSite": "火堆",
+        "Treasure": "宝箱",
+    }.get(str(room_type), str(room_type))
+
+
+def tr_outcome(outcome: str, victory: bool) -> str:
+    if victory:
+        return "胜利"
+    return {
+        "defeat": "阵亡",
+        "timeout": "超时",
+        "error": "异常",
+        "crash_or_no_result": "崩溃",
+    }.get(str(outcome), str(outcome))
+
+
+def tr_action(action: str) -> str:
+    s = str(action or "").strip()
+    if not s:
+        return s
+    if s.startswith("POTION:"):
+        rest = s[len("POTION:"):]
+        if "->" in rest:
+            pid, tgt = rest.split("->", 1)
+            return f"药水:{tr_potion(pid)}→{tr_monster(tgt)}"
+        return f"药水:{tr_potion(rest)}"
+    if "->" in s:
+        cid, tgt = s.split("->", 1)
+        return f"{tr_card(cid)}→{tr_monster(tgt)}"
+    return tr_card(s)
+
+
+def tr_shop_item_id(item_id: str, kind: str = "") -> str:
+    up = str(item_id or "").strip().upper()
+    if up == "CARD_REMOVAL":
+        return "删牌服务"
+    k = str(kind or "").lower()
+    if k == "relic":
+        return tr_relic(up)
+    if k == "potion":
+        return tr_potion(up)
+    if k == "card":
+        return tr_card(item_id)
+    locs = _load_zhs_localization()
+    return locs["relics"].get(up) or locs["potions"].get(up) or locs["cards"].get(up) or str(item_id)
+
+
+def tr_intent(intent: str) -> str:
+    return {
+        "ExhaustHand": "消耗手牌",
+        "DiscardHand": "弃置手牌",
+        "FetchFromCombatPile": "牌堆检索",
+        "UpgradeHand": "手牌升级",
+        "UpgradeDeck": "牌库升级",
+        "RemoveDeck": "牌库删牌",
+        "TransformDeck": "牌库变化",
+        "DuplicateDeck": "牌库复制",
+        "EnchantDeck": "牌库附魔",
+    }.get(str(intent), str(intent))
+
+
+def tr_source(src: str) -> str:
+    if not src:
+        return "—"
+    base_map = {
+        "Discard": "弃牌堆",
+        "Draw": "抽牌堆",
+        "Hand": "手牌",
+        "Exhaust": "消耗堆",
+    }
+    if src in base_map:
+        return base_map[src]
+    up = str(src).strip().upper()
+    locs = _load_zhs_localization()
+    return locs["cards"].get(up) or locs["potions"].get(up) or locs["relics"].get(up) or str(src)
 
 # Fallback Chinese localization map for IDs that may appear in older logs without inline Chinese titles
 ENCOUNTER_CN = {
@@ -352,23 +600,23 @@ def _md_cell(val) -> str:
 def _fmt_hand(hand_list: list[dict]) -> str:
     parts = []
     for c in hand_list or []:
-        cid = c.get("id", "?") + ("+" if c.get("up") else "")
+        cid = tr_card(c.get("id", "?") + ("+" if c.get("up") else ""))
         cost = c.get("cost", "?")
         flags = []
         if not c.get("playable", True):
-            flags.append("X")
+            flags.append("不可用")
         aff = c.get("aff") or ""
         if aff:
-            flags.append(aff)
+            flags.append(tr_affliction(aff))
         suffix = f"[{','.join(flags)}]" if flags else ""
         parts.append(f"{cid}({cost}){suffix}")
-    return ", ".join(parts) if parts else "—"
+    return "、".join(parts) if parts else "—"
 
 
 def _fmt_powers(powers: list[dict], flags: dict | None = None) -> str:
     parts = []
     for p in powers or []:
-        pid = p.get("id", "?")
+        pid = tr_power(p.get("id", "?"))
         amt = p.get("amt", 0)
         disp = p.get("disp", amt)
         if disp != amt:
@@ -377,25 +625,26 @@ def _fmt_powers(powers: list[dict], flags: dict | None = None) -> str:
             parts.append(f"{pid}({amt})")
     if flags:
         if flags.get("facing", 0) != 0:
-            parts.append(f"facing={flags['facing']}")
+            parts.append(f"朝向={flags['facing']}")
         if flags.get("unmovable_rem", 0) > 0:
-            parts.append(f"unmov={flags['unmovable_rem']}")
+            parts.append(f"不动余={flags['unmovable_rem']}")
         if flags.get("paels_ready"):
-            parts.append("paels=1")
+            parts.append("佩尔军团就绪")
         if flags.get("no_block"):
-            parts.append("no_block")
+            parts.append("禁格挡")
         if flags.get("no_draw"):
-            parts.append("no_draw")
-    return ", ".join(parts) if parts else "—"
+            parts.append("禁过牌")
+    return "、".join(parts) if parts else "—"
 
 
 def _fmt_enemies(enemies: list[dict]) -> str:
     parts = []
     for e in enemies or []:
-        art = f" art={e.get('artifact')}" if e.get("artifact", 0) > 0 else ""
-        blk = f" blk={e.get('block')}" if e.get("block", 0) > 0 else ""
-        parts.append(f"{e.get('id', '?')}#{e.get('idx', '?')}({e.get('hp')}/{e.get('max_hp')}{blk}{art}):{e.get('intent', '?')}")
-    return "; ".join(parts) if parts else "—"
+        art = f" 人工制品={e.get('artifact')}" if e.get("artifact", 0) > 0 else ""
+        blk = f" 甲={e.get('block')}" if e.get("block", 0) > 0 else ""
+        name = tr_monster(f"{e.get('id', '?')}#{e.get('idx', '?')}")
+        parts.append(f"{name}({e.get('hp')}/{e.get('max_hp')}{blk}{art}):{e.get('intent', '?')}")
+    return "；".join(parts) if parts else "—"
 
 
 def _load_audit_dataset(run_dirs: list[str]) -> tuple[list[dict], dict[str, list[dict]], list[str]]:
@@ -500,15 +749,15 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
     lines.append(f"| 总仿真误差回合 (`|err| >= 3`) | {total_pred_err}（均 {avg_pred_err:.2f}/局） |")
     lines.append("")
 
-    lines.append("| Seed | Char | Asc | Outcome | Act/Floor | HP- | Deck | Gold | Pot | PredErr | Bosses | Killer |")
+    lines.append("| 种子 | 角色 | 进阶 | 结果 | 进度 | 掉血 | 牌库 | 余金 | 用药 | 误差 | 遭遇Boss | 死因 |")
     lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |")
     for r in results:
-        outcome = "WIN" if r.get("victory") else str(r.get("outcome", "?"))
-        bosses = ", ".join(r.get("act_bosses") or []) or "—"
-        killer = r.get("killer_encounter_title") or r.get("killer_encounter_id") or "—"
+        outcome = tr_outcome(str(r.get("outcome", "?")), bool(r.get("victory")))
+        bosses = "、".join(tr_encounter(b) for b in (r.get("act_bosses") or [])) or "—"
+        killer = r.get("killer_encounter_title") or (tr_encounter(r["killer_encounter_id"]) if r.get("killer_encounter_id") else "—")
         lines.append(
-            f"| `{_md_cell(r.get('seed'))}` | {_md_cell(r.get('character'))} | A{int(r.get('ascension', 0))} "
-            f"| {outcome} | Act{r.get('act_reached', 0)}/F{r.get('floor_reached', 0)} | {r.get('total_hp_lost', 0)} "
+            f"| `{_md_cell(r.get('seed'))}` | {_md_cell(tr_char(r.get('character', '')))} | A{int(r.get('ascension', 0))} "
+            f"| {outcome} | 第{r.get('act_reached', 0)}层/F{r.get('floor_reached', 0)} | {r.get('total_hp_lost', 0)} "
             f"| {r.get('deck_size', 0)} | {r.get('gold', 0)} | {r.get('potions_used', 0)} "
             f"| {r.get('pred_error_turns', 0)} | {_md_cell(bosses)} | {_md_cell(killer)} |"
         )
@@ -548,9 +797,18 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
             for p in r.get("unused_potions_at_end") or []:
                 defeat_unused_pots[p] += 1
 
-        # Index turn_start / turn_end by (encounter, turn) inside this run
+        # Index turn_start / turn_end by (encounter, turn) inside this run and track max sl_attempt per combat
         turn_start_map: dict[tuple[str, int], dict] = {}
         turn_end_map: dict[tuple[str, int], dict] = {}
+        max_sl_attempt_by_combat: dict[tuple[int, int, str], int] = {}
+        for ev in evs:
+            if ev.get("kind") == "turn_resolve":
+                d = ev.get("data") or {}
+                if "sl_attempt" in d:
+                    ckey = (int(ev.get("act", 0)), int(ev.get("floor", 0)), str(d.get("encounter", "")))
+                    att = int(d.get("sl_attempt", 0))
+                    if att > max_sl_attempt_by_combat.get(ckey, -1):
+                        max_sl_attempt_by_combat[ckey] = att
         unbought_high_shop: list[str] = []
 
         for ev in evs:
@@ -574,6 +832,12 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
                         "end_energy": data.get("end_energy", 0),
                     })
             elif kind == "turn_resolve":
+                if data.get("revived"):
+                    continue
+                if "sl_attempt" in data:
+                    ckey = (act, floor, str(data.get("encounter", "")))
+                    if int(data.get("sl_attempt", 0)) < max_sl_attempt_by_combat.get(ckey, 0):
+                        continue
                 err = int(data.get("hp_err", 0))
                 if data.get("counted_err"):
                     key_t = (str(data.get("encounter", "")), int(data.get("turn", 0)))
@@ -582,13 +846,13 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
                     pred_err_rows.append({
                         "seed": seed,
                         "floor": ts_entry.get("floor", floor),
-                        "encounter": data.get("encounter", ""),
+                        "encounter": tr_encounter(data.get("encounter", "")),
                         "turn": data.get("turn", 0),
                         "pred": data.get("pred_hp_lost", 0),
                         "actual": data.get("actual_hp_lost", 0),
                         "err": err,
                         "counted": bool(data.get("counted_err", False)),
-                        "actions": ", ".join(data.get("actions") or []) or "—",
+                        "actions": "、".join(tr_action(a) for a in (data.get("actions") or [])) or "—",
                         "hand": _fmt_hand(ts_data.get("hand") or []),
                         "powers": _fmt_powers(ts_data.get("player_powers") or [], ts_data.get("player_flags")),
                         "enemies": _fmt_enemies(ts_data.get("enemies") or []),
@@ -619,7 +883,8 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
                 for it in data.get("items") or []:
                     if not it.get("bought") and int(it.get("score", 0)) >= 66:
                         aff_s = "可买" if it.get("affordable") else "买不起"
-                        unbought_high_shop.append(f"{it.get('id')}({it.get('cost')}g,分{it.get('score')},{aff_s})")
+                        item_name = tr_shop_item_id(str(it.get("id", "")), str(it.get("kind", "")))
+                        unbought_high_shop.append(f"{item_name}({it.get('cost')}金,分{it.get('score')},{aff_s})")
 
         if int(r.get("gold", 0)) > 250:
             high_gold_runs.append((r, unbought_high_shop))
@@ -630,9 +895,9 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
     pred_err_rows.sort(key=lambda x: (1 if x["counted"] else 0, abs(x["err"])), reverse=True)
     top_errs = pred_err_rows[:15]
     if not top_errs:
-        lines.append("无仿真误差回合（`|hp_err| >= 3` 为 0）。")
+        lines.append("无仿真误差回合（`|误差| >= 3` 为 0）。")
     else:
-        lines.append("| Seed | Floor | Encounter | Turn | Pred | Actual | Err | Actions | Hand | PlayerPowers | EnemiesIntent |")
+        lines.append("| 种子 | 层数 | 遭遇战 | 回合 | 预测掉血 | 实际掉血 | 误差 | 本回合出牌 | 手牌 | 玩家状态 | 敌人意图 |")
         lines.append("| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :--- | :--- | :--- | :--- |")
         for row in top_errs:
             lines.append(
@@ -657,24 +922,24 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
             if ev.get("kind") == "combat_end":
                 last_combat_end = ev.get("data") or {}
                 break
-        killer = r.get("killer_encounter_title") or r.get("killer_encounter_id") or "—"
+        killer = r.get("killer_encounter_title") or (tr_encounter(r["killer_encounter_id"]) if r.get("killer_encounter_id") else "—")
         killer_hp = r.get("killer_remaining_hp") or {}
-        killer_hp_s = ", ".join(f"{k}:{v}" for k, v in killer_hp.items()) or "—"
-        unused_pots = ", ".join(r.get("unused_potions_at_end") or []) or "—"
-        relics = ", ".join(r.get("relics") or []) or "—"
-        deck = ", ".join(r.get("final_deck") or []) or "—"
+        killer_hp_s = "、".join(f"{tr_monster(k)}:{v}" for k, v in killer_hp.items()) or "—"
+        unused_pots = "、".join(tr_potion(p) for p in (r.get("unused_potions_at_end") or [])) or "—"
+        relics = "、".join(tr_relic(rel) for rel in (r.get("relics") or [])) or "—"
+        deck = "、".join(tr_card(c) for c in (r.get("final_deck") or [])) or "—"
         start_hp = last_combat_end.get("start_hp", "—") if last_combat_end else "—"
         turns_cnt = last_combat_end.get("turns", "—") if last_combat_end else "—"
 
-        lines.append(f"### 败局 `{seed}`（Act{r.get('act_reached', 0)} F{r.get('floor_reached', 0)} · {killer}）")
+        lines.append(f"### 败局 `{seed}`（第{r.get('act_reached', 0)}层 F{r.get('floor_reached', 0)} · {killer}）")
         lines.append("")
         lines.append("| 字段 | 详情 |")
         lines.append("| :--- | :--- |")
-        lines.append(f"| killer_remaining_hp | `{_md_cell(killer_hp_s)}` |")
-        lines.append(f"| start_hp / turns | {start_hp} / {turns_cnt} |")
-        lines.append(f"| unused_potions_at_end | `{_md_cell(unused_pots)}` |")
-        lines.append(f"| relics ({len(r.get('relics') or [])}) | `{_md_cell(relics)}` |")
-        lines.append(f"| final_deck ({len(r.get('final_deck') or [])}) | `{_md_cell(deck)}` |")
+        lines.append(f"| 击杀者剩余血量 | `{_md_cell(killer_hp_s)}` |")
+        lines.append(f"| 进场血量 / 回合数 | {start_hp} / {turns_cnt} |")
+        lines.append(f"| 死时未用药水 | `{_md_cell(unused_pots)}` |")
+        lines.append(f"| 遗物 ({len(r.get('relics') or [])}) | `{_md_cell(relics)}` |")
+        lines.append(f"| 最终牌库 ({len(r.get('final_deck') or [])}) | `{_md_cell(deck)}` |")
         lines.append("")
 
         killer_id = str(r.get("killer_encounter_id") or (last_combat_end.get("encounter") if last_combat_end else ""))
@@ -707,39 +972,39 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
                 tnum = int(ts.get("turn", 0))
                 te = final_enc_ends.get(tnum, {})
                 tr = final_enc_resolves.get(tnum, {})
-                acts = ", ".join(te.get("actions_played") or tr.get("actions") or []) or "（无操作）"
+                acts = "、".join(tr_action(a) for a in (te.get("actions_played") or tr.get("actions") or [])) or "（无操作）"
                 pred_s = tr.get("pred_hp_lost", te.get("pred_hp_lost", "?"))
                 act_s = tr.get("actual_hp_lost", "?")
                 err_s = tr.get("hp_err", "?")
                 lines.append(
-                    f"- **T{tnum}** | HP `{ts.get('hp')}/{ts.get('max_hp')}` E `{ts.get('energy')}/{ts.get('max_energy')}` Blk `{ts.get('block')}` | "
-                    f"Buff: `{_fmt_powers(ts.get('player_powers') or [], ts.get('player_flags'))}`"
+                    f"- **第{tnum}回合** | 血量 `{ts.get('hp')}/{ts.get('max_hp')}` 能量 `{ts.get('energy')}/{ts.get('max_energy')}` 格挡 `{ts.get('block')}` | "
+                    f"状态：`{_fmt_powers(ts.get('player_powers') or [], ts.get('player_flags'))}`"
                 )
                 lines.append(f"  - 手牌：`{_fmt_hand(ts.get('hand') or [])}`")
                 lines.append(f"  - 敌人：`{_fmt_enemies(ts.get('enemies') or [])}`")
-                lines.append(f"  - 出牌：`{acts}` | pred={pred_s} actual={act_s} err={err_s}")
+                lines.append(f"  - 出牌：`{acts}` | 预测掉血={pred_s} 实际掉血={act_s} 误差={err_s}")
                 pevals = tr.get("potions_eval") or []
                 if pevals:
-                    pe_s = "; ".join(
-                        f"{pe.get('id')}(ev={pe.get('ev')},th={pe.get('th')},used={pe.get('used')},{pe.get('reason')})"
+                    pe_s = "；".join(
+                        f"{tr_potion(pe.get('id', ''))}(估值={pe.get('ev')},阈值={pe.get('th')},{'已用' if pe.get('used') else '未用'},{pe.get('reason')})"
                         for pe in pevals
                     )
                     lines.append(f"  - 药水评估：`{pe_s}`")
             lines.append("")
 
     # --- Table 4: Encounter HP-Loss Top 12 (by Act) ---
-    lines.append("## 4. 遭遇战战损 Top 12（分 Act）")
+    lines.append("## 4. 遭遇战战损 Top 12（分层）")
     lines.append("")
     enc_list = sorted(encounter_stats.items(), key=lambda kv: kv[1]["total_dmg"], reverse=True)[:12]
     if not enc_list:
         lines.append("无遭遇战记录。")
     else:
-        lines.append("| Act | Encounter | Room | Count | TotalDmg | AvgDmg | MaxDmg | Deaths |")
+        lines.append("| 层 | 遭遇战 | 房型 | 场次 | 总掉血 | 均掉血 | 最大掉血 | 阵亡 |")
         lines.append("| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
         for (act, enc, rm), st in enc_list:
             avg_d = st["total_dmg"] / st["count"] if st["count"] else 0.0
             lines.append(
-                f"| Act{act} | {_md_cell(enc)} | {rm} | {st['count']} | {st['total_dmg']} | {avg_d:.1f} | {st['max_dmg']} | {st['deaths']} |"
+                f"| 第{act}层 | {_md_cell(tr_encounter(enc))} | {tr_room(rm)} | {st['count']} | {st['total_dmg']} | {avg_d:.1f} | {st['max_dmg']} | {st['deaths']} |"
             )
     lines.append("")
 
@@ -750,13 +1015,13 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
     if not high_gold_runs:
         lines.append("- 无。")
     else:
-        lines.append("| Seed | Gold | Act/Floor | Outcome | 商店错过的高分货 |")
+        lines.append("| 种子 | 余金 | 进度 | 结果 | 商店错过的高分货 |")
         lines.append("| :--- | :---: | :---: | :---: | :--- |")
         for r, missed_shop in high_gold_runs:
-            ms_s = ", ".join(missed_shop[:6]) if missed_shop else "—"
+            ms_s = "、".join(missed_shop[:6]) if missed_shop else "—"
             lines.append(
-                f"| `{_md_cell(r.get('seed'))}` | {r.get('gold', 0)} | Act{r.get('act_reached', 0)}/F{r.get('floor_reached', 0)} "
-                f"| {'WIN' if r.get('victory') else r.get('outcome')} | {_md_cell(ms_s)} |"
+                f"| `{_md_cell(r.get('seed'))}` | {r.get('gold', 0)} | 第{r.get('act_reached', 0)}层/F{r.get('floor_reached', 0)} "
+                f"| {tr_outcome(str(r.get('outcome', '')), bool(r.get('victory')))} | {_md_cell(ms_s)} |"
             )
     lines.append("")
 
@@ -764,29 +1029,29 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
     if not missed_potions:
         lines.append("- 无。")
     else:
-        lines.append(f"- 总计 **{sum(missed_potions.values())}** 次：" + "，".join(f"`{k}`×{v}" for k, v in missed_potions.most_common()))
+        lines.append(f"- 总计 **{sum(missed_potions.values())}** 次：" + "，".join(f"`{tr_potion(k)}`×{v}" for k, v in missed_potions.most_common()))
     lines.append("")
 
-    lines.append("### 5.3 囤到死 / 战后高频未用药水（`hp_lost >= 15`）")
-    lines.append("- 囤到死：" + ("，".join(f"`{k}`×{v}" for k, v in defeat_unused_pots.most_common(10)) if defeat_unused_pots else "无。"))
-    lines.append("- 重伤战后未用：" + ("，".join(f"`{k}`×{v}" for k, v in heavy_fight_unused_pots.most_common(10)) if heavy_fight_unused_pots else "无。"))
+    lines.append("### 5.3 囤到死 / 战后高频未用药水（单场掉血 >= 15）")
+    lines.append("- 囤到死：" + ("，".join(f"`{tr_potion(k)}`×{v}" for k, v in defeat_unused_pots.most_common(10)) if defeat_unused_pots else "无。"))
+    lines.append("- 重伤战后未用：" + ("，".join(f"`{tr_potion(k)}`×{v}" for k, v in heavy_fight_unused_pots.most_common(10)) if heavy_fight_unused_pots else "无。"))
     lines.append("")
 
-    lines.append("### 5.4 `picked=[]` 次数与来源")
+    lines.append("### 5.4 空选（`picked=[]`）次数与来源")
     if not empty_picks:
         lines.append("- 无。")
     else:
-        lines.append("| Intent | Source | Count |")
+        lines.append("| 选牌类型 | 来源 | 次数 |")
         lines.append("| :--- | :--- | :---: |")
         for (it, src), cnt in empty_picks.most_common():
-            lines.append(f"| `{_md_cell(it)}` | `{_md_cell(src)}` | {cnt} |")
+            lines.append(f"| `{_md_cell(tr_intent(it))}` | `{_md_cell(tr_source(src))}` | {cnt} |")
     lines.append("")
 
     lines.append("### 5.5 0 操作回合")
     lines.append(f"- 总计 **{len(zero_action_turns)}** 回合。")
     if zero_action_turns:
         for z in zero_action_turns[:10]:
-            lines.append(f"  - `{z['seed']}` F{z['floor']} `{z['encounter']}` T{z['turn']} (end_energy={z['end_energy']})")
+            lines.append(f"  - `{z['seed']}` F{z['floor']} `{tr_encounter(z['encounter'])}` 第{z['turn']}回合（剩余能量={z['end_energy']}）")
     lines.append("")
 
     lines.append("### 5.6 败局富集单卡 / 遗物 Top 10")
@@ -803,7 +1068,7 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
         rows.sort(key=lambda x: (x[3], x[1]), reverse=True)
         return rows[:10]
 
-    lines.append("| 类型 | ID | 败局出现 | 胜局出现 | 富集差（败率-胜率） |")
+    lines.append("| 类型 | 名称 | 败局出现 | 胜局出现 | 富集差（败率-胜率） |")
     lines.append("| :---: | :--- | :---: | :---: | :---: |")
     card_enr = _enrichment_rows(win_card_runs, defeat_card_runs) if defeats else []
     relic_enr = _enrichment_rows(win_relic_runs, defeat_relic_runs) if defeats else []
@@ -811,9 +1076,9 @@ def build_audit_report_md(run_dirs: list[str], results: list[dict], audits_by_ke
         lines.append("| — | 无败局数据 | — | — | — |")
     else:
         for k, dc, wc, diff in card_enr:
-            lines.append(f"| Card | `{_md_cell(k)}` | {dc}/{defeats} | {wc}/{wins} | {diff:+.2f} |")
+            lines.append(f"| 卡牌 | `{_md_cell(tr_card(k))}` | {dc}/{defeats} | {wc}/{wins} | {diff:+.2f} |")
         for k, dc, wc, diff in relic_enr:
-            lines.append(f"| Relic | `{_md_cell(k)}` | {dc}/{defeats} | {wc}/{wins} | {diff:+.2f} |")
+            lines.append(f"| 遗物 | `{_md_cell(tr_relic(k))}` | {dc}/{defeats} | {wc}/{wins} | {diff:+.2f} |")
     lines.append("")
 
     return "\n".join(lines)

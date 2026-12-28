@@ -155,6 +155,10 @@ public sealed class EventOverlay : IDisposable
             titleColor,
             bold: true));
         vbox.AddChild(DraggableResizablePanel.CreateStyledLabel($"→ {opt.OneLineReason}", 12, new Color(0.85f, 0.87f, 0.92f)));
+        if (!string.IsNullOrWhiteSpace(opt.ClairvoyantPreview))
+        {
+            vbox.AddChild(DraggableResizablePanel.CreateStyledLabel(opt.ClairvoyantPreview, 12, new Color(0.45f, 0.94f, 1.0f)));
+        }
         return card;
     }
 

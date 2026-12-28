@@ -245,11 +245,21 @@ public static class DraftSynergyRanker
             // -----------------------------------------------------------------
             if (IsTrueExhaustPayoff(card))
             {
-                double pBonus = (id == "FEEL_NO_PAIN" && exhaustEnablers == 0 && actNumber == 1)
-                    ? 10.0
-                    : 18.0 + Math.Min(10.0, exhaustEnablers * 2.2);
+                double pBonus;
+                if (id == "FEEL_NO_PAIN" && exhaustEnablers == 0)
+                {
+                    pBonus = actNumber == 1 ? 8.0 : (deckSize >= 20 ? -6.0 : 4.0);
+                    if (pBonus < 0)
+                    {
+                        reasons.Add((Math.Abs(pBonus), "厚牌库且0消耗源时裸抓无惧疼痛偏拖沓"));
+                    }
+                }
+                else
+                {
+                    pBonus = 18.0 + Math.Min(10.0, exhaustEnablers * 2.2);
+                    reasons.Add((pBonus, "消耗体系核心发动机，支撑后期攻防循环"));
+                }
                 score += pBonus;
-                reasons.Add((pBonus, "消耗体系核心发动机，支撑后期攻防循环"));
             }
             else if (trueExhaustPayoffs > 0 &&
                      (card.Dynamics.HasFlag(CardDynamics.Exhaust) ||
@@ -487,6 +497,10 @@ public static class DraftSynergyRanker
                 double dupPen = IsUniqueEngineOrClogCard(id, card)
                     ? 18.0 * existingCopies
                     : 10.0 * existingCopies;
+                if (deckSize >= 20 && id is "PYRE" or "HEADBUTT" or "TREMBLE")
+                {
+                    dupPen += 8.0 * existingCopies;
+                }
                 score -= dupPen;
                 reasons.Add((dupPen, $"牌组已有 {existingCopies} 张同名牌，重复抓取边际递减"));
             }

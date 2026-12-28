@@ -39,9 +39,19 @@ public static class BenchmarkCombatDriver
     private static readonly CombatTacticalProfile[] BossRetryProfiles =
     {
         CombatTacticalProfile.BossRace,
+        CombatTacticalProfile.ExtremeRace,
         CombatTacticalProfile.EarlyPotionTempo,
         CombatTacticalProfile.DefensiveTurtle,
-        CombatTacticalProfile.RngShuffleShift
+        CombatTacticalProfile.RngShift_T1_2nd,
+        CombatTacticalProfile.RngShift_T1_3rd,
+        CombatTacticalProfile.RngShift_T2_2nd,
+        CombatTacticalProfile.HoldPotionsEarly
+    };
+
+    private static readonly CombatTacticalProfile[] F48SaveRetryProfiles =
+    {
+        CombatTacticalProfile.DefensiveTurtle,
+        CombatTacticalProfile.RngShift_T1_2nd
     };
 
     private static readonly CombatTacticalProfile[] EliteRetryProfiles =
@@ -64,7 +74,10 @@ public static class BenchmarkCombatDriver
         int HpLost,
         int Turns,
         PendingTurnAudit? PendingTurn,
-        string ProfileName);
+        string ProfileName,
+        int PotionsLeft,
+        int AttemptPredErrCount,
+        int SlAttempt);
 
     public static async Task RunRealCombatAsync(CancellationToken ct)
     {
@@ -134,8 +147,9 @@ public static class BenchmarkCombatDriver
             : (roomType == "Boss" ? BossRetryProfiles : (roomType == "Elite" ? EliteRetryProfiles : Array.Empty<CombatTacticalProfile>()));
 
         var combatSw = Stopwatch.StartNew();
-        const double SlBudgetSec = 120.0;
+        double slBudgetSec = roomType == "Boss" ? 180.0 : 90.0;
         int slRetriesUsed = 0;
+        int attemptSeq = 0;
         CombatTacticalProfile activeProfile = CombatTacticalProfile.Standard;
         AttemptResult result;
 
@@ -143,9 +157,9 @@ public static class BenchmarkCombatDriver
         {
             bool hasRetryRemaining = slRetriesUsed < retryProfiles.Length &&
                                      cachedSave != null &&
-                                     combatSw.Elapsed.TotalSeconds < SlBudgetSec;
+                                     combatSw.Elapsed.TotalSeconds < slBudgetSec;
 
-            result = await RunSingleCombatAttemptAsync(activeProfile, hasRetryRemaining, ct);
+            result = await RunSingleCombatAttemptAsync(activeProfile, hasRetryRemaining, attemptSeq, ct);
             if (result.Outcome == AttemptOutcome.Won)
             {
                 break;
@@ -166,8 +180,75 @@ public static class BenchmarkCombatDriver
             }
 
             slRetriesUsed++;
+            attemptSeq++;
             BenchmarkConfig.SlRetriesTotal++;
             activeProfile = nextProfile;
+        }
+
+        // F48 Act 3 Boss #1 HP/Potion-saving S/L: if Attempt #1 won poorly, try up to 2 extra profiles
+        // and deterministically replay bestWinProfile if neither beats it (a win NEVER turns into a loss!).
+        bool isF48Boss1 = roomType == "Boss" &&
+                          initialSnap != null &&
+                          initialSnap.ActIndex >= 2 &&
+                          !initialSnap.IsFinalAct3Boss &&
+                          cachedSave != null &&
+                          BenchmarkConfig.CombatSlEnabled;
+        if (isF48Boss1 &&
+            result.Outcome == AttemptOutcome.Won &&
+            slRetriesUsed == 0 &&
+            (result.HpLost >= 28 || result.FinalHp < 55) &&
+            combatSw.Elapsed.TotalSeconds < 120.0)
+        {
+            CombatTacticalProfile bestWinProfile = activeProfile;
+            AttemptResult bestWinResult = result;
+            bool lastAttemptWasBestWin = true;
+
+            foreach (CombatTacticalProfile extraProfile in F48SaveRetryProfiles)
+            {
+                if (combatSw.Elapsed.TotalSeconds >= slBudgetSec) break;
+                AutoSlayLog.Action($"[Bench.SL.F48] Attempt #1 won poorly (HP {result.FinalHp}, -{result.HpLost}, pots={result.PotionsLeft}); retrying with {extraProfile.Name}...");
+                if (!await ReloadCachedCombatAsync(cachedSave!, ct))
+                {
+                    break;
+                }
+                slRetriesUsed++;
+                attemptSeq++;
+                BenchmarkConfig.SlRetriesTotal++;
+
+                AttemptResult extra = await RunSingleCombatAttemptAsync(extraProfile, canRetryOnDeath: true, attemptSeq, ct);
+                bool isBetterWin = extra.Outcome == AttemptOutcome.Won &&
+                                   (extra.FinalHp > bestWinResult.FinalHp ||
+                                    (extra.FinalHp == bestWinResult.FinalHp && extra.PotionsLeft > bestWinResult.PotionsLeft));
+                if (isBetterWin)
+                {
+                    bestWinProfile = extraProfile;
+                    bestWinResult = extra;
+                    lastAttemptWasBestWin = true;
+                }
+                else
+                {
+                    lastAttemptWasBestWin = false;
+                }
+            }
+
+            if (!lastAttemptWasBestWin)
+            {
+                AutoSlayLog.Action($"[Bench.SL.F48] Replaying best winning profile {bestWinProfile.Name} (expected HP {bestWinResult.FinalHp}, pots={bestWinResult.PotionsLeft})...");
+                if (await ReloadCachedCombatAsync(cachedSave!, ct))
+                {
+                    attemptSeq++;
+                    AttemptResult replayed = await RunSingleCombatAttemptAsync(bestWinProfile, canRetryOnDeath: false, attemptSeq, ct);
+                    result = replayed;
+                }
+                else
+                {
+                    result = bestWinResult;
+                }
+            }
+            else
+            {
+                result = bestWinResult;
+            }
         }
 
         runState = RunManager.Instance.DebugOnlyGetState() ?? runState;
@@ -180,10 +261,12 @@ public static class BenchmarkCombatDriver
             BenchmarkConfig.SlCombatsSaved++;
         }
 
+        int finalAttemptErrCount = result.AttemptPredErrCount;
         if (result.PendingTurn != null)
         {
-            ResolvePendingTurn(result.PendingTurn, result.FinalHp, combatWon: won, playerDied: !won);
+            ResolvePendingTurn(result.PendingTurn, result.FinalHp, combatWon: won, playerDied: !won, player, result.SlAttempt, ref finalAttemptErrCount);
         }
+        BenchmarkConfig.PredErrorTurnCount += finalAttemptErrCount;
 
         var enemiesRemainingHp = new Dictionary<string, string>();
         if (!won)
@@ -257,13 +340,14 @@ public static class BenchmarkCombatDriver
     private static async Task<AttemptResult> RunSingleCombatAttemptAsync(
         CombatTacticalProfile activeProfile,
         bool canRetryOnDeath,
+        int slAttempt,
         CancellationToken ct)
     {
         RunState? runState = RunManager.Instance.DebugOnlyGetState();
         Player? player = runState != null ? LocalContext.GetMe(runState) : StateReader.GetLocalPlayer();
         if (player == null)
         {
-            return new AttemptResult(AttemptOutcome.Died, 0, 0, 0, 0, null, activeProfile.Name);
+            return new AttemptResult(AttemptOutcome.Died, 0, 0, 0, 0, null, activeProfile.Name, 0, 0, slAttempt);
         }
 
         int combatStartHp = player.Creature.CurrentHp;
@@ -271,6 +355,7 @@ public static class BenchmarkCombatDriver
         int lastRecordedRound = -1;
         int turnCount = 0;
         int lastPlayedTurnNumber = 0;
+        int attemptPredErrCount = 0;
         PendingTurnAudit? pendingTurn = null;
         bool earlyLethalAbort = false;
 
@@ -363,11 +448,11 @@ public static class BenchmarkCombatDriver
 
                     if (pendingTurn != null)
                     {
-                        ResolvePendingTurn(pendingTurn, turnStartHp, combatWon: false, playerDied: false);
+                        ResolvePendingTurn(pendingTurn, turnStartHp, combatWon: false, playerDied: false, player, slAttempt, ref attemptPredErrCount);
                         pendingTurn = null;
                     }
 
-                    RecordTurnStart(snap, cs, player, playingTurnNumber, turnStartHp);
+                    RecordTurnStart(snap, cs, player, playingTurnNumber, turnStartHp, slAttempt);
                     foreach (PotionDecision d in potionDecisions)
                     {
                         if (!turnPotionEvalIndex.ContainsKey(d.Potion.Id))
@@ -526,6 +611,7 @@ public static class BenchmarkCombatDriver
                 {
                     encounter = turnEncounter,
                     turn = playingTurnNumber,
+                    sl_attempt = slAttempt,
                     pred_hp_lost = predHpLost,
                     pred_enemy_hp_lost = predEnemyHpLost,
                     pred_tag = lastPredTag,
@@ -535,6 +621,9 @@ public static class BenchmarkCombatDriver
                     end_block = endBlock,
                     end_hp = endHp
                 });
+
+                bool hadFairyStart = player.Potions.Any(p => p != null && p.Id.Entry.Contains("FAIRY", StringComparison.OrdinalIgnoreCase));
+                bool hadLizardTailStart = HasUnusedLizardTail(player);
 
                 pendingTurn = new PendingTurnAudit(
                     Encounter: turnEncounter,
@@ -549,7 +638,10 @@ public static class BenchmarkCombatDriver
                     Relics: turnRelics,
                     HadPotions: turnHadPotions,
                     UsedAnyPotion: usedPotionsArr.Length > 0,
-                    PotionsEval: turnPotionEvalRecords.ToArray());
+                    PotionsEval: turnPotionEvalRecords.ToArray(),
+                    HadFairyAtStart: hadFairyStart,
+                    HadLizardTailAtStart: hadLizardTailStart,
+                    SlAttempt: slAttempt);
 
                 // Early lethal abort (before EndTurn deletes the save or triggers GameOver!)
                 if (canRetryOnDeath &&
@@ -594,7 +686,8 @@ public static class BenchmarkCombatDriver
         if (earlyLethalAbort)
         {
             int curHp = Math.Max(0, player.Creature.CurrentHp);
-            return new AttemptResult(AttemptOutcome.EarlyLethalAbort, combatStartHp, curHp, Math.Max(0, combatStartHp - curHp), turnCount, pendingTurn, activeProfile.Name);
+            int curPots = player.Potions.Count(p => p != null);
+            return new AttemptResult(AttemptOutcome.EarlyLethalAbort, combatStartHp, curHp, Math.Max(0, combatStartHp - curHp), turnCount, pendingTurn, activeProfile.Name, curPots, attemptPredErrCount, slAttempt);
         }
 
         Watchdog.Current?.Reset("[Bench] Waiting for combat to finish");
@@ -606,8 +699,9 @@ public static class BenchmarkCombatDriver
 
         int finalCombatHp = Math.Max(0, player.Creature.CurrentHp);
         int hpLost = Math.Max(0, combatStartHp - finalCombatHp);
+        int finalPotsLeft = player.Potions.Count(p => p != null);
         bool won = !player.Creature.IsDead && !(runState?.IsGameOver ?? false);
-        return new AttemptResult(won ? AttemptOutcome.Won : AttemptOutcome.Died, combatStartHp, finalCombatHp, hpLost, turnCount, pendingTurn, activeProfile.Name);
+        return new AttemptResult(won ? AttemptOutcome.Won : AttemptOutcome.Died, combatStartHp, finalCombatHp, hpLost, turnCount, pendingTurn, activeProfile.Name, finalPotsLeft, attemptPredErrCount, slAttempt);
     }
 
     private static async Task<bool> ReloadCachedCombatAsync(SerializableRun cachedSave, CancellationToken ct)
@@ -682,14 +776,33 @@ public static class BenchmarkCombatDriver
         IReadOnlyList<RelicSnapshot> Relics,
         bool HadPotions,
         bool UsedAnyPotion,
-        object[] PotionsEval);
+        object[] PotionsEval,
+        bool HadFairyAtStart = false,
+        bool HadLizardTailAtStart = false,
+        int SlAttempt = 0);
+
+    private static bool HasUnusedLizardTail(Player? player)
+    {
+        if (player == null) return false;
+        try
+        {
+            return player.Relics
+                .OfType<MegaCrit.Sts2.Core.Models.Relics.LizardTail>()
+                .Any(lt => !lt.WasUsed);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     private static void RecordTurnStart(
         CombatSnapshot snap,
         CombatState cs,
         Player player,
         int turnNumber,
-        int startHp)
+        int startHp,
+        int slAttempt)
     {
         try
         {
@@ -752,6 +865,7 @@ public static class BenchmarkCombatDriver
                 room_type = snap.RoomTypeTag,
                 round = snap.RoundNumber,
                 turn = turnNumber,
+                sl_attempt = slAttempt,
                 hp = startHp,
                 max_hp = snap.PlayerMaxHp,
                 block = snap.PlayerBlock,
@@ -782,15 +896,28 @@ public static class BenchmarkCombatDriver
         return id;
     }
 
-    private static void ResolvePendingTurn(PendingTurnAudit pending, int currentHp, bool combatWon, bool playerDied)
+    private static void ResolvePendingTurn(
+        PendingTurnAudit pending,
+        int currentHp,
+        bool combatWon,
+        bool playerDied,
+        Player? currentPlayer,
+        int slAttempt,
+        ref int attemptPredErrCount)
     {
         int actualHpLost = pending.StartHp - currentHp;
         int adjPredHpLost = playerDied && pending.PredEnemyHpLost > pending.EndHp
             ? (pending.StartHp - pending.EndHp) + Math.Min(pending.EndHp, pending.PredEnemyHpLost)
             : pending.PredHpLost;
 
+        bool nowHasFairy = currentPlayer?.Potions.Any(p => p != null && p.Id.Entry.Contains("FAIRY", StringComparison.OrdinalIgnoreCase)) ?? false;
+        bool nowHasUnusedLizardTail = HasUnusedLizardTail(currentPlayer);
+        bool revived = ((pending.HadFairyAtStart && !nowHasFairy) || (pending.HadLizardTailAtStart && !nowHasUnusedLizardTail)) &&
+                       currentHp > 0 &&
+                       (pending.PredEnemyHpLost >= pending.EndHp || currentHp > pending.EndHp);
+
         int effectiveActual = actualHpLost;
-        if (combatWon)
+        if (combatWon && !revived)
         {
             int predictedPreHealHp = Math.Max(0, pending.StartHp - adjPredHpLost);
             int appliedPostCombatHeal = pending.Relics.Count > 0
@@ -814,11 +941,11 @@ public static class BenchmarkCombatDriver
         }
 
         int hpErr = effectiveActual - adjPredHpLost;
-        bool countAsPredErr = Math.Abs(hpErr) >= 3;
+        bool countAsPredErr = !revived && Math.Abs(hpErr) >= 3;
         if (countAsPredErr)
         {
-            BenchmarkConfig.PredErrorTurnCount++;
-            AutoSlayLog.Warn($"[Bench.PredErr] {pending.Encounter} T{pending.Turn} pred={adjPredHpLost} actual={effectiveActual} err={hpErr:+#;-#;0} actions=[{string.Join(",", pending.Actions)}]");
+            attemptPredErrCount++;
+            AutoSlayLog.Warn($"[Bench.PredErr] {pending.Encounter} T{pending.Turn} (sl={slAttempt}) pred={adjPredHpLost} actual={effectiveActual} err={hpErr:+#;-#;0} actions=[{string.Join(",", pending.Actions)}]");
         }
 
         bool includePotionsEval = pending.HadPotions && (effectiveActual >= 8 || pending.UsedAnyPotion);
@@ -826,6 +953,8 @@ public static class BenchmarkCombatDriver
         {
             encounter = pending.Encounter,
             turn = pending.Turn,
+            sl_attempt = slAttempt,
+            revived,
             pred_hp_lost = adjPredHpLost,
             actual_hp_lost = effectiveActual,
             raw_actual_hp_lost = actualHpLost,

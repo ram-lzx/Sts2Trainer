@@ -26,6 +26,7 @@ using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.ValueProps;
 using Sts2Trainer.Core;
 using Sts2Trainer.Core.Overworld;
+using Sts2Trainer.Settings;
 
 namespace Sts2Trainer.State;
 
@@ -1075,7 +1076,7 @@ public static class StateReader
             ? Benchmark.BenchmarkConfig.ClairvoyantMode
             : Settings.ModSettingsStore.Instance.EnableClairvoyantLookahead;
 
-        var nextTurnPredictions = new Dictionary<int, (IReadOnlyList<AttackHitGroup> Hits, string Summary)>();
+        var nextTurnPredictions = new Dictionary<int, (IReadOnlyList<AttackHitGroup> Hits, string Summary, IReadOnlyList<AttackHitGroup>? TurnAfterNextHits, bool HasTurnAfterNext)>();
         if (clairvoyantMode && player.RunState?.Rng?.MonsterAi != null)
         {
             try
@@ -1169,8 +1170,51 @@ public static class StateReader
                                 }
                             }
 
+                            // True 3-Turn Monster AI: advance the same cloned MonsterAi RNG 1 more move step for T+2
+                            IReadOnlyList<AttackHitGroup>? t2Hits = null;
+                            bool hasT2 = false;
+                            try
+                            {
+                                MonsterState cur2 = predictedMove;
+                                MoveState? predictedMove2 = null;
+                                for (int guard2 = 0; guard2 < 16; guard2++)
+                                {
+                                    string nextId2 = cur2.GetNextState(e, clonedMonsterAi);
+                                    if (string.IsNullOrEmpty(nextId2) || !machine.States.TryGetValue(nextId2, out MonsterState? nextState2))
+                                    {
+                                        break;
+                                    }
+                                    cur2 = nextState2;
+                                    if (cur2.IsMove && cur2 is MoveState ms2)
+                                    {
+                                        predictedMove2 = ms2;
+                                        break;
+                                    }
+                                }
+                                if (predictedMove2 != null)
+                                {
+                                    var t2List = new List<AttackHitGroup>();
+                                    if (predictedMove2.Intents != null)
+                                    {
+                                        foreach (AbstractIntent intent2 in predictedMove2.Intents)
+                                        {
+                                            if (intent2 is AttackIntent ai2)
+                                            {
+                                                int single2 = 0;
+                                                int repeats2 = Math.Max(1, ai2.Repeats);
+                                                try { single2 = ai2.GetSingleDamage(allyTargets, e); } catch { single2 = 0; }
+                                                t2List.Add(new AttackHitGroup(Math.Max(0, single2 + nextStrDelta), repeats2));
+                                            }
+                                        }
+                                    }
+                                    t2Hits = t2List;
+                                    hasT2 = true;
+                                }
+                            }
+                            catch { }
+
                             string nextSummary = nextTags.Count > 0 ? string.Join("+", nextTags) : "未知";
-                            nextTurnPredictions[ei] = (nextHits, nextSummary);
+                            nextTurnPredictions[ei] = (nextHits, nextSummary, t2Hits, hasT2);
                         }
                     }
                     catch { }
@@ -1277,7 +1321,9 @@ public static class StateReader
                 NextTurnAttackHits: hasNextTurnPred ? nextPred.Hits : null,
                 NextTurnIntentSummary: hasNextTurnPred ? nextPred.Summary : "",
                 HasNextTurnPrediction: hasNextTurnPred,
-                FlutterStacks: SafePowerAmount<FlutterPower>(enemy)));
+                FlutterStacks: SafePowerAmount<FlutterPower>(enemy),
+                TurnAfterNextAttackHits: hasNextTurnPred ? nextPred.TurnAfterNextHits : null,
+                HasTurnAfterNextPrediction: hasNextTurnPred && nextPred.HasTurnAfterNext));
         }
 
         int floor = rs?.TotalFloor ?? 0;
@@ -1363,6 +1409,7 @@ public static class StateReader
         IClairvoyantRng? clairvoyantCardSelectRng = null;
         Dictionary<string, IReadOnlyList<CardSnapshot>>? clairvoyantPotionGeneratedCards = null;
         CardSnapshot? clairvoyantInfernalBladeCard = null;
+        IReadOnlyList<CardSnapshot>? clairvoyantStokeCards = null;
         if (clairvoyantMode)
         {
             const int MaxDrawStream = 18;
@@ -1378,30 +1425,7 @@ public static class StateReader
                     new MegaCrit.Sts2.Core.Random.Rng(player.RunState.Rng.CombatCardSelection.ToSerializable()));
             }
 
-            var streamModels = new List<CardModel>(MaxDrawStream);
-            try
-            {
-                foreach (CardModel cm in pcs.DrawPile.Cards)
-                {
-                    if (streamModels.Count >= MaxDrawStream) break;
-                    streamModels.Add(cm);
-                }
-                if (streamModels.Count < MaxDrawStream && pcs.DiscardPile.Cards.Count > 0 && player.RunState?.Rng?.Shuffle != null)
-                {
-                    var clonedShuffle = new MegaCrit.Sts2.Core.Random.Rng(player.RunState.Rng.Shuffle.ToSerializable());
-                    var discardCopy = pcs.DiscardPile.Cards.ToList();
-                    discardCopy.StableShuffle(clonedShuffle);
-                    foreach (CardModel cm in discardCopy)
-                    {
-                        if (streamModels.Count >= MaxDrawStream) break;
-                        streamModels.Add(cm);
-                    }
-                }
-                clairvoyantDrawStream = streamModels
-                    .Select(cm => ToCardSnapshot(cm, combatState, player, inHand: false, computeCombatStats: true))
-                    .ToList();
-            }
-            catch { }
+            clairvoyantDrawStream = BuildClairvoyantDrawStream(player, combatState, MaxDrawStream);
 
             try
             {
@@ -1496,6 +1520,49 @@ public static class StateReader
                             .Where(c => c.Type == CardType.Attack);
                         clairvoyantInfernalBladeCard = PreviewDistinctCards(atkPool, 1, applyPlayerAtkMods: true).FirstOrDefault();
                     }
+
+                    CardModel? stokeCard = pcs.Hand.Cards.FirstOrDefault(c =>
+                        c.Id.Entry.Equals("STOKE", StringComparison.OrdinalIgnoreCase));
+                    if (stokeCard != null)
+                    {
+                        int maxK = Math.Min(9, Math.Max(0, pcs.Hand.Cards.Count - 1));
+                        if (maxK > 0)
+                        {
+                            var stokeRng = new MegaCrit.Sts2.Core.Random.Rng(genRngState);
+                            var options = MegaCrit.Sts2.Core.Factories.CardFactory.FilterForCombat(
+                                player.Character.CardPool.GetUnlockedCards(unlockState, constraint)
+                                    .Where(c => c.IsAllowedInRun(player.RunState))).ToList();
+                            if (options.Count > 0)
+                            {
+                                var stokeList = new List<CardSnapshot>(maxK);
+                                double weakMult = playerPowers.Weak > 0 ? 0.75 : 1.0;
+                                bool stokeUp = stokeCard.IsUpgraded;
+                                for (int sk = 0; sk < maxK; sk++)
+                                {
+                                    CardModel? canonical = stokeRng.NextItem(options);
+                                    if (canonical == null) continue;
+                                    CardSnapshot s = ToCardSnapshot(canonical, combatState: null, player: player, inHand: false, computeCombatStats: false);
+                                    int adjDmg = (s.BaseDamage > 0 && !s.DamageEqualsCurrentBlock)
+                                        ? Math.Max(0, (int)Math.Floor((s.BaseDamage + (stokeUp ? s.UpgradeDamageDelta : 0) + playerPowers.Strength) * weakMult))
+                                        : s.BaseDamage;
+                                    int adjBlk = (s.EffectiveBlock > 0)
+                                        ? Math.Max(0, (int)Math.Floor((s.EffectiveBlock + (stokeUp ? s.UpgradeBlockDelta : 0) + playerPowers.Dexterity) * (playerPowers.Frail > 0 ? 0.75 : 1.0)))
+                                        : s.EffectiveBlock;
+                                    int adjCost = s.CostsX ? s.Cost : Math.Max(0, (s.BaseCost >= 0 ? s.BaseCost : s.Cost) + (stokeUp ? s.UpgradeCostDelta : 0));
+                                    stokeList.Add(s with
+                                    {
+                                        IsUpgraded = s.IsUpgraded || stokeUp,
+                                        Cost = adjCost,
+                                        BaseCost = adjCost,
+                                        BaseDamage = adjDmg,
+                                        EffectiveBlock = adjBlk,
+                                        IsPlayable = !s.Dynamics.HasFlag(CardDynamics.Unplayable)
+                                    });
+                                }
+                                clairvoyantStokeCards = stokeList;
+                            }
+                        }
+                    }
                 }
                 catch { }
             }
@@ -1544,7 +1611,42 @@ public static class StateReader
             ClairvoyantShuffleRng: clairvoyantShuffleRng,
             ClairvoyantCardSelectRng: clairvoyantCardSelectRng,
             ClairvoyantPotionGeneratedCards: clairvoyantPotionGeneratedCards,
-            ClairvoyantInfernalBladeCard: clairvoyantInfernalBladeCard);
+            ClairvoyantInfernalBladeCard: clairvoyantInfernalBladeCard,
+            ClairvoyantStokeCards: clairvoyantStokeCards);
+    }
+
+    public static IReadOnlyList<CardSnapshot> BuildClairvoyantDrawStream(Player player, CombatState? combatState, int maxCards = 18)
+    {
+        var pcs = player.PlayerCombatState;
+        if (pcs == null || maxCards <= 0) return Array.Empty<CardSnapshot>();
+
+        var streamModels = new List<CardModel>(maxCards);
+        try
+        {
+            foreach (CardModel cm in pcs.DrawPile.Cards)
+            {
+                if (streamModels.Count >= maxCards) break;
+                streamModels.Add(cm);
+            }
+            if (streamModels.Count < maxCards && pcs.DiscardPile.Cards.Count > 0 && player.RunState?.Rng?.Shuffle != null)
+            {
+                var clonedShuffle = new MegaCrit.Sts2.Core.Random.Rng(player.RunState.Rng.Shuffle.ToSerializable());
+                var discardCopy = pcs.DiscardPile.Cards.ToList();
+                discardCopy.StableShuffle(clonedShuffle);
+                foreach (CardModel cm in discardCopy)
+                {
+                    if (streamModels.Count >= maxCards) break;
+                    streamModels.Add(cm);
+                }
+            }
+            return streamModels
+                .Select(cm => ToCardSnapshot(cm, combatState, player, inHand: false, computeCombatStats: true))
+                .ToList();
+        }
+        catch
+        {
+            return Array.Empty<CardSnapshot>();
+        }
     }
 
     private sealed class Sts2ClairvoyantRng : IClairvoyantRng
@@ -2182,9 +2284,66 @@ public static class StateReader
         string? lostRelicDesc = null;
         string? lostPotionId = null;
         string? lostPotionTitle = null;
+        string clairvoyantPreview = string.Empty;
+        bool clairvoyantActive = Benchmark.BenchmarkConfig.IsEnabled
+            ? Benchmark.BenchmarkConfig.ClairvoyantMode
+            : ModSettingsStore.Instance.EnableClairvoyantLookahead;
 
         try
         {
+            if (clairvoyantActive && eventModel is MegaCrit.Sts2.Core.Models.Events.TinkerTime && !opt.IsProceed && !opt.IsLocked && eventModel.Rng != null)
+            {
+                string keyUp = (opt.TextKey ?? string.Empty).ToUpperInvariant();
+                MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect[]? riderPool = null;
+                if (keyUp.Contains("CHOOSE_CARD_TYPE.OPTIONS.ATTACK"))
+                {
+                    riderPool = new[]
+                    {
+                        MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Sapping,
+                        MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Violence,
+                        MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Choking
+                    };
+                }
+                else if (keyUp.Contains("CHOOSE_CARD_TYPE.OPTIONS.SKILL"))
+                {
+                    riderPool = new[]
+                    {
+                        MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Energized,
+                        MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Wisdom,
+                        MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Chaos
+                    };
+                }
+                else if (keyUp.Contains("CHOOSE_CARD_TYPE.OPTIONS.POWER"))
+                {
+                    riderPool = new[]
+                    {
+                        MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Expertise,
+                        MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Curious,
+                        MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Improvement
+                    };
+                }
+
+                if (riderPool != null)
+                {
+                    var clonedRng = new MegaCrit.Sts2.Core.Random.Rng(eventModel.Rng.ToSerializable());
+                    var picked = riderPool.TakeRandom(2, clonedRng)
+                        .Select(r => r switch
+                        {
+                            MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Sapping => "虚弱易伤",
+                            MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Violence => "三段",
+                            MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Choking => "窒息",
+                            MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Energized => "+2费",
+                            MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Wisdom => "抽3",
+                            MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Chaos => "混沌",
+                            MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Expertise => "+2力敏",
+                            MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Curious => "减1费",
+                            MegaCrit.Sts2.Core.Models.Events.TinkerTime.RiderEffect.Improvement => "升级",
+                            _ => r.ToString()
+                        });
+                    clairvoyantPreview = $"[辉眼: 词条可选 {string.Join(" / ", picked)}]";
+                }
+            }
+
             if (eventModel is MegaCrit.Sts2.Core.Models.Events.RelicTrader trader && !opt.IsProceed && !opt.IsLocked)
             {
                 int tradeIdx = index;
@@ -2263,7 +2422,8 @@ public static class StateReader
             LostRelicDescription: lostRelicDesc,
             LostPotionId: lostPotionId,
             LostPotionTitle: lostPotionTitle,
-            TextKey: opt.TextKey ?? string.Empty);
+            TextKey: opt.TextKey ?? string.Empty,
+            ClairvoyantPreview: clairvoyantPreview);
     }
 
     private static string SafeFormat(Func<string> getter, string fallback)

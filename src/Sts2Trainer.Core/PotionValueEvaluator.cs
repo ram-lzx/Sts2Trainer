@@ -595,19 +595,25 @@ public static class PotionValueEvaluator
                     }
                 }
 
-                // Act 3 Boss race EV (BOTH F48 Boss #1 & F49 Boss #2): don't hoard 20-dmg potions to death!
-                if (snap.RoomTypeTag == "Boss" && snap.ActIndex >= 2 && !id.Contains("FOUL_POTION"))
+                // Act 2/3 Boss race EV (F48 Boss #1, F49 Boss #2, and Act 2 Boss for POTION_SHAPED_ROCK): don't hoard damage potions to death!
+                bool isPotShapedRock = id.Contains("POTION_SHAPED_ROCK");
+                if (snap.RoomTypeTag == "Boss" &&
+                    (snap.ActIndex >= 2 || (snap.ActIndex == 1 && isPotShapedRock)) &&
+                    !id.Contains("FOUL_POTION"))
                 {
                     bool isHighHpRaceBoss = snap.EncounterId.Contains("AEONGLASS", StringComparison.OrdinalIgnoreCase) ||
                                             snap.EncounterId.Contains("QUEEN", StringComparison.OrdinalIgnoreCase) ||
                                             snap.EncounterId.Contains("TEST_SUBJECT", StringComparison.OrdinalIgnoreCase) ||
-                                            totalEnemyHp >= 150;
+                                            totalEnemyHp >= 150 ||
+                                            isPotShapedRock;
                     bool bossRaceTrigger = bestHpLost >= snap.PlayerHp ||
                                            snap.PlayerHp <= snap.PlayerMaxHp * 0.55 ||
                                            snap.RoundNumber >= 3;
                     if (isHighHpRaceBoss && bossRaceTrigger)
                     {
-                        double raceEv = Math.Max(totalPotDmg * 0.28, potDmg * 0.45) + orniBonus;
+                        double raceMultTotal = isPotShapedRock ? 0.35 : 0.28;
+                        double raceMultSingle = isPotShapedRock ? 0.50 : 0.45;
+                        double raceEv = Math.Max(totalPotDmg * raceMultTotal, potDmg * raceMultSingle) + orniBonus;
                         if (bestHpLost >= snap.PlayerHp && totalEnemyHp > 0 && totalPotDmg >= totalEnemyHp * 0.35)
                         {
                             raceEv = Math.Max(raceEv, 24.0 + orniBonus);
@@ -615,7 +621,7 @@ public static class PotionValueEvaluator
                         if (raceEv > ev)
                         {
                             ev = raceEv;
-                            reasonTag = $"Act3 Boss竞速补{potDmg}伤压缩回合";
+                            reasonTag = $"Boss竞速补{potDmg}伤压缩回合";
                         }
                     }
                 }
@@ -828,19 +834,30 @@ public static class PotionValueEvaluator
 
             // E.8) Temporary 1-turn Buff Potions (SPEED_POTION, FLEX_POTION) & GIGANTIFICATION_POTION
             // NEVER treat 1-turn temporary Strength/Dexterity as multi-turn permanent scaling!
-            if (isTempDex && p.Dexterity > 0 && bestHpLost > 0 && affordableBlockPlays > 0)
+            bool speedDrawCanFindBlock = isTempDex && p.Dexterity > 0 &&
+                snap.RoomTypeTag is "Boss" or "Elite" && bestHpLost >= 10 &&
+                snap.Hand.Any(c => c.IsPlayable && c.DrawAmount > 0 && !snap.PlayerPowers.NoDraw && (c.CostsX || c.Cost <= snap.Energy)) &&
+                snap.DrawPile.Any(c => c.EffectiveBlock > 0 || c.Roles.HasFlag(CardRoles.Block));
+            if (isTempDex && p.Dexterity > 0 && bestHpLost > 0 && (affordableBlockPlays > 0 || speedDrawCanFindBlock))
             {
-                int rawSaved = Math.Min(bestHpLost, tempDexExtraBlk);
+                int effectiveTempDexBlk = affordableBlockPlays > 0
+                    ? tempDexExtraBlk
+                    : Math.Max(tempDexExtraBlk, p.Dexterity * barkMult);
+                int rawSaved = Math.Min(bestHpLost, effectiveTempDexBlk);
                 int minSpeedSave = (snap.RoomTypeTag is "Boss" or "Elite" && bestHpLost >= 10) ? 4 : 6;
                 if (rawSaved >= minSpeedSave)
                 {
                     int effSaved = snap.RoomTypeTag == "Monster"
                         ? Math.Max(0, rawSaved - Math.Min(rawSaved, snap.PostCombatHeal / 2))
                         : rawSaved;
-                    if (effSaved > 0 && effSaved + orniBonus > ev)
+                    double speedBossBonus = (snap.RoomTypeTag is "Boss" or "Elite" && bestHpLost >= 10) ? 2.5 : 0.0;
+                    double speedEv = effSaved + speedBossBonus + orniBonus;
+                    if (effSaved > 0 && speedEv > ev)
                     {
-                        ev = effSaved + orniBonus;
-                        reasonTag = $"当轮+{p.Dexterity * barkMult}临时敏×{affordableBlockPlays}防牌约省{rawSaved}血";
+                        ev = speedEv;
+                        reasonTag = affordableBlockPlays > 0
+                            ? $"当轮+{p.Dexterity * barkMult}临时敏×{affordableBlockPlays}防牌约省{rawSaved}血"
+                            : $"当轮+{p.Dexterity * barkMult}临时敏(过牌找防)约省{rawSaved}血";
                     }
                 }
             }
@@ -1368,6 +1385,14 @@ public static class PotionValueEvaluator
                 bestHpLost < snap.PlayerHp &&
                 (id.Contains("SHACKLING") || id.Contains("GHOST_IN_A_JAR") || id.Contains("BEETLE_JUICE"));
             double effectiveThreshold = isBossOpeningChipGuard ? Math.Max(threshold, 12.0) : threshold;
+            if (isTempDex && snap.RoomTypeTag is "Boss" or "Elite" && bestHpLost >= 15)
+            {
+                effectiveThreshold *= 0.85;
+            }
+            if (effProfile.HoldPotionsEarlyActive && snap.RoundNumber <= 2 && bestHpLost < snap.PlayerHp && !twoTurnLethalCrisis)
+            {
+                effectiveThreshold = Math.Max(effectiveThreshold, GetBaseValue(tier) * effProfile.BossPotionThresholdMult);
+            }
 
             bool shouldUse = ev >= effectiveThreshold && ev > orniBonus + 0.5;
             string reason = shouldUse

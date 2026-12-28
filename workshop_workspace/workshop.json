@@ -1,8 +1,8 @@
 {
   "title": "Sts2Trainer - 模块化战术教练 (局内牌序 / 协同抓牌 / 路线事件 / 可选辉眼与AI)",
-  "description": "Modular Slay the Spire 2 tactical coach (v4.1.0): A10 dual-Boss verified Power-aware Pareto turn solver, dual-source synergy draft ranker, DAG map route & event/rest/shop advisor, optional 2-turn Clairvoyant lookahead mode (default OFF), and optional streaming AI.",
+  "description": "Modular Slay the Spire 2 tactical coach (v4.4.0): A10 dual-Boss verified Power-aware Pareto turn solver, dual-source synergy draft ranker, DAG map route & event/rest/shop advisor (with live Shop UI & Act 3 clearance), optional 2/3-turn Clairvoyant lookahead (with Crystal Sphere & TinkerTime previews, default OFF), and optional streaming AI.",
   "visibility": "public",
-  "changeNote": "v4.1.0 (L2 Layer 2): Upgraded opt-in Clairvoyant mode (default OFF, zero-cheat by default) with 2-turn cross-turn rollout search, exact read-only next-turn monster MoveState prediction (via cloned MonsterAi RNG + Aeonglass/Queen buff deltas), 18-card draw stream, Barricade/Pyre/Pocketwatch/Plating carryover, safe-stall Feed MaxHP optimization, optimal Headbutt discard-to-top selection linkage, and 2-turn lethal crisis potion awareness.",
+  "changeNote": "v4.4.0: Fixed ENTHRALLED+BOUND 5E deadlock, GAMBLING_CHIP/GAMBLERS_BREW empty discards (+Clairvoyant greedy mulligan), Warlord/Forgotten Grave curse pricing & MIGHTY_WEAPON 2-Dazed penalty, SPEED_POTION/POTION_SHAPED_ROCK Boss race EV, fake revive/SL pred errors; added Crystal Sphere Clairvoyant solver + live overlay, TinkerTime rider preview, STOKE real-card Clairvoyant generation, true 3-turn MonsterAi prediction, 8-profile Boss S/L + F48 HP-saving S/L, Seal of Gold shop reserve, Act 3 F40+ clearance, NFakeMerchant purchasing, and live Shop overlay with slot badges.",
   "tags": [],
   "dependencies": [],
   "contentDescriptors": []

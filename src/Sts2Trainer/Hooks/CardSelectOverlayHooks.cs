@@ -211,12 +211,46 @@ public static class CardSelectOverlayHooks
         string promptText = SafePromptText(_activeHandPrefs);
         string intent = ClassifyHandSelectIntent(sourceId, promptText, _activeHandMode);
 
+        var handSnaps = holders.Select(h => StateReader.ToCardSnapshot(h.CardModel!, cs, player, inHand: true)).ToList();
         var scored = new List<(NHandCardHolder Holder, CardSnapshot Snap, double Score, string Reason)>();
-        foreach (NHandCardHolder holder in holders)
+        bool isLiveClairvoyantMulligan = intent == "discard" &&
+            ModSettingsStore.Instance.EnableClairvoyantLookahead && cs != null &&
+            (sourceId.Contains("GAMBLING_CHIP") || sourceId.Contains("GAMBLERS_BREW"));
+
+        HashSet<int>? clairvoyantPickSet = null;
+        string mulliganHintSuffix = "";
+        if (isLiveClairvoyantMulligan)
         {
+            var upcoming = StateReader.BuildClairvoyantDrawStream(player, cs, maxCards: holders.Count);
+            var picks = CardSelectionScorer.ChooseClairvoyantMulliganIndices(
+                handSnaps, upcoming, energyNow, incoming, Math.Min(_activeHandPrefs.MaxSelect, holders.Count), _activeHandPrefs.MinSelect);
+            clairvoyantPickSet = new HashSet<int>(picks);
+            mulliganHintSuffix = picks.Count > 0
+                ? $" [辉眼换牌: 推荐弃{picks.Count}张]"
+                : " [辉眼换牌: 建议全留]";
+        }
+
+        for (int hi = 0; hi < holders.Count; hi++)
+        {
+            NHandCardHolder holder = holders[hi];
             CardModel model = holder.CardModel!;
-            CardSnapshot cardSnap = StateReader.ToCardSnapshot(model, cs, player, inHand: true, computeUpgradeDelta: intent == "upgrade");
-            var (sc, reason) = ScoreCardForIntent(intent, cardSnap, energyNow, incoming, totalDamageCards, enemiesAlive, player, cs, null);
+            CardSnapshot cardSnap = intent == "upgrade"
+                ? StateReader.ToCardSnapshot(model, cs, player, inHand: true, computeUpgradeDelta: true)
+                : handSnaps[hi];
+            var (sc, reason) = ScoreCardForIntent(intent, cardSnap, energyNow, incoming, totalDamageCards, enemiesAlive, player, cs, null, handSnaps);
+            if (clairvoyantPickSet != null)
+            {
+                if (clairvoyantPickSet.Contains(hi))
+                {
+                    sc += 100.0;
+                    reason = "辉眼推荐弃置(后牌更优)";
+                }
+                else
+                {
+                    sc -= 50.0;
+                    reason = "辉眼建议保留";
+                }
+            }
             scored.Add((holder, cardSnap, sc, reason));
         }
 
@@ -230,15 +264,27 @@ public static class CardSelectOverlayHooks
         _handSelectOverlay = new CardSelectHintOverlay();
         Node? parent = (Node?)NCombatRoom.Instance ?? hand;
         parent.AddChild(_handSelectOverlay.RootNode);
-        _handSelectOverlay.UpdateHints(FormatIntentLabel(intent), items);
+        _handSelectOverlay.UpdateHints(FormatIntentLabel(intent) + mulliganHintSuffix, items);
 
         if (InGameHighlighter.IsActive)
         {
             InGameHighlighter.ClearHandHighlights(hand);
-            int highlightCount = Math.Max(1, Math.Min(_activeHandPrefs.MinSelect, ordered.Count));
-            for (int i = 0; i < highlightCount; i++)
+            if (clairvoyantPickSet != null)
             {
-                InGameHighlighter.HighlightRecommended(ordered[i].Holder, i == 0 ? "★ 推荐" : $"★ #{i + 1}");
+                int rankIdx = 0;
+                foreach (int pi in clairvoyantPickSet.OrderByDescending(i => scored[i].Score))
+                {
+                    rankIdx++;
+                    InGameHighlighter.HighlightRecommended(holders[pi], $"★ 弃#{rankIdx}");
+                }
+            }
+            else
+            {
+                int highlightCount = Math.Max(1, Math.Min(_activeHandPrefs.MinSelect, ordered.Count));
+                for (int i = 0; i < highlightCount; i++)
+                {
+                    InGameHighlighter.HighlightRecommended(ordered[i].Holder, i == 0 ? "★ 推荐" : $"★ #{i + 1}");
+                }
             }
         }
     }
@@ -448,7 +494,8 @@ public static class CardSelectOverlayHooks
         bool enemiesAlive,
         Player player,
         CombatState? cs,
-        string? preferredHeadbuttId)
+        string? preferredHeadbuttId,
+        IReadOnlyList<CardSnapshot>? handSnaps = null)
     {
         switch (intent)
         {
@@ -462,7 +509,16 @@ public static class CardSelectOverlayHooks
             }
             case "discard":
             {
-                double sc = CardSelectionScorer.ScoreForDiscardHand(c, energyNow, incomingDamage);
+                bool hasStrongerBlock = handSnaps != null && handSnaps.Any(o =>
+                    !ReferenceEquals(o, c) &&
+                    o.EffectiveBlock > c.EffectiveBlock &&
+                    o.EffectiveBlock >= 7);
+                int sameIdCount = handSnaps != null
+                    ? handSnaps.Count(o => o.Id.Equals(c.Id, StringComparison.OrdinalIgnoreCase))
+                    : 1;
+                int deckSz = player.Deck.Cards.Count;
+                int actIdx = (player.RunState as MegaCrit.Sts2.Core.Runs.RunState)?.CurrentActIndex ?? 0;
+                double sc = CardSelectionScorer.ScoreForDiscardHand(c, energyNow, incomingDamage, hasStrongerBlock, deckSz, actIdx, sameIdCount);
                 string r = c.Roles.HasFlag(CardRoles.Sly) ? "触发狡诈白嫖"
                     : (c.Category is CardCategory.Status or CardCategory.Curse ? "丢弃废牌" : "置换低效牌");
                 return (sc, r);

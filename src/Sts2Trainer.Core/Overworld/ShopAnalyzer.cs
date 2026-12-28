@@ -47,6 +47,10 @@ public sealed record ShopPurchaseDecision(
 /// </summary>
 public static class ShopAnalyzer
 {
+    public static int GetBuyThreshold(int actIndex, int floor) => (actIndex >= 2 && floor >= 40) ? 52 : 66;
+
+    public static int GetGoldReserve(bool hasSealOfGold, int actIndex) => hasSealOfGold ? (actIndex >= 2 ? 30 : 45) : 0;
+
     public static IReadOnlyList<ShopItemEvaluation> EvaluateAllCandidates(
         IReadOnlyList<ShopItemCandidate> items,
         IReadOnlyList<CardSnapshot> currentDeck,
@@ -58,11 +62,20 @@ public static class ShopAnalyzer
         int maxPotionSlots,
         int postCombatHeal = 0,
         string? actBossId = null,
-        int ascensionLevel = 0)
+        int ascensionLevel = 0,
+        bool hasSealOfGold = false,
+        int floor = 0,
+        int maxEnergy = 3)
     {
         if (items.Count == 0) return Array.Empty<ShopItemEvaluation>();
 
         double priceMult = ascensionLevel >= 6 ? 1.25 : 1.0; // A6 Inflation
+        int reserve = GetGoldReserve(hasSealOfGold, actIndex);
+        int spendableGold = Math.Max(0, gold - reserve);
+        bool isAct3Clearance = actIndex >= 2 && floor >= 40;
+        int removalMaxCost = (int)Math.Round((isAct3Clearance ? 200 : 125) * priceMult);
+        int basicRemovalMaxCost = (int)Math.Round((isAct3Clearance ? 200 : 100) * priceMult);
+
         int curses = currentDeck.Count(c => c.Category == CardCategory.Curse);
         int basicStrikes = currentDeck.Count(c => c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase));
         int basicDefends = currentDeck.Count(c => c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase));
@@ -97,6 +110,7 @@ public static class ShopAnalyzer
             }
         }
 
+        int buyThreshold = GetBuyThreshold(actIndex, floor);
         var results = new List<ShopItemEvaluation>(items.Count);
         foreach (ShopItemCandidate item in items)
         {
@@ -106,15 +120,15 @@ public static class ShopAnalyzer
             switch (item.Kind)
             {
                 case ShopItemKind.CardRemoval:
-                    if (curses > 0 && item.Cost <= (int)Math.Round(125 * priceMult))
+                    if (curses > 0 && item.Cost <= removalMaxCost)
                     {
                         score = 92;
-                        reason = "优先清除诅咒牌，显著提升手牌质量";
+                        reason = isAct3Clearance ? "终局清仓：优先清除诅咒牌" : "优先清除诅咒牌，显著提升手牌质量";
                     }
-                    else if ((basicStrikes >= 3 || basicDefends >= 4) && item.Cost <= (int)Math.Round(100 * priceMult) && currentDeck.Count >= 11)
+                    else if ((basicStrikes >= 3 || basicDefends >= 4) && item.Cost <= basicRemovalMaxCost && currentDeck.Count >= 11)
                     {
                         score = 76;
-                        reason = "低价删基础牌精简次轮循环";
+                        reason = isAct3Clearance ? "终局清仓：删基础牌压缩决战循环" : "低价删基础牌精简次轮循环";
                     }
                     break;
 
@@ -128,11 +142,12 @@ public static class ShopAnalyzer
                         actIndex,
                         playerHp,
                         playerMaxHp,
-                        postCombatHeal);
+                        postCombatHeal,
+                        maxEnergy);
 
                     if (relicVal >= 72)
                     {
-                        score = relicVal - (item.Cost >= (int)Math.Round(230 * priceMult) ? 5 : 0);
+                        score = relicVal - (item.Cost >= (int)Math.Round(230 * priceMult) && !isAct3Clearance ? 5 : 0);
                         reason = $"高契合永久遗物(评估{relicVal})，全流程复利";
                     }
                     else
@@ -146,7 +161,7 @@ public static class ShopAnalyzer
                 case ShopItemKind.Card:
                     if (cardScores.TryGetValue(item.Index, out int draftScore))
                     {
-                        if (draftScore >= 66)
+                        if (draftScore >= buyThreshold)
                         {
                             score = draftScore + (item.Cost <= (int)Math.Round(60 * priceMult) ? 6 : 0);
                             reason = $"高协同核心卡(评分{draftScore})，值得用金币直购";
@@ -163,18 +178,40 @@ public static class ShopAnalyzer
                     if (currentPotionCount < maxPotionSlots && item.Potion != null)
                     {
                         PotionTier tier = PotionValueEvaluator.ClassifyTier(item.Potion);
-                        if (tier == PotionTier.S && item.Cost <= (int)Math.Round(110 * priceMult))
+                        bool isUsefulBossPot =
+                            item.Potion.Heal > 0 || item.Potion.Block > 0 || item.Potion.Plating > 0 ||
+                            item.Potion.Buffer > 0 || item.Potion.GrantsIntangibleOrBuffer || item.Potion.Weak > 0 ||
+                            item.Potion.StrengthDown > 0 || item.Potion.Strength > 0 || item.Potion.Ritual > 0 ||
+                            item.Potion.Draw > 0 || item.Potion.Energy > 0 || item.Potion.Thorns > 0 ||
+                            item.Potion.Damage > 0;
+                        if (tier == PotionTier.S && item.Cost <= (int)Math.Round((isAct3Clearance ? 140 : 110) * priceMult))
                         {
                             score = hpRatio < 0.60 ? 86 : 75;
                             reason = "S级决胜保命药水，性价比极高";
                         }
-                        else if (tier == PotionTier.A && item.Cost <= (int)Math.Round(85 * priceMult) && (actIndex >= 1 || hpRatio < 0.65))
+                        else if (tier == PotionTier.A && item.Cost <= (int)Math.Round((isAct3Clearance ? 110 : 85) * priceMult) && (actIndex >= 1 || hpRatio < 0.65))
                         {
-                            score = 70;
+                            score = isAct3Clearance && isUsefulBossPot ? 70 : 70;
                             reason = "A级精英/Boss 战力药水";
+                        }
+                        else if (isAct3Clearance && isUsefulBossPot && tier == PotionTier.B && item.Cost <= (int)Math.Round(90 * priceMult))
+                        {
+                            score = 62;
+                            reason = "终局清仓补齐B级Boss实战药水";
                         }
                     }
                     break;
+            }
+
+            bool affordable = item.IsAffordable && item.Cost <= spendableGold;
+            if (affordable && score > 0)
+            {
+                score = Math.Min(99, score + Math.Clamp((int)Math.Round(score / Math.Max(40.0, item.Cost) * 2.0), 0, 3));
+            }
+            else if (reserve > 0 && item.Cost <= gold && item.Cost > spendableGold)
+            {
+                string reserveNote = $"需留{reserve}g给黄金印";
+                reason = string.IsNullOrEmpty(reason) ? reserveNote : $"{reason}（{reserveNote}）";
             }
 
             results.Add(new ShopItemEvaluation(
@@ -183,7 +220,7 @@ public static class ShopAnalyzer
                 item.Id,
                 item.Title,
                 item.Cost,
-                item.IsAffordable && item.Cost <= gold,
+                affordable,
                 score,
                 reason));
         }
@@ -202,16 +239,22 @@ public static class ShopAnalyzer
         int maxPotionSlots,
         int postCombatHeal = 0,
         string? actBossId = null,
-        int ascensionLevel = 0)
+        int ascensionLevel = 0,
+        bool hasSealOfGold = false,
+        int floor = 0,
+        int maxEnergy = 3)
     {
         IReadOnlyList<ShopItemEvaluation> evals = EvaluateAllCandidates(
             items, currentDeck, gold, actIndex, playerHp, playerMaxHp,
-            currentPotionCount, maxPotionSlots, postCombatHeal, actBossId, ascensionLevel);
+            currentPotionCount, maxPotionSlots, postCombatHeal, actBossId, ascensionLevel,
+            hasSealOfGold, floor, maxEnergy);
 
+        int buyThreshold = GetBuyThreshold(actIndex, floor);
+        int spendableGold = Math.Max(0, gold - GetGoldReserve(hasSealOfGold, actIndex));
         ShopItemEvaluation? best = null;
         foreach (ShopItemEvaluation e in evals)
         {
-            if (e.IsAffordable && e.Cost <= gold && e.Score >= 66 && (best == null || e.Score > best.Score))
+            if (e.IsAffordable && e.Cost <= spendableGold && e.Score >= buyThreshold && (best == null || e.Score > best.Score))
             {
                 best = e;
             }

@@ -25,7 +25,9 @@ using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Events;
 using MegaCrit.Sts2.Core.Nodes.Events.Custom;
+using MegaCrit.Sts2.Core.Nodes.Events.Custom.CrystalSphere;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using Sts2Trainer.Overworld;
 using MegaCrit.Sts2.Core.Nodes.Relics;
 using MegaCrit.Sts2.Core.Nodes.RestSite;
 using MegaCrit.Sts2.Core.Nodes.Rewards;
@@ -267,8 +269,6 @@ public static class BenchmarkHooks
 
     private static async Task HandleRealCombatRoomAsync(CancellationToken ct)
     {
-        RunState? initialRs = RunManager.Instance.DebugOnlyGetState();
-        AbstractRoom? initialRoom = initialRs?.CurrentRoom;
         bool won = false;
 
         void OnCombatWon(CombatRoom _)
@@ -281,21 +281,26 @@ public static class BenchmarkHooks
         {
             await BenchmarkCombatDriver.RunRealCombatAsync(ct);
 
-            // ALWAYS re-read live RunState & Player after potential S/L reload!
+            // Capture post-combat room AFTER potential S/L reload, and NEVER short-circuit on !IsInProgress
+            // because CombatManager flips IsInProgress=false before firing the CombatWon event!
+            RunState? postCombatRs = RunManager.Instance.DebugOnlyGetState();
+            AbstractRoom? postCombatRoom = postCombatRs?.CurrentRoom;
+            await WaitHelper.Until(() =>
+            {
+                RunState? curRs = RunManager.Instance.DebugOnlyGetState();
+                Player? curPlayer = curRs != null ? LocalContext.GetMe(curRs) : null;
+                return won ||
+                       curRs == null ||
+                       curRs.IsGameOver ||
+                       (curPlayer?.Creature.IsDead ?? false) ||
+                       (postCombatRoom != null && curRs.CurrentRoom != postCombatRoom);
+            },
+            ct,
+            TimeSpan.FromSeconds(10),
+            "Combat ended but neither won nor left the room");
+
             RunState? liveRs = RunManager.Instance.DebugOnlyGetState();
             Player? livePlayer = liveRs != null ? LocalContext.GetMe(liveRs) : null;
-            await WaitHelper.Until(() =>
-                won ||
-                (livePlayer?.Creature.IsDead ?? false) ||
-                liveRs == null ||
-                liveRs.CurrentRoom != initialRoom ||
-                !CombatManager.Instance.IsInProgress,
-                ct,
-                TimeSpan.FromSeconds(10),
-                "Combat ended but neither won nor left the room");
-
-            liveRs = RunManager.Instance.DebugOnlyGetState();
-            livePlayer = liveRs != null ? LocalContext.GetMe(liveRs) : null;
             if (!won && (livePlayer?.Creature.IsAlive ?? false) && !(liveRs?.IsGameOver ?? false))
             {
                 throw new InvalidOperationException("Combat ended without a win: the run left the room mid-fight");
@@ -1275,6 +1280,69 @@ public static class BenchmarkHooks
         }
         else if (UiHelper.FindFirst<NFakeMerchant>(eventRoom) is NFakeMerchant fakeMerchant)
         {
+            try
+            {
+                if (!fakeMerchant.Inventory.IsOpen && fakeMerchant.MerchantButton != null && fakeMerchant.MerchantButton.IsEnabled)
+                {
+                    await UiHelper.Click(fakeMerchant.MerchantButton);
+                    await WaitHelper.Until(() => fakeMerchant.Inventory.IsOpen, ct, TimeSpan.FromSeconds(5), "FakeMerchant inventory did not open");
+                    await Task.Delay(150, ct);
+                }
+
+                if (fakeMerchant.Inventory.IsOpen && fakeMerchant.Inventory.Inventory != null)
+                {
+                    var drainFn = ShopDrainField?.GetValue(null) as Func<Task, CancellationToken, Task>;
+                    for (int attempt = 0; attempt < 8; attempt++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        Player? p = StateReader.GetLocalPlayer();
+                        RunState? rsFm = p?.RunState as RunState;
+                        if (p == null || rsFm == null) break;
+
+                        List<NMerchantSlot> stocked = fakeMerchant.Inventory.GetAllSlots()
+                            .Where(s => s.Entry != null && s.Entry.IsStocked)
+                            .ToList();
+                        if (stocked.Count == 0) break;
+
+                        var cands = new List<ShopItemCandidate>(stocked.Count);
+                        for (int i = 0; i < stocked.Count; i++)
+                        {
+                            MerchantEntry entry = stocked[i].Entry;
+                            if (entry is MerchantRelicEntry re && re.Model != null)
+                            {
+                                string rTitle = SafeLoc(() => re.Model.Title.GetFormattedText(), re.Model.Id.Entry);
+                                string rDesc = SafeLoc(() => re.Model.DynamicDescription.GetFormattedText(), "");
+                                cands.Add(new ShopItemCandidate(i, ShopItemKind.Relic, re.Model.Id.Entry, rTitle, entry.Cost, entry.EnoughGold, DescriptionText: rDesc));
+                            }
+                        }
+                        if (cands.Count == 0) break;
+
+                        IReadOnlyList<CardSnapshot> deckFm = StateReader.ReadPile(p.Deck);
+                        int healFm = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(p), p.Creature.CurrentHp, p.Creature.MaxHp);
+                        bool hasSealFm = p.Relics.Any(r => r.Id.Entry.Equals("SEAL_OF_GOLD", StringComparison.OrdinalIgnoreCase));
+                        int thFm = ShopAnalyzer.GetBuyThreshold(rsFm.CurrentActIndex, rsFm.TotalFloor);
+                        var evalsFm = ShopAnalyzer.EvaluateAllCandidates(
+                            cands, deckFm, p.Gold, rsFm.CurrentActIndex, p.Creature.CurrentHp, p.Creature.MaxHp,
+                            p.Potions.Count(), Math.Max(1, p.MaxPotionCount), healFm, StateReader.ReadBossId(rsFm), rsFm.AscensionLevel,
+                            hasSealOfGold: hasSealFm, floor: rsFm.TotalFloor, maxEnergy: p.MaxEnergy);
+                        var bestFm = evalsFm.Where(e => e.IsAffordable && e.Score >= thFm).OrderByDescending(e => e.Score).FirstOrDefault();
+                        if (bestFm == null || bestFm.Index < 0 || bestFm.Index >= stocked.Count) break;
+
+                        AutoSlayLog.Action($"[Bench] FakeMerchant buying {bestFm.Kind}: {bestFm.Title} ({bestFm.Cost}g) - {bestFm.Reason}");
+                        Task pt = stocked[bestFm.Index].Entry.OnTryPurchaseUnsynchronized(fakeMerchant.Inventory.Inventory);
+                        if (drainFn != null) await drainFn(pt, ct);
+                        else await pt;
+                        await Task.Delay(150, ct);
+                    }
+                    fakeMerchant.Inventory.Close();
+                    await Task.Delay(200, ct);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[Sts2Trainer.Bench] FakeMerchant shop eval skipped: {ex.Message}");
+            }
+
             NProceedButton? proceedBtn = null;
             await WaitHelper.Until(() =>
             {
@@ -1555,6 +1623,8 @@ public static class BenchmarkHooks
             IReadOnlyList<CardSnapshot> deck = StateReader.ReadPile(player.Deck);
             int postCombatHeal = StateReader.EstimatePostCombatHeal(StateReader.ReadRelics(player));
             int maxPots = Math.Max(1, player.MaxPotionCount);
+            bool hasSealOfGold = player.Relics.Any(r => r.Id.Entry.Equals("SEAL_OF_GOLD", StringComparison.OrdinalIgnoreCase));
+            int buyThreshold = ShopAnalyzer.GetBuyThreshold(rs.CurrentActIndex, rs.TotalFloor);
 
             IReadOnlyList<ShopItemEvaluation> evals = ShopAnalyzer.EvaluateAllCandidates(
                 items: candidates,
@@ -1567,7 +1637,10 @@ public static class BenchmarkHooks
                 maxPotionSlots: maxPots,
                 postCombatHeal: postCombatHeal,
                 actBossId: StateReader.ReadBossId(rs),
-                ascensionLevel: rs.AscensionLevel);
+                ascensionLevel: rs.AscensionLevel,
+                hasSealOfGold: hasSealOfGold,
+                floor: rs.TotalFloor,
+                maxEnergy: player.MaxEnergy);
 
             foreach (ShopItemEvaluation ev in evals)
             {
@@ -1580,7 +1653,7 @@ public static class BenchmarkHooks
             }
 
             ShopItemEvaluation? bestEval = evals
-                .Where(e => e.IsAffordable && e.Cost <= player.Gold && e.Score >= 66)
+                .Where(e => e.IsAffordable && e.Cost <= player.Gold && e.Score >= buyThreshold)
                 .OrderByDescending(e => e.Score)
                 .FirstOrDefault();
 
@@ -1636,7 +1709,90 @@ public static class BenchmarkHooks
     }
 
     // -------------------------------------------------------------------------
-    // 11. Choose-A-Relic Screen Selection (RelicEvaluator, never random-skipping!)
+    // 11. Crystal Sphere Clairvoyant Takeover (Module B1)
+    // -------------------------------------------------------------------------
+
+    [HarmonyPatch(typeof(CrystalSphereScreenHandler), nameof(CrystalSphereScreenHandler.HandleAsync))]
+    [HarmonyPrefix]
+    public static bool BeforeCrystalSphereHandle(Rng random, CancellationToken ct, ref Task __result)
+    {
+        if (!BenchmarkConfig.IsEnabled || !BenchmarkConfig.ClairvoyantMode) return true;
+        __result = HandleClairvoyantCrystalSphereAsync(ct);
+        return false;
+    }
+
+    private static async Task HandleClairvoyantCrystalSphereAsync(CancellationToken ct)
+    {
+        AutoSlayLog.EnterScreen("NCrystalSphereScreen");
+        NCrystalSphereScreen screen = AutoSlayer.GetCurrentScreen<NCrystalSphereScreen>();
+        await Task.Delay(350, ct);
+
+        var mg = CrystalSphereClairvoyantHooks.GetMinigame(screen);
+        int safety = 0;
+        while (mg != null && mg.DivinationCount > 0 && safety < 24 && GodotObject.IsInstanceValid(screen) && screen.IsVisibleInTree())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (NOverlayStack.Instance?.Peek() is { } top && top != screen) break;
+
+            var (w, h, isHidden, items) = CrystalSphereClairvoyantHooks.ReadGridState(mg);
+            CrystalSphereMove? move = CrystalSphereSolver.ChooseNextMove(w, h, isHidden, items, mg.DivinationCount);
+            if (move == null) break;
+
+            string btnPath = move.UseBigTool ? "%BigDivinationButton" : "%SmallDivinationButton";
+            NClickableControl? toolBtn = screen.GetNodeOrNull<NClickableControl>(btnPath);
+            if (toolBtn != null && GodotObject.IsInstanceValid(toolBtn))
+            {
+                await UiHelper.Click(toolBtn);
+                await Task.Delay(60, ct);
+            }
+
+            Control? cellContainer = screen.GetNodeOrNull<Control>("%Cells");
+            NCrystalSphereCell? targetCell = cellContainer == null
+                ? null
+                : UiHelper.FindAll<NCrystalSphereCell>(cellContainer)
+                    .FirstOrDefault(c => c.Entity != null && c.Entity.X == move.X && c.Entity.Y == move.Y);
+            if (targetCell == null) break;
+
+            int beforeCount = mg.DivinationCount;
+            AutoSlayLog.Info($"[Bench.CS] {move.Reason} at ({move.X},{move.Y}) rem={beforeCount}");
+            targetCell.EmitSignal(NClickableControl.SignalName.Released, targetCell);
+            await WaitHelper.Until(
+                () => mg.DivinationCount < beforeCount || !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree(),
+                ct, TimeSpan.FromSeconds(5), "Crystal sphere divination count did not decrement");
+            await Task.Delay(120, ct);
+            safety++;
+        }
+
+        NProceedButton? proceedButton = null;
+        await WaitHelper.Until(() =>
+        {
+            proceedButton = screen.GetNodeOrNull<NProceedButton>("%ProceedButton");
+            if (proceedButton != null && proceedButton.IsEnabled) return true;
+            if (!GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree()) return true;
+            IOverlayScreen? peek = NOverlayStack.Instance?.Peek();
+            return peek != null && peek != screen;
+        }, ct, TimeSpan.FromSeconds(15), "Crystal Sphere: neither proceed nor rewards appeared");
+
+        if (NOverlayStack.Instance?.Peek() is { } topOverlay && topOverlay != screen)
+        {
+            AutoSlayLog.ExitScreen("NCrystalSphereScreen");
+            return;
+        }
+        if (GodotObject.IsInstanceValid(screen) && screen.IsVisibleInTree() && proceedButton != null && proceedButton.IsEnabled)
+        {
+            await UiHelper.Click(proceedButton);
+            await WaitHelper.Until(() => !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree() || (NMapScreen.Instance?.IsVisibleInTree() ?? false),
+                ct, TimeSpan.FromSeconds(10), "Crystal Sphere did not close after proceed");
+            if (GodotObject.IsInstanceValid(screen) && screen.IsVisibleInTree() && (NMapScreen.Instance?.IsVisibleInTree() ?? false))
+            {
+                NOverlayStack.Instance?.Remove(screen);
+            }
+        }
+        AutoSlayLog.ExitScreen("NCrystalSphereScreen");
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Choose-A-Relic Screen Selection (RelicEvaluator, never random-skipping!)
     // -------------------------------------------------------------------------
 
     [HarmonyPatch(typeof(ChooseARelicScreenHandler), nameof(ChooseARelicScreenHandler.HandleAsync))]

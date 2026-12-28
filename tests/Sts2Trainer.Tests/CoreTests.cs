@@ -4605,4 +4605,313 @@ public class CoreTests
         Assert.True(ash.ShouldUse, ash.Reason);
         Assert.True(ash.EstimatedHpSavedEv >= 15);
     }
+
+    [Fact]
+    public void V55_EnthralledWithBoundCard_DoesNotDeadlockZeroActions()
+    {
+        var enthralled = new CardSnapshot(
+            "ENTHRALLED", "执迷", CardCategory.Curse, 2, false, 0, false,
+            CardRoles.None, IsPlayable: true, MustPlayFirst: true);
+        var boundStrike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, IsPlayable: false, RequiresEnemyTarget: true, BaseDamage: 10, IsBound: true);
+        var boundDefend = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, IsPlayable: false, EffectiveBlock: 8, IsBound: true);
+        var queen = new EnemyCombatSnapshot(0, "QUEEN", "女王", Hp: 200, MaxHp: 419, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(12, 1) });
+
+        var snap = new CombatSnapshot(
+            "QUEEN_BOSS", 2, 49, 3, 3, 60, 80, 0, 5, 5, 0, 5,
+            new PlayerDefensePowers(), new[] { queen },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { enthralled, boundStrike, boundDefend },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss");
+
+        var sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        var top = sol.RecommendedPlans[0];
+        Assert.Equal("ENTHRALLED", top.Steps[0].CardId);
+        // Must play at least 1 Bound card after Enthralled (and NOT 2 Bound cards in the same turn)
+        Assert.Equal(2, top.Steps.Count);
+        Assert.True(top.Steps[1].CardId is "STRIKE_IRONCLAD" or "DEFEND_IRONCLAD");
+    }
+
+    [Fact]
+    public void V55_GamblingChip_StandardDiscardsBasicAndClairvoyantNeverSwapsIntoCurse()
+    {
+        var defend = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+        var impervious = new CardSnapshot(
+            "IMPERVIOUS", "岿然不动", CardCategory.Skill, 2, false, 0, false,
+            CardRoles.Block, Dynamics: CardDynamics.Exhaust, EffectiveBlock: 30);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, BaseDamage: 6);
+        var decay = new CardSnapshot(
+            "DECAY", "腐朽", CardCategory.Curse, -2, false, 0, false,
+            Dynamics: CardDynamics.Unplayable, IsPlayable: false, EndOfTurnSelfDamage: 2);
+
+        // Standard mode: unupgraded Defend with stronger Block in hand or Act 2 thick deck scores >= 55 (no empty pick)
+        double defScore = CardSelectionScorer.ScoreForDiscardHand(
+            defend, energyNow: 3, incomingDamage: 20, hasStrongerBlockInHand: true, deckSize: 18, actIndex: 1, sameIdCountInHand: 1);
+        Assert.True(defScore >= 55.0, $"Expected Defend discard score >= 55, got {defScore}");
+        double zeroIncDef = CardSelectionScorer.ScoreForDiscardHand(defend, energyNow: 3, incomingDamage: 0);
+        Assert.True(zeroIncDef >= 75.0);
+        double dupStrike = CardSelectionScorer.ScoreForDiscardHand(strike, energyNow: 3, incomingDamage: 12, sameIdCountInHand: 2);
+        Assert.Equal(68.0, dupStrike);
+
+        // Clairvoyant mode: NEVER swap a playable Defend/Strike into an incoming Curse (Decay)!
+        var hand = new[] { strike, defend };
+        var upcomingCurse = new[] { decay, decay };
+        var picksIntoCurse = CardSelectionScorer.ChooseClairvoyantMulliganIndices(hand, upcomingCurse, energyNow: 3, incomingDamage: 12, maxSelect: 2, minSelect: 0);
+        Assert.Empty(picksIntoCurse);
+
+        // Clairvoyant mode: DO swap a basic Strike into an incoming Impervious on a heavy-attack turn!
+        var upcomingGood = new[] { impervious };
+        var picksIntoGood = CardSelectionScorer.ChooseClairvoyantMulliganIndices(hand, upcomingGood, energyNow: 3, incomingDamage: 25, maxSelect: 2, minSelect: 0);
+        Assert.Single(picksIntoGood);
+    }
+
+    [Fact]
+    public void V55_EventAnalyzer_EtherealVsPermanentCurse_WarlordAndForgottenGrave()
+    {
+        var heavyAtk = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 3, false, 0, false,
+            CardRoles.FrontloadDamage, BaseDamage: 32);
+        var fnp = new CardSnapshot(
+            "FEEL_NO_PAIN", "无惧疼痛", CardCategory.Power, 1, false, 0, false,
+            CardRoles.ExhaustSynergy, TriggerOnExhaustBlock: 3);
+        var deck = new[] { heavyAtk, heavyAtk, fnp };
+
+        var warlordOpts = new[]
+        {
+            new EventOptionSnapshot(0, "取走强力武器", "获得强力武器（每次打出洗入2张晕眩）", false, false, TextKey: "SHRINE_OF_THE_WARLORD.options.TAKE_WEAPON"),
+            new EventOptionSnapshot(1, "取走强悍之翼", "获得遗物【强悍之翼】，加入诅咒【笨拙】", false, false,
+                RelicId: "MIGHTY_WINGS", RelicTitle: "强悍之翼", RawRelicDescription: "攻击造成30+伤时永久+2力量",
+                TextKey: "SHRINE_OF_THE_WARLORD.options.TAKE_WINGS")
+        };
+        var warlordEval = EventAnalyzer.Analyze("战神祭坛", warlordOpts, 70, 80, 120, deck.Length, 1, deck);
+        Assert.Equal(1, warlordEval.RankedOptions[0].OptionIndex);
+
+        var graveOpts = new[]
+        {
+            new EventOptionSnapshot(0, "直面亡魂", "附魔一张牌，加入诅咒【腐朽】", false, false, TextKey: "GRAVE_OF_THE_FORGOTTEN.options.CONFRONT"),
+            new EventOptionSnapshot(1, "接受馈赠", "获得遗物【遗忘之魂】", false, false,
+                RelicId: "FORGOTTEN_SOUL", RelicTitle: "遗忘之魂", RawRelicDescription: "每当你消耗1张牌，随机造成1点伤害",
+                TextKey: "GRAVE_OF_THE_FORGOTTEN.options.ACCEPT")
+        };
+        var graveEval = EventAnalyzer.Analyze("遗忘之墓", graveOpts, 70, 80, 120, deck.Length, 1, deck);
+        Assert.Equal(1, graveEval.RankedOptions[0].OptionIndex);
+    }
+
+    [Fact]
+    public void V55_MightyWeapon_PenalizesTwoDazedPollutionInLongFight()
+    {
+        var mightyWeapon = new CardSnapshot(
+            "MIGHTY_WEAPON", "强力武器", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage | CardRoles.AoE, TargetAllEnemies: true, BaseDamage: 25);
+        var bludgeon = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 25);
+        var boss = new EnemyCombatSnapshot(0, "BOSS", "测试Boss", Hp: 260, MaxHp: 260, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+        var draw = Enumerable.Repeat(
+            new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5), 6).ToList();
+
+        var snap = new CombatSnapshot(
+            "MW_TEST", 1, 22, 1, 1, 70, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { boss },
+            DrawPile: draw,
+            Hand: new[] { mightyWeapon, bludgeon },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss");
+
+        var sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        // Same 1E 25 dmg -> must prefer clean BLUDGEON over MIGHTY_WEAPON that pollutes DrawPile with 2 Dazed!
+        Assert.Equal("BLUDGEON", sol.RecommendedPlans[0].Steps[0].CardId);
+    }
+
+    [Fact]
+    public void V55_CrystalSphereSolver_MaximizesGoodValueAndZeroCurseOverlap()
+    {
+        var isHidden = new bool[11, 11];
+        for (int x = 0; x < 11; x++)
+            for (int y = 0; y < 11; y++)
+                isHidden[x, y] = true;
+
+        var items = new List<CrystalSphereItemSnapshot>
+        {
+            new(CrystalSphereItemKind.Curse, 2, 2, 2, 2, IsGood: false),
+            new(CrystalSphereItemKind.SmallGold, 0, 0, 1, 1, IsGood: true),
+            new(CrystalSphereItemKind.Relic, 6, 6, 4, 4, IsGood: true)
+        };
+        // Relic has 1 cell left hidden at (6,6); reveal remaining 15 cells of Relic first
+        for (int dx = 0; dx < 4; dx++)
+            for (int dy = 0; dy < 4; dy++)
+                if (!(dx == 0 && dy == 0)) isHidden[6 + dx, 6 + dy] = false;
+
+        var move = CrystalSphereSolver.ChooseNextMove(11, 11, isHidden, items, divinationsLeft: 3);
+        Assert.NotNull(move);
+        // Must finish the Relic immediately with zero curse hit!
+        Assert.True(Math.Abs(move!.X - 6) <= (move.UseBigTool ? 1 : 0));
+        Assert.True(Math.Abs(move.Y - 6) <= (move.UseBigTool ? 1 : 0));
+
+        // When a 1x1 good item is flanked on both sides by final hidden Curse cells, MUST use Small (1x1) and NOT finish either Curse!
+        var tightHidden = new bool[11, 11];
+        tightHidden[2, 2] = true; // left curse final hidden cell
+        tightHidden[3, 2] = true; // good item sandwiched between curses
+        tightHidden[4, 2] = true; // right curse final hidden cell
+        var tightItems = new List<CrystalSphereItemSnapshot>
+        {
+            new(CrystalSphereItemKind.Curse, 1, 1, 2, 2, IsGood: false),
+            new(CrystalSphereItemKind.RarePotion, 3, 2, 1, 1, IsGood: true),
+            new(CrystalSphereItemKind.Curse, 4, 1, 2, 2, IsGood: false)
+        };
+        var tightMove = CrystalSphereSolver.ChooseNextMove(11, 11, tightHidden, tightItems, divinationsLeft: 1);
+        Assert.NotNull(tightMove);
+        Assert.False(tightMove!.UseBigTool);
+        Assert.Equal(3, tightMove.X);
+        Assert.Equal(2, tightMove.Y);
+    }
+
+    [Fact]
+    public void V55_StokeClairvoyant_InsertsRealCardsAndContinuesTurn()
+    {
+        var stoke = new CardSnapshot(
+            "STOKE", "添柴", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.ExhaustSynergy, Dynamics: CardDynamics.Exhaust, ReplacesHandWithRandomCards: true);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var freeBludgeon = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 0, false, 0, true,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 42);
+        var enemy = new EnemyCombatSnapshot(0, "CULTIST", "邪教徒", Hp: 40, MaxHp: 40, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(15, 1) });
+
+        var snap = new CombatSnapshot(
+            "STOKE_CLAIR", 1, 16, 1, 1, 50, 80, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { stoke, strike },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true,
+            ClairvoyantStokeCards: new[] { freeBludgeon });
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var top = sol.RecommendedPlans[0];
+        Assert.True(top.IsFullLethal);
+        Assert.Equal("STOKE", top.Steps[0].CardId);
+        Assert.Equal("BLUDGEON", top.Steps[1].CardId);
+    }
+
+    [Fact]
+    public void V55_ThreeTurnMonsterAiShift_PropagatesTurn3IntoNestedLookahead()
+    {
+        var barricade = new CardSnapshot(
+            "BARRICADE", "壁垒", CardCategory.Power, 1, false, 0, false,
+            CardRoles.BuffScaling);
+        var impervious = new CardSnapshot(
+            "IMPERVIOUS", "岿然不动", CardCategory.Skill, 2, false, 0, false,
+            CardRoles.Block, Dynamics: CardDynamics.Exhaust, EffectiveBlock: 30);
+        var defend = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+        var strike = new CardSnapshot(
+            "STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+
+        // Turn 1: 0 dmg, Turn 2: 0 dmg, Turn 3 (via TurnAfterNextAttackHits): 45 dmg lethal nuke!
+        var boss = new EnemyCombatSnapshot(0, "AEONGLASS", "永世沙漏", Hp: 300, MaxHp: 300, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>(),
+            NextTurnAttackHits: Array.Empty<AttackHitGroup>(),
+            HasNextTurnPrediction: true,
+            TurnAfterNextAttackHits: new[] { new AttackHitGroup(45, 1) },
+            HasTurnAfterNextPrediction: true);
+
+        var stream = Enumerable.Repeat(strike, 12).ToList();
+        var snap = new CombatSnapshot(
+            "AEONGLASS_BOSS", 2, 48, 1, 1, 30, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { boss },
+            DrawPile: stream,
+            Hand: new[] { barricade, impervious, defend, strike },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss",
+            ClairvoyantMode: true,
+            ClairvoyantDrawStream: stream);
+
+        var sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        var top = sol.RecommendedPlans[0];
+        // Sees Turn-3 45 dmg lethal nuke -> carries Barricade + Impervious block from Turn 1 to survive!
+        Assert.Contains(top.Steps, s => s.CardId == "BARRICADE");
+        Assert.Contains(top.Steps, s => s.CardId == "IMPERVIOUS");
+    }
+
+    [Fact]
+    public void V55_ShopAnalyzer_SealOfGoldReserveAndAct3Clearance()
+    {
+        var deck = Enumerable.Repeat(
+            new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6), 6)
+            .Concat(Enumerable.Repeat(
+                new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5), 6))
+            .ToList();
+
+        // Seal of Gold reserves 45g in Act 1-2, 30g in Act 3
+        Assert.Equal(45, ShopAnalyzer.GetGoldReserve(true, 1));
+        Assert.Equal(30, ShopAnalyzer.GetGoldReserve(true, 2));
+        Assert.Equal(52, ShopAnalyzer.GetBuyThreshold(2, 45));
+        Assert.Equal(66, ShopAnalyzer.GetBuyThreshold(1, 22));
+
+        var relicItem = new ShopItemCandidate(0, ShopItemKind.Relic, "ANCHOR", "船锚", Cost: 100, IsAffordable: true, DescriptionText: "每场战斗开始获得10点格挡");
+        var evalSealBlocked = ShopAnalyzer.EvaluateAllCandidates(
+            new[] { relicItem }, deck, gold: 120, actIndex: 1, playerHp: 70, playerMaxHp: 80,
+            currentPotionCount: 0, maxPotionSlots: 3, hasSealOfGold: true, floor: 20);
+        Assert.False(evalSealBlocked[0].IsAffordable);
+        Assert.Contains("黄金印", evalSealBlocked[0].Reason);
+
+        // Act 3 F45 clearance buys a B-tier Boss potion and allows higher removal cap (180g)
+        var firePot = new ShopItemCandidate(1, ShopItemKind.Potion, "FIRE_POTION", "火焰药水", Cost: 65, IsAffordable: true,
+            Potion: new PotionSnapshot("FIRE_POTION", "火焰药水", "造成20点伤害", true, false, Damage: 20, Rarity: "Common"));
+        var removal = new ShopItemCandidate(2, ShopItemKind.CardRemoval, "CARD_REMOVAL", "删牌服务", Cost: 180, IsAffordable: true);
+        var clearanceEvals = ShopAnalyzer.EvaluateAllCandidates(
+            new[] { firePot, removal }, deck, gold: 300, actIndex: 2, playerHp: 70, playerMaxHp: 80,
+            currentPotionCount: 0, maxPotionSlots: 3, floor: 45);
+        Assert.True(clearanceEvals[0].Score >= 52, $"Expected clearance Fire Potion >= 52, got {clearanceEvals[0].Score}");
+        Assert.True(clearanceEvals[1].Score >= 76, $"Expected clearance removal >= 76, got {clearanceEvals[1].Score}");
+    }
+
+    [Fact]
+    public void V55_PotionEvaluator_SpeedPotionAndPotionShapedRockBossRace()
+    {
+        var speedPot = new PotionSnapshot("SPEED_POTION", "速度药水", "获得5点敏捷，回合结束失去5点", true, false, Dexterity: 5, Rarity: "Common");
+        var rockPot = new PotionSnapshot("POTION_SHAPED_ROCK", "药水形状的石头", "造成15点伤害", true, false, Damage: 15, Rarity: "Common");
+        var defend = new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5);
+        var boss = new EnemyCombatSnapshot(0, "KAISER_CRAB", "帝皇蟹", Hp: 200, MaxHp: 200, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(18, 1) });
+
+        var snap = new CombatSnapshot(
+            "KAISER_CRAB_BOSS", 1, 33, 3, 3, 40, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { boss },
+            DrawPile: new[] { defend },
+            Hand: new[] { defend },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss",
+            Potions: new[] { speedPot, rockPot });
+
+        var decisions = PotionValueEvaluator.EvaluateAll(snap, Array.Empty<TurnPlanOption>(), new DefenseOutcome(18, 0, 18, 0, 0, 0, 0, 0), 5.0);
+        var speedDec = decisions.First(d => d.Potion.Id == "SPEED_POTION");
+        var rockDec = decisions.First(d => d.Potion.Id == "POTION_SHAPED_ROCK");
+        Assert.True(speedDec.ShouldUse, speedDec.Reason);
+        Assert.True(rockDec.ShouldUse, rockDec.Reason);
+    }
 }

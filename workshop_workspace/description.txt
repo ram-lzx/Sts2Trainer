@@ -1,23 +1,23 @@
-Sts2Trainer v4.1.0 — 《杀戮尖塔2》模块化战术教练插件（A10 双 Boss 全机制精算 · 构筑/路线重构 · 可选 2 回合辉眼与 AI）
+Sts2Trainer v4.4.0 — 《杀戮尖塔2》模块化战术教练插件（全场景精算 · 实时商店/高亮 · 可选深度辉眼与 AI）
 
 三大独立核心模块 + 可选增强模式，随时在游戏内按 [ESC] 暂停菜单 / 游戏「设置」/「Modding」界面或按 [F6]/[F10] 自由开关，实时生效：
 
 【1. 局内模块：A10 双 Boss 级机制忠实仿真 + 4 级药水 EV + 撤销一步】
-- 经过 300 局铁甲战士进阶 10（A10 双 Boss）无头盲测验证（有效完赛 116/298 = 38.9%，到达 F48+ 高达 90.3%，平均预测误差仅 1.14/局）。
-- 底层引擎忠实对齐 sts2.dll：完整结算覆甲、冰球、瓦解、无实体、缓冲、滑溜、硬壳、毒、厄运、Osty/瓦皮承伤、缠绕（ConstrictPower，施加者死亡立即消除）、绯红斗篷回合初自损、孤注一掷暴毙门控、不动如山 2× 还原、虚无牌回合末触发无惧疼痛、应急按钮断防惩罚与随机目标牌仿真。
-- 高压 Boss 与二层精英专项优化：女王随从（MinionPower）斩杀判定与束缚之链、永世沙漏（Aeonglass）6 牌枯萎倒计时、实验体（TestSubject）多阶段防假全清、感染棱柱（VitalSpark/Tainted）易伤叠加、千足虫重连速杀控场、蜂群术士（Entomancer）单段重击防死锁、法师骑士高优集火、恶魔之焰长战防烧核心手牌、烧牌防软锁。
-- 4 级药水价值经济学（EV）：支持血药 HealPercent、果汁主动饮用、赌徒特酿防空弃、A10 双 Boss 第一场不提前清仓、F48 伤害药水竞速估值与最小必要药水推荐。
-- 确定性「撤销一步」（F7）与「重演本战」（F9）。
+- 底层引擎忠实对齐 sts2.dll：完整结算覆甲、冰球、瓦解、无实体、缓冲、滑溜、硬壳、毒、厄运、Osty/瓦皮承伤、缠绕（ConstrictPower）、绯红斗篷、孤注一掷、不动如山 2× 还原、虚无牌触发无惧疼痛、应急按钮、振翅减伤/击晕、添柴与原始力量。
+- v4.4.0 关键修复：彻底消除执迷(ENTHRALLED)+魂缚(BOUND) 5 费 0 操作死锁；修复赌博筹码/赌徒特酿空弃问题；为强力武器(MIGHTY_WEAPON)补充每次打出塞 2 张晕眩污染惩罚；优化速度药水与药水形状的石头在精英/Boss 竞速中的估值。
+- 4 级药水价值经济学（EV）与确定性「撤销一步」（F7）/「重演本战」（F9）。
 
-【2. 抓牌与局外模块：构筑瘦身 + 路线/事件/商店/火堆/先古遗物全面重构】
-- 双源全语义协同选牌与周期能力折现；收紧中后期跳过门槛、抑制裸抓无引擎体系牌。
-- 地图 DAG 路线密度归一化评估与 Act 3 尾段保血避险；严格区分永久失去最大生命（如真理石碑）与当前掉血；A6+ 商店通胀价格适配；带骨肉严格 50% 血量门控；先古遗物基于大样本重标定并支持南瓜蜡烛火堆续燃（KINDLE）。
+【2. 抓牌与局外模块：实时商店推荐 + 三层尾段清仓 + 路线/事件/火堆/遗物】
+- 新增实时商店推荐面板（ShopOverlay）与货架槽位高亮徽章（首选金框 / 推荐青框），同时覆盖普通商店与假商人；持有黄金印(SEAL_OF_GOLD)时自动保留运转底金（1–2 层 ≥45g，3 层 ≥30g）；三层 F40+ 自动切换清仓模式（门槛 52，放宽药水与删牌上限）。
+- 事件分析严格区分虚无诅咒（笨拙/进阶之灾）与永久负面诅咒（腐朽/凡庸/疼痛等），准确评估战神祭坛与遗忘之墓；校准黄金印、佩尔之肉、遗忘之魂、强悍之翼评分；收紧厚牌库无惧疼痛/柴薪/头槌/震颤边际递减。
 
-【可选功能 1：2 回合辉眼模式（默认关闭，零作弊）】
-- 默认关闭，确保正常游玩零信息作弊。在 F10 设置中手动开启后，无副作用克隆游戏 Shuffle / CombatTargets / MonsterAi RNG：预读 18 张抽牌堆/重洗序列、随机目标队列与全怪物下回合精确意图（含永世沙漏/女王同回合增伤修正），并执行 2 回合跨回合前瞻搜索、壁垒/柴薪/怀表/镀层跨回合结转、安全留怪狂宴吃上限、头槌精准置顶联动与 2 回合必死药水危机预警。
+【可选功能 1：深度辉眼模式（默认关闭，零作弊）】
+- 在 F10 设置中手动开启后，无副作用克隆游戏 RNG：
+  - 局内：18 张抽牌/重洗流、随机目标队列、真 3 回合连续怪物意图预测、添柴(STOKE)精确生成牌预读、赌博筹码/赌徒特酿精确贪心换牌（绝不把好牌换成诅咒/废牌）、2/3 回合跨回合前瞻与壁垒保留格挡候选优化。
+  - 事件内：水晶球 11×11 全格透视与零诅咒最优路径高亮（大/小占卜自动指引）、叮当匠时间(TinkerTime)词条预读。
 
-【可选功能 2：单场战斗多轮长上下文 Wire Format 流式 AI 教练（默认关闭）】
-- 默认关闭（零联网、隐藏「问AI」按钮）。按 F6/F10 启用后支持任意 OpenAI 兼容接口 / DeepSeek / 本地代理。
+【可选功能 2：流式 AI 教练（默认关闭）】
+- 默认关闭（零联网）。按 F6/F10 启用后支持任意 OpenAI 兼容接口 / DeepSeek / 本地代理。
 
 【原生交互体验】
 - 复用游戏官方字体；可展开/收起、拖动位置、自由缩放大小并自动记住布局。
@@ -25,7 +25,7 @@ Sts2Trainer v4.1.0 — 《杀戮尖塔2》模块化战术教练插件（A10 双 
 ---
 
 [English Summary]
-Sts2Trainer v4.1.0 is a zero-dependency, modular Slay the Spire 2 tactical coach validated by 300 Ironclad A10 double-Boss headless blind runs (116/298 = 38.9% win rate, 90.3% F48+ reach, 1.14 prediction error/run):
-1. [Combat] Exact sts2.dll-verified mechanics (ConstrictPower, CrimsonMantle, TheGambit, VitalSpark/Tainted, Unmovable, Aeonglass Wither countdown, TestSubject multi-phase gating, Queen MinionPower & ChainsOfBinding, BloodPotion HealPercent, MeatOnTheBone 50% gate, PanicButton, Ethereal×FeelNoPain, FiendFire long-fight guard, last-damage-card exhaust veto) + 4-tier Potion EV + deterministic Undo (F7) & Replay (F9).
-2. [Draft & Overworld] Recalibrated Draft synergy & skip thresholds, density-normalized DAG Map Route planner, Event MaxHP loss & double-count fixes, A6+ Shop inflation, PumpkinCandle Kindle campfire option, and data-verified Ancient Relic scoring.
-3. [Optional Modes — Both OFF by Default] Opt-in 2-turn Clairvoyant lookahead (zero-side-effect Shuffle/CombatTargets/MonsterAi RNG cloning for 18-card draw stream, exact next-turn enemy moves, Dark Embrace chains, Barricade/Pyre/Pocketwatch carryover, Feed MaxHP stalls, optimal Headbutt picks, and 2-turn lethal potion alerts) and optional KV-cached streaming AI coach via F10 settings.
+Sts2Trainer v4.4.0 is a zero-dependency, modular Slay the Spire 2 tactical coach:
+1. [Combat] Exact sts2.dll-verified mechanics (fixed ENTHRALLED+BOUND deadlock, GAMBLING_CHIP/GAMBLERS_BREW empty discards, MIGHTY_WEAPON 2-Dazed penalty, SPEED_POTION/POTION_SHAPED_ROCK Boss race EV, Flutter, Stoke, Primal Force, ConstrictPower, TheGambit, VitalSpark/Tainted, Aeonglass Wither countdown, TestSubject multi-phase, Queen MinionPower & ChainsOfBinding) + 4-tier Potion EV + deterministic Undo (F7) & Replay (F9).
+2. [Draft & Overworld] Live Shop overlay & NMerchantSlot highlight badges (normal shop + FakeMerchant), Seal of Gold combat reserve, Act 3 F40+ clearance mode, Ethereal vs permanent curse event pricing (Warlord/Forgotten Grave), recalibrated relic scores & late-deck diminishing returns, DAG Map Route planner, and Campfire advisor.
+3. [Optional Modes — Both OFF by Default] Opt-in Clairvoyant lookahead (zero-side-effect RNG cloning for 18-card draw stream, true 3-turn MonsterAi intent prediction, STOKE exact generated cards, Clairvoyant Gambling Chip/Gambler's Brew mulligan, Crystal Sphere 11x11 curse-free solver & overlay, TinkerTime rider preview) and optional streaming AI coach via F10 settings.

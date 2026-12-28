@@ -19,7 +19,8 @@ public sealed record EventOptionSnapshot(
     string? LostRelicDescription = null,
     string? LostPotionId = null,
     string? LostPotionTitle = null,
-    string TextKey = "");
+    string TextKey = "",
+    string ClairvoyantPreview = "");
 
 public sealed record EventOptionEvaluation(
     int Rank,
@@ -27,7 +28,8 @@ public sealed record EventOptionEvaluation(
     string Title,
     int Score,
     string RiskTag,
-    string OneLineReason);
+    string OneLineReason,
+    string ClairvoyantPreview = "");
 
 public sealed record EventAnalysisSummary(
     string EventTitle,
@@ -419,11 +421,88 @@ public static partial class EventAnalyzer
             if ((full.Contains("诅咒") || lower.Contains("curse")) &&
                 !full.Contains("移除") && !lower.Contains("remove"))
             {
-                int existingCurses = safeDeck.Count(c => c.Category == CardCategory.Curse);
-                double penalty = existingCurses >= 1 ? 28.0 : 24.0;
+                bool hasExhaustSynergy = safeDeck.Any(c =>
+                {
+                    string cid = c.Id.ToUpperInvariant();
+                    return cid is "FEEL_NO_PAIN" or "DARK_EMBRACE";
+                });
+                bool isEtherealCurse = full.Contains("笨拙") || lower.Contains("clumsy") ||
+                                       full.Contains("进阶之灾") || lower.Contains("ascender");
+                bool isSevereCurse = full.Contains("凡庸") || lower.Contains("normality") ||
+                                     full.Contains("疼痛") || lower.Contains("pain") ||
+                                     full.Contains("悔恨") || lower.Contains("regret");
+                bool isHarmfulPermCurse = full.Contains("腐朽") || lower.Contains("decay") ||
+                                          full.Contains("疑虑") || lower.Contains("doubt") ||
+                                          full.Contains("执迷") || lower.Contains("enthralled") ||
+                                          full.Contains("羞耻") || lower.Contains("shame") ||
+                                          full.Contains("受伤") || lower.Contains("injury");
+
+                double penalty;
+                string curseMsg;
+                if (isEtherealCurse)
+                {
+                    penalty = hasExhaustSynergy ? 2.0 : 8.0;
+                    curseMsg = hasExhaustSynergy ? "虚无诅咒自动消耗(触发无痛/黑拥)" : "虚无诅咒会自动消耗(代价较小)";
+                }
+                else if (isSevereCurse)
+                {
+                    penalty = 36.0;
+                    highRisk = true;
+                    curseMsg = "塞入重度永久诅咒严重污染卡组";
+                }
+                else if (isHarmfulPermCurse)
+                {
+                    penalty = 32.0;
+                    highRisk = true;
+                    curseMsg = "塞入永久负面诅咒持续损血/污染抽牌";
+                }
+                else
+                {
+                    int existingCurses = safeDeck.Count(c => c.Category == CardCategory.Curse);
+                    penalty = existingCurses >= 1 ? 28.0 : 24.0;
+                    highRisk = true;
+                    curseMsg = "塞入诅咒污染抽牌";
+                }
                 score -= penalty;
-                highRisk = true;
-                negatives.Add((penalty, "塞入诅咒污染抽牌"));
+                negatives.Add((penalty, curseMsg));
+            }
+
+            // Shrine of the Warlord: MightyWeapon shuffles 2 Dazed into DrawPile every time it's played
+            string optKeyUp = (opt.TextKey ?? string.Empty).ToUpperInvariant();
+            bool isMightyWeaponOpt = optKeyUp.Contains("TAKE_WEAPON") || full.Contains("强力武器") || lower.Contains("mighty weapon");
+            if (isMightyWeaponOpt)
+            {
+                bool hasDazedMitigation = safeDeck.Any(c => c.Id.ToUpperInvariant() is "FEEL_NO_PAIN" or "EVOLVE" or "DARK_EMBRACE");
+                double dazedPen = hasDazedMitigation ? 9.0 : 16.0;
+                score -= dazedPen;
+                negatives.Add((dazedPen, "每次打出往抽牌堆塞2张晕眩严重污染循环"));
+            }
+
+            // Grave of the Forgotten: ACCEPT grants zero-cost ForgottenSoul relic without Decay curse
+            if (optKeyUp.Contains("GRAVE_OF_THE_FORGOTTEN") && optKeyUp.Contains("ACCEPT") && !evaluatedExplicitRelic)
+            {
+                int exhaustCnt = safeDeck.Count(c => c.Dynamics.HasFlag(CardDynamics.Exhaust) || c.ExhaustsSelectedHandCards > 0 || c.ExhaustsAllOtherHandCards);
+                double fsBonus = exhaustCnt >= 2 ? 10.0 : 4.0;
+                score += fsBonus;
+                positives.Add((fsBonus, "零诅咒代价获得【遗忘之魂】遗物"));
+            }
+
+            // TinkerTime Clairvoyant rider preview bonus
+            if (!string.IsNullOrWhiteSpace(opt.ClairvoyantPreview))
+            {
+                string pv = opt.ClairvoyantPreview;
+                double riderBonus = 0.0;
+                if (pv.Contains("三段") || pv.Contains("Violence")) riderBonus += 10.0;
+                if (pv.Contains("虚弱易伤") || pv.Contains("Sapping")) riderBonus += 8.0;
+                if (pv.Contains("+2费") || pv.Contains("Energized")) riderBonus += 10.0;
+                if (pv.Contains("抽3") || pv.Contains("Wisdom")) riderBonus += 9.0;
+                if (pv.Contains("+2力敏") || pv.Contains("Expertise")) riderBonus += 9.0;
+                if (pv.Contains("减1费") || pv.Contains("Curious")) riderBonus += 7.0;
+                if (riderBonus > 0)
+                {
+                    score += riderBonus;
+                    positives.Add((riderBonus, pv));
+                }
             }
 
             Match goldCost = GoldCostRegex().Match(full);
@@ -486,7 +565,8 @@ public static partial class EventAnalyzer
                 Title: CardTextSemanticParser.StripFormatting(x.Opt.Title),
                 Score: (int)Math.Round(x.Score),
                 RiskTag: x.RiskTag,
-                OneLineReason: x.Reason))
+                OneLineReason: x.Reason,
+                ClairvoyantPreview: x.Opt.ClairvoyantPreview))
             .ToList();
 
         return new EventAnalysisSummary(

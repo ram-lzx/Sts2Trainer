@@ -95,6 +95,8 @@ public static class TurnPlanSolver
         public int ClairvoyantStreamStart;
         public int ClairvoyantStreamCount;
         public int InfernalBladeCardIndex = -1;
+        public int StokeCardsStartIndex = -1;
+        public int StokeCardsCount;
         public CombatTacticalProfile Profile = CombatTacticalProfile.Standard;
         public IReadOnlyList<int> ClairvoyantRandomTargetIndices = Array.Empty<int>();
     }
@@ -500,7 +502,7 @@ public static class TurnPlanSolver
         List<CardSnapshot> playableHand = snapshot.Hand
             .Where(c => !c.Dynamics.HasFlag(CardDynamics.Unplayable) &&
                         (c.IsPlayable ||
-                         (hasPlayableMustPlayFirst && !c.MustPlayFirst && !c.IsBound &&
+                         (hasPlayableMustPlayFirst && !c.MustPlayFirst &&
                           c.Category is CardCategory.Attack or CardCategory.Skill or CardCategory.Power)))
             .Take(12)
             .ToList();
@@ -559,8 +561,13 @@ public static class TurnPlanSolver
         double hpUrgency = hpRatio < 0.30 ? 1.60 : hpRatio < 0.50 ? 1.28 : hpRatio > 0.80 ? 0.92 : 1.0;
         double nextTurnDroughtMult = (drawLookahead.NextTurnBlockDeficit && estimatedRemainingTurns >= 2.0) ? 1.16 : 1.0;
         double raceDiscount = Math.Max(0.74, 1.0 - racePressure * 0.24);
-        double defHpWeight = 4.35 * hpUrgency * nextTurnDroughtMult * raceDiscount * effProfile.DefHpWeightMult;
+        bool mildBossStandardShift = snapshot.RoomTypeTag == "Boss" && effProfile.Name == "Standard" && hpRatio >= 0.55;
+        double defHpWeight = 4.35 * hpUrgency * nextTurnDroughtMult * raceDiscount * effProfile.DefHpWeightMult * (mildBossStandardShift ? 0.90 : 1.0);
         double aggHpWeight = 1.45 * (hpRatio < 0.35 ? 1.35 : 1.0) * raceDiscount;
+        if (mildBossStandardShift)
+        {
+            effProfile = effProfile with { DmgWeightMult = 1.12, ScalingWeightMult = 1.10 };
+        }
 
         int reattachCount = enemyProfiles.Count(p => p.Has(EnemyTraitFlags.Reattach));
         int sandpitStacks = 0;
@@ -593,11 +600,16 @@ public static class TurnPlanSolver
         IReadOnlyList<CardSnapshot> expandedCards = playableHand;
         int clairvoyantStreamCount = 0;
         int infernalBladeCardIndex = -1;
-        if (clairvoyantMode && (snapshot.SafeClairvoyantDrawStream.Count > 0 || snapshot.ClairvoyantInfernalBladeCard != null))
+        int stokeCardsStartIndex = -1;
+        int stokeCardsCount = 0;
+        bool hasStokeClairvoyant = clairvoyantMode &&
+                                   snapshot.ClairvoyantStokeCards is { Count: > 0 } &&
+                                   playableHand.Any(c => c.ReplacesHandWithRandomCards);
+        if (clairvoyantMode && (snapshot.SafeClairvoyantDrawStream.Count > 0 || snapshot.ClairvoyantInfernalBladeCard != null || hasStokeClairvoyant))
         {
             int streamCap = isNestedRollout ? 8 : 18;
-            int maxAdd = Math.Max(0, Math.Min(streamCap, Math.Min(snapshot.SafeClairvoyantDrawStream.Count, 59 - initialPlayableCount)));
-            var combined = new List<CardSnapshot>(initialPlayableCount + maxAdd + 1);
+            int maxAdd = Math.Max(0, Math.Min(streamCap, Math.Min(snapshot.SafeClairvoyantDrawStream.Count, 54 - initialPlayableCount)));
+            var combined = new List<CardSnapshot>(initialPlayableCount + maxAdd + 10);
             combined.AddRange(playableHand);
             for (int k = 0; k < maxAdd; k++)
             {
@@ -609,6 +621,16 @@ public static class TurnPlanSolver
             {
                 infernalBladeCardIndex = combined.Count;
                 combined.Add(snapshot.ClairvoyantInfernalBladeCard);
+            }
+            if (hasStokeClairvoyant && snapshot.ClairvoyantStokeCards != null && combined.Count < 64)
+            {
+                stokeCardsStartIndex = combined.Count;
+                int maxStokeAdd = Math.Min(snapshot.ClairvoyantStokeCards.Count, 64 - combined.Count);
+                for (int sk = 0; sk < maxStokeAdd; sk++)
+                {
+                    combined.Add(snapshot.ClairvoyantStokeCards[sk]);
+                }
+                stokeCardsCount = maxStokeAdd;
             }
             expandedCards = combined;
         }
@@ -648,6 +670,8 @@ public static class TurnPlanSolver
             ClairvoyantStreamStart = initialPlayableCount,
             ClairvoyantStreamCount = clairvoyantStreamCount,
             InfernalBladeCardIndex = infernalBladeCardIndex,
+            StokeCardsStartIndex = stokeCardsStartIndex,
+            StokeCardsCount = stokeCardsCount,
             Profile = effProfile,
             ClairvoyantRandomTargetIndices = clairvoyantMode
                 ? snapshot.SafeClairvoyantRandomTargetIndices
@@ -1924,30 +1948,57 @@ public static class TurnPlanSolver
         // Stoke replaces all other hand cards with random Ironclad cards (all upgraded if Stoke+) without ending the turn
         if (card.ReplacesHandWithRandomCards && unplayedRemainingInHand > 0)
         {
-            bool stokeUp = card.IsUpgraded || newlyUpgraded;
-            double replaceValue = 0.0;
-            static double ScoreStokeReplacedCard(CardSnapshot replaced, bool upgradedOutput)
+            if (ctx.ClairvoyantMode && ctx.StokeCardsStartIndex >= 0 && ctx.StokeCardsCount > 0)
             {
-                double val;
-                if (replaced.Category is CardCategory.Status or CardCategory.Curse) val = 7.5;
-                else if (replaced.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
-                         replaced.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) val = 5.2;
-                else val = 1.8;
-                return val + (upgradedOutput ? 2.8 : 0.0);
+                child.ExhaustedUnplayableMask = ctx.UnplayableHand.Count >= 64
+                    ? ulong.MaxValue
+                    : (ctx.UnplayableHand.Count > 0 ? ((1UL << ctx.UnplayableHand.Count) - 1UL) : 0UL);
+                int maxInsert = Math.Min(10, Math.Min(unplayedRemainingInHand, ctx.StokeCardsCount));
+                for (int sk = 0; sk < maxInsert; sk++)
+                {
+                    int poolIdx = ctx.StokeCardsStartIndex + sk;
+                    if (poolIdx >= 64) break;
+                    child.InHandMask |= (1UL << poolIdx);
+                    child.PlayedMask &= ~(1UL << poolIdx);
+                }
+                child.TurnEnded = false;
             }
+            else
+            {
+                bool stokeUp = card.IsUpgraded || newlyUpgraded;
+                double replaceValue = 0.0;
+                static double ScoreStokeReplacedCard(CardSnapshot replaced, bool upgradedOutput)
+                {
+                    double val;
+                    if (replaced.Category is CardCategory.Status or CardCategory.Curse) val = 7.5;
+                    else if (replaced.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
+                             replaced.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase)) val = 5.2;
+                    else val = 1.8;
+                    return val + (upgradedOutput ? 2.8 : 0.0);
+                }
 
-            foreach (CardSnapshot uc in ctx.UnplayableHand)
-            {
-                replaceValue += ScoreStokeReplacedCard(uc, stokeUp);
-            }
-            for (int j = 0; j < playableHand.Count; j++)
-            {
-                if (j == handIdx || (parent.InHandMask & (1UL << j)) == 0 || (parent.PlayedMask & (1UL << j)) != 0) continue;
-                replaceValue += ScoreStokeReplacedCard(playableHand[j], stokeUp);
-            }
+                foreach (CardSnapshot uc in ctx.UnplayableHand)
+                {
+                    replaceValue += ScoreStokeReplacedCard(uc, stokeUp);
+                }
+                for (int j = 0; j < playableHand.Count; j++)
+                {
+                    if (j == handIdx || (parent.InHandMask & (1UL << j)) == 0 || (parent.PlayedMask & (1UL << j)) != 0) continue;
+                    replaceValue += ScoreStokeReplacedCard(playableHand[j], stokeUp);
+                }
 
-            double energyFactor = child.Energy >= 2 ? 1.25 : (child.Energy == 1 ? 1.0 : 0.55);
-            child.ScalingValue += replaceValue * energyFactor;
+                double energyFactor = child.Energy >= 2 ? 1.25 : (child.Energy == 1 ? 1.0 : 0.55);
+                child.ScalingValue += replaceValue * energyFactor;
+            }
+        }
+
+        // MightyWeapon (Shrine of the Warlord): shuffles 2 Dazed into DrawPile every time it is played
+        if (card.Id.Equals("MIGHTY_WEAPON", StringComparison.OrdinalIgnoreCase) && !child.AllTrulyDead)
+        {
+            double mwDrawUrg = Math.Clamp(10.0 / Math.Max(4, ctx.Snapshot.DrawPile.Count), 0.85, 1.50);
+            double mwDazedPen = 2.0 * 3.5 * mwDrawUrg * (parent.ActiveExhaustBlock > 0 ? 0.5 : 1.0);
+            child.AddedDazedToDraw += 2;
+            child.TacticalBonus -= mwDazedPen;
         }
 
         // Non-commutative Hand Upgrade transitions (Armaments / Armaments+ / Apotheosis)
@@ -3364,7 +3415,9 @@ public static class TurnPlanSolver
         if (ctx.Snapshot.RoundNumber <= 2 && aggOut.ExactHpLost < ctx.Snapshot.PlayerHp)
         {
             int hpDiff = aggOut.ExactHpLost - defOut.ExactHpLost;
-            if ((ctx.Profile.ShuffleShiftEarlyMaxHpDiff > 0 && hpDiff <= ctx.Profile.ShuffleShiftEarlyMaxHpDiff) ||
+            if ((ctx.Profile.ShuffleShiftEarlyMaxHpDiff > 0 &&
+                 ctx.Snapshot.RoundNumber == ctx.Profile.ShuffleShiftTargetRound &&
+                 hpDiff <= ctx.Profile.ShuffleShiftEarlyMaxHpDiff) ||
                 (ctx.Profile.PreferAggEarlyMaxHpDiff > 0 && hpDiff <= ctx.Profile.PreferAggEarlyMaxHpDiff))
             {
                 return new List<TurnPlanOption>
@@ -3433,6 +3486,12 @@ public static class TurnPlanSolver
             TryAdd(n);
         foreach (SimNode n in candidates.OrderByDescending(n => ScoreAggressive(n, ctx)).Take(3))
             TryAdd(n);
+
+        TryAdd(candidates
+            .Where(n => !n.AllTrulyDead && (root.PlayerPowers.RetainsBlock || n.AddedRetainsBlock) && n.Block > 0)
+            .OrderByDescending(n => n.Block)
+            .ThenByDescending(n => n.ScalingValue)
+            .FirstOrDefault());
 
         TryAdd(candidates
             .Where(n => !n.AllTrulyDead && (n.ScalingValue > 0 || n.AddedRetainsBlock || n.AddedMaxEnergyPerTurn > 0))
@@ -3562,17 +3621,20 @@ public static class TurnPlanSolver
 
         if (root.RoundNumber <= 2)
         {
-            if (ctx.Profile.ShuffleShiftEarlyMaxHpDiff > 0)
+            if (ctx.Profile.ShuffleShiftEarlyMaxHpDiff > 0 &&
+                root.RoundNumber == ctx.Profile.ShuffleShiftTargetRound)
             {
-                var alt = evaluated
+                var shiftAlts = evaluated
                     .Where(x => x.Node.PlayedMask != bestDefEntry.Node.PlayedMask &&
                                 x.Node.Steps.Count > 0 &&
                                 x.TwoTurnHp < root.PlayerHp &&
                                 x.TwoTurnHp - bestDefEntry.TwoTurnHp <= ctx.Profile.ShuffleShiftEarlyMaxHpDiff)
                     .OrderByDescending(x => x.JointAgg)
-                    .FirstOrDefault();
-                if (alt.Node != null)
+                    .ToList();
+                int pickOffset = Math.Max(0, ctx.Profile.ShuffleShiftRankIndex - 1);
+                if (shiftAlts.Count > 0)
                 {
+                    var alt = shiftAlts[Math.Min(pickOffset, shiftAlts.Count - 1)];
                     return new List<TurnPlanOption>
                     {
                         ToOption("洗牌扰动", alt.Node, ctx, alt.TwoTurnHp, alt.HeadbuttId),
@@ -4108,8 +4170,10 @@ public static class TurnPlanSolver
                 WitherCountdown = n1.WitherCountdown,
                 FlutterStacks = e.StunnedByFlutter ? 0 : e.FlutterStacks,
                 AttackHits = nextHits,
-                HasNextTurnPrediction = false,
-                NextTurnAttackHits = null
+                HasNextTurnPrediction = e.Source.HasTurnAfterNextPrediction,
+                NextTurnAttackHits = e.Source.HasTurnAfterNextPrediction ? e.Source.TurnAfterNextAttackHits : null,
+                TurnAfterNextAttackHits = null,
+                HasTurnAfterNextPrediction = false
             });
         }
 

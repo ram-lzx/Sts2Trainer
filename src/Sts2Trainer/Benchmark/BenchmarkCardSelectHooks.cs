@@ -225,14 +225,29 @@ public static class BenchmarkCardSelectHooks
                 CardSnapshot snap = snaps[idx];
                 double sc = isKnowledgeDemonChoice
                     ? CardSelectionScorer.ScoreKnowledgeDemonCurse(snap, playerDeckForKd, kdMaxEnergy, kdHasBarricadeOrBuffer)
-                    : ScoreForIntent(snap, intent, cs, player, incomingDamageNow, totalCombatDamageCards, enemiesAliveNow, preferredFetchId, nextTurnIncomingNow);
+                    : ScoreForIntent(snap, intent, cs, player, incomingDamageNow, totalCombatDamageCards, enemiesAliveNow, preferredFetchId, nextTurnIncomingNow, snaps);
                 return (Card: c, Snap: snap, Score: sc);
             })
             .OrderByDescending(x => x.Score)
             .ToList();
 
         List<CardModel> chosen;
-        if (intent == CardSelectIntent.ExhaustHand && minSelect < targetCount)
+        bool isClairvoyantMulligan = intent == CardSelectIntent.DiscardHand &&
+            BenchmarkConfig.ClairvoyantMode && cs != null && player?.PlayerCombatState != null &&
+            minSelect < targetCount &&
+            (sourceId.Contains("GAMBLING_CHIP", StringComparison.OrdinalIgnoreCase) ||
+             sourceId.Contains("GAMBLERS_BREW", StringComparison.OrdinalIgnoreCase));
+        if (isClairvoyantMulligan)
+        {
+            var upcoming = StateReader.BuildClairvoyantDrawStream(player!, cs, maxCards: list.Count);
+            var pickIndices = CardSelectionScorer.ChooseClairvoyantMulliganIndices(
+                snaps, upcoming, player!.PlayerCombatState!.Energy, incomingDamageNow, targetCount, minSelect);
+            chosen = pickIndices
+                .Where(i => i >= 0 && i < list.Count)
+                .Select(i => list[i])
+                .ToList();
+        }
+        else if (intent == CardSelectIntent.ExhaustHand && minSelect < targetCount)
         {
             // Optional multi-exhaust (e.g. Purity / Ashwater): take required minSelect, plus garbage cards (>= 55)
             // while NEVER exhausting the sole remaining combat damage source!
@@ -308,7 +323,8 @@ public static class BenchmarkCardSelectHooks
         int totalCombatDamageCards = -1,
         bool enemiesAliveNow = true,
         string? preferredFetchId = null,
-        int nextTurnIncomingNow = 0)
+        int nextTurnIncomingNow = 0,
+        IReadOnlyList<CardSnapshot>? handSnaps = null)
     {
         switch (intent)
         {
@@ -339,8 +355,24 @@ public static class BenchmarkCardSelectHooks
 
             case CardSelectIntent.DiscardHand:
             {
+                bool hasStrongerBlock = handSnaps != null && handSnaps.Any(o =>
+                    !ReferenceEquals(o, c) &&
+                    o.EffectiveBlock > c.EffectiveBlock &&
+                    o.EffectiveBlock >= 7);
+                int sameIdCount = handSnaps != null
+                    ? handSnaps.Count(o => o.Id.Equals(c.Id, StringComparison.OrdinalIgnoreCase))
+                    : 1;
+                int deckSz = player?.Deck.Cards.Count ?? 0;
+                int actIdx = (player?.RunState as RunState)?.CurrentActIndex ?? 0;
                 int energyNow = player?.PlayerCombatState?.Energy ?? 0;
-                return CardSelectionScorer.ScoreForDiscardHand(c, energyNow, incomingDamageNow);
+                return CardSelectionScorer.ScoreForDiscardHand(
+                    c,
+                    energyNow,
+                    incomingDamageNow,
+                    hasStrongerBlockInHand: hasStrongerBlock,
+                    deckSize: deckSz,
+                    actIndex: actIdx,
+                    sameIdCountInHand: sameIdCount);
             }
 
             case CardSelectIntent.FetchFromCombatPile:

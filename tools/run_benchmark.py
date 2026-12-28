@@ -143,6 +143,7 @@ def run_single_seed(
     appdata_sts2: Path | None = None,
     clairvoyant: bool = False,
     no_combat_sl: bool = False,
+    keep_stdout_logs: bool = False,
 ) -> dict:
     clean_worker_run_saves(appdata_sts2, worker_uid)
     run_log = log_dir / f"seed_{seed}_{character}_A{ascension}.log"
@@ -242,6 +243,18 @@ def run_single_seed(
     new_record["wall_sec"] = elapsed
     new_record["exit_code"] = return_code
     new_record["worker_uid"] = worker_uid
+
+    is_normal_finish = (
+        not timed_out
+        and (bool(new_record.get("victory")) or new_record.get("outcome") == "defeat")
+    )
+    if is_normal_finish and not keep_stdout_logs:
+        try:
+            if stdout_log.exists():
+                stdout_log.unlink()
+        except OSError:
+            pass
+
     return new_record
 
 
@@ -307,6 +320,7 @@ def main() -> int:
     parser.add_argument("--no-neow", action="store_true", help="Do not reveal NeowEpoch (simulate first tutorial run)")
     parser.add_argument("--clairvoyant", action="store_true", help="Enable Clairvoyant lookahead mode (STS2TRAINER_BENCH_CLAIRVOYANT=1)")
     parser.add_argument("--no-combat-sl", action="store_true", help="Disable automatic combat S/L retry even when --clairvoyant is enabled")
+    parser.add_argument("--keep-stdout-logs", action="store_true", help="Keep *_stdout.log files even for normal win/defeat runs (default: delete on normal finish, keep on error/crash/timeout)")
     parser.add_argument("--seeds", nargs="*", help="Explicit seed list (e.g. --seeds BENCH1 BENCH2 BENCH3)")
     parser.add_argument("--count", type=int, default=5, help="Number of sequential seeds if --seeds not provided")
     parser.add_argument("--seed-prefix", default="STS2BENCH", help="Prefix for generated seeds")
@@ -367,6 +381,7 @@ def main() -> int:
                 appdata_sts2=appdata_sts2 if appdata_sts2.exists() else None,
                 clairvoyant=args.clairvoyant,
                 no_combat_sl=args.no_combat_sl,
+                keep_stdout_logs=args.keep_stdout_logs,
             )
             if (
                 rec.get("outcome") == "crash_or_no_result"
@@ -391,6 +406,7 @@ def main() -> int:
                     appdata_sts2=appdata_sts2 if appdata_sts2.exists() else None,
                     clairvoyant=args.clairvoyant,
                     no_combat_sl=args.no_combat_sl,
+                    keep_stdout_logs=args.keep_stdout_logs,
                 )
             with print_lock:
                 completed_count += 1

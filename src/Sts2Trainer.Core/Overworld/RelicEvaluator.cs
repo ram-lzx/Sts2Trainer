@@ -196,6 +196,33 @@ public static class RelicEvaluator
             return actIndex >= 2 ? 80 : 86;
         }
 
+        if (id.Contains("SEAL_OF_GOLD") || title.Contains("黄金印"))
+        {
+            // +1 Energy per turn while Gold >= 3 (costs 3 Gold/turn; needs shop reserve floor)
+            return 84;
+        }
+
+        if (id.Contains("PAELS_FLESH") || title.Contains("佩尔之肉"))
+        {
+            // No extra energy on Turns 1-2; +1 Energy only from Turn 3 onward.
+            return 74;
+        }
+
+        if (id.Contains("FORGOTTEN_SOUL") || title.Contains("遗忘之魂"))
+        {
+            // Deals 1 damage to a random enemy on every Exhaust (zero downside).
+            return exhaustCards >= 2 ? 80 : 70;
+        }
+
+        if (id.Contains("MIGHTY_WINGS") || title.Contains("强悍之翼"))
+        {
+            // Permanent +2 Strength whenever an attack deals >= 30 damage.
+            bool hasBigHitSynergy = deck.Any(c =>
+                c.Category == CardCategory.Attack &&
+                (c.BaseDamage * Math.Max(1, c.Hits) >= 18 || c.CostsX || c.Id.ToUpperInvariant() is "BLUDGEON" or "FIEND_FIRE" or "BODY_SLAM" or "UPPERCUT"));
+            return hasBigHitSynergy ? 86 : 78;
+        }
+
         double score = 72.0;
 
         // 2. Per-turn Energy Boss/Ancient Relics (+1 [E] every turn)

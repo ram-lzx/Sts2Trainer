@@ -144,10 +144,13 @@ public sealed record EnemyCombatSnapshot(
     IReadOnlyList<AttackHitGroup>? NextTurnAttackHits = null,
     string NextTurnIntentSummary = "",
     bool HasNextTurnPrediction = false,
-    int FlutterStacks = 0)
+    int FlutterStacks = 0,
+    IReadOnlyList<AttackHitGroup>? TurnAfterNextAttackHits = null,
+    bool HasTurnAfterNextPrediction = false)
 {
     public IReadOnlyList<AttackHitGroup> SafeHits => AttackHits ?? Array.Empty<AttackHitGroup>();
     public IReadOnlyList<AttackHitGroup> SafeNextTurnHits => NextTurnAttackHits ?? Array.Empty<AttackHitGroup>();
+    public IReadOnlyList<AttackHitGroup> SafeTurnAfterNextHits => TurnAfterNextAttackHits ?? Array.Empty<AttackHitGroup>();
     public IReadOnlyList<PowerInfoSnapshot> SafePowers => AllPowers ?? Array.Empty<PowerInfoSnapshot>();
     public IReadOnlyList<string> SafeIntentHistory => RecentIntentHistory ?? Array.Empty<string>();
 
@@ -375,7 +378,8 @@ public sealed record CombatSnapshot(
     IClairvoyantRng? ClairvoyantShuffleRng = null,
     IClairvoyantRng? ClairvoyantCardSelectRng = null,
     IReadOnlyDictionary<string, IReadOnlyList<CardSnapshot>>? ClairvoyantPotionGeneratedCards = null,
-    CardSnapshot? ClairvoyantInfernalBladeCard = null)
+    CardSnapshot? ClairvoyantInfernalBladeCard = null,
+    IReadOnlyList<CardSnapshot>? ClairvoyantStokeCards = null)
 {
     public IReadOnlyList<PotionSnapshot> SafePotions => Potions ?? Array.Empty<PotionSnapshot>();
     public IReadOnlyList<RelicSnapshot> SafeRelics => Relics ?? Array.Empty<RelicSnapshot>();

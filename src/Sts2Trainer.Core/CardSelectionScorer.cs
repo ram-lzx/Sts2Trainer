@@ -58,20 +58,128 @@ public static partial class CardSelectionScorer
         return 40.0 + c.BaseDamage * Math.Max(1, c.Hits) * 1.2 + c.EffectiveBlock * 1.2 + (c.DrawAmount * 8.0);
     }
 
-    public static double ScoreForDiscardHand(CardSnapshot c, int energyNow, int incomingDamage)
+    public static double ScoreForDiscardHand(
+        CardSnapshot c,
+        int energyNow,
+        int incomingDamage,
+        bool hasStrongerBlockInHand = false,
+        int deckSize = 0,
+        int actIndex = 0,
+        int sameIdCountInHand = 1)
     {
         // Sly cards trigger FOR FREE when discarded!
         if (c.Roles.HasFlag(CardRoles.Sly)) return 160.0;
         if (c.EndOfTurnSelfHpLoss > 0 || c.EndOfTurnLoseHpPerHandCard || c.EndOfTurnSelfDamage > 0) return 140.0;
         if (c.Category is CardCategory.Status or CardCategory.Curse) return 115.0;
         if (!c.CostsX && c.Cost > energyNow) return 85.0;
-        if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)) return 65.0;
+        if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase)) return sameIdCountInHand >= 2 ? 68.0 : 65.0;
         if (c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase))
         {
-            // Keep healthy Defends on heavy-attack turns; allow discarding Frail-crippled (<=4 blk) or 0-incoming Defends
-            return incomingDamage <= 0 ? 75.0 : (c.EffectiveBlock <= 4 ? 60.0 : 42.0);
+            if (incomingDamage <= 0) return 78.0;
+            if (!c.IsUpgraded && (c.EffectiveBlock <= 4 || hasStrongerBlockInHand || incomingDamage <= 10 || (actIndex >= 1 && deckSize >= 16)))
+            {
+                return 60.0;
+            }
+            return c.EffectiveBlock <= 4 ? 60.0 : 44.0;
         }
         return 25.0 - c.DrawAmount * 5.0;
+    }
+
+    public static double ScoreCardTurnUtility(CardSnapshot c, int energyNow, int incomingDamage)
+    {
+        if (c.EndOfTurnSelfHpLoss > 0 || c.EndOfTurnLoseHpPerHandCard || c.EndOfTurnSelfDamage > 0 || c.MaxCardsPerTurnWhileInHand > 0)
+        {
+            return -50.0;
+        }
+        if (c.Category is CardCategory.Status or CardCategory.Curse || c.Dynamics.HasFlag(CardDynamics.Unplayable))
+        {
+            return -35.0;
+        }
+
+        bool affordable = c.CostsX || c.Cost <= energyNow;
+        double util = affordable ? 4.0 : -18.0;
+        if (c.Category == CardCategory.Power) util += affordable ? 30.0 : 2.0;
+        util += c.DrawAmount * 8.0;
+        if (!c.RequiresExhaustThisTurnForEnergy) util += c.GainsEnergy * 10.0 - c.SelfHpLoss * 1.2;
+        util += c.EffectiveBlock * (incomingDamage > 0 ? 1.85 : 0.45);
+        util += c.BaseDamage * Math.Max(1, c.Hits) * 1.15;
+        util += (c.AppliesWeak + c.AppliesVulnerable) * 6.0 + c.AppliesStrengthDown * 4.5;
+        util += (c.GainsStrength + c.GainsDexterity) * 7.0;
+        if (c.GainsIntangible > 0 || c.GainsBuffer > 0) util += 26.0;
+        if (c.Cost == 0 && !c.CostsX) util += 4.0;
+        return util;
+    }
+
+    /// <summary>
+    /// Clairvoyant mulligan selector for Gambling Chip / Gambler's Brew:
+    /// greedily compares worst hand cards against the exact upcoming draw stream,
+    /// discarding ONLY while net utility improves and NEVER swapping playable cards into Curses/Status.
+    /// </summary>
+    public static IReadOnlyList<int> ChooseClairvoyantMulliganIndices(
+        IReadOnlyList<CardSnapshot> hand,
+        IReadOnlyList<CardSnapshot> upcomingDraw,
+        int energyNow,
+        int incomingDamage,
+        int maxSelect,
+        int minSelect = 0)
+    {
+        if (hand.Count == 0 || maxSelect <= 0) return Array.Empty<int>();
+
+        int cap = Math.Min(maxSelect, hand.Count);
+        var orderedHandIndices = Enumerable.Range(0, hand.Count)
+            .OrderBy(i =>
+            {
+                CardSnapshot c = hand[i];
+                if (c.Roles.HasFlag(CardRoles.Sly)) return -1000.0;
+                if (c.EndOfTurnSelfHpLoss > 0 || c.EndOfTurnLoseHpPerHandCard || c.EndOfTurnSelfDamage > 0) return -500.0;
+                if (c.Category is CardCategory.Status or CardCategory.Curse || c.Dynamics.HasFlag(CardDynamics.Unplayable)) return -400.0;
+                return ScoreCardTurnUtility(c, energyNow, incomingDamage);
+            })
+            .ToList();
+
+        var selected = new List<int>(cap);
+        for (int k = 0; k < orderedHandIndices.Count && selected.Count < cap; k++)
+        {
+            int idx = orderedHandIndices[k];
+            if (selected.Count < minSelect)
+            {
+                selected.Add(idx);
+                continue;
+            }
+
+            if (k >= upcomingDraw.Count) break;
+            CardSnapshot outCard = hand[idx];
+            CardSnapshot inCard = upcomingDraw[k];
+            double outUtil = ScoreCardTurnUtility(outCard, energyNow, incomingDamage);
+            double inUtil = ScoreCardTurnUtility(inCard, energyNow, incomingDamage);
+
+            if (outCard.Roles.HasFlag(CardRoles.Sly))
+            {
+                if (inUtil > -45.0)
+                {
+                    selected.Add(idx);
+                }
+                continue;
+            }
+
+            bool outIsGood = outCard.Category is not (CardCategory.Status or CardCategory.Curse) &&
+                             !outCard.Dynamics.HasFlag(CardDynamics.Unplayable) &&
+                             outUtil > 0.0;
+            bool inIsHarmfulOrJunk = inCard.Category is CardCategory.Status or CardCategory.Curse ||
+                                     inCard.Dynamics.HasFlag(CardDynamics.Unplayable) ||
+                                     inUtil < 0.0;
+            if (outIsGood && inIsHarmfulOrJunk)
+            {
+                continue;
+            }
+
+            if (inUtil > outUtil + 2.0)
+            {
+                selected.Add(idx);
+            }
+        }
+
+        return selected;
     }
 
     public static bool IsCombatDamageSource(CardSnapshot c)
