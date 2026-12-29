@@ -4914,4 +4914,296 @@ public class CoreTests
         Assert.True(speedDec.ShouldUse, speedDec.Reason);
         Assert.True(rockDec.ShouldUse, rockDec.Reason);
     }
+
+    [Fact]
+    public void V56_ExplorationSampler_GreedyWhenEpsZero()
+    {
+        var scores = new[] { 82, 76, 70 };
+        var pick = ExplorationSampler.Sample(scores, eps: 0.0, temperature: 12.0, maxGapFromBest: 20, seedHash: 123);
+        Assert.Equal(0, pick.SelectedIndex);
+        Assert.False(pick.Explored);
+        Assert.Equal(1.0, pick.Propensity, 6);
+    }
+
+    [Fact]
+    public void V56_ExplorationSampler_RespectsGapGuardAndValidPropensity()
+    {
+        var scores = new[] { 90, 60, 50 };
+        for (int s = 0; s < 20; s++)
+        {
+            var pick = ExplorationSampler.Sample(scores, eps: 0.4, temperature: 12.0, maxGapFromBest: 20, seedHash: s);
+            Assert.Equal(0, pick.SelectedIndex);
+            Assert.False(pick.Explored);
+            Assert.Equal(1.0, pick.Propensity, 6);
+        }
+    }
+
+    [Fact]
+    public void V56_ExplorationSampler_SamplesAlternativeDeterministically()
+    {
+        var scores = new[] { 80, 78, 76 };
+        var first = ExplorationSampler.Sample(scores, eps: 0.30, temperature: 12.0, maxGapFromBest: 20, seedHash: 4242);
+        var repeat = ExplorationSampler.Sample(scores, eps: 0.30, temperature: 12.0, maxGapFromBest: 20, seedHash: 4242);
+        Assert.Equal(first, repeat);
+
+        int exploredCount = 0;
+        for (int s = 1; s <= 200; s++)
+        {
+            var pick = ExplorationSampler.Sample(scores, eps: 0.30, temperature: 12.0, maxGapFromBest: 20, seedHash: s * 997);
+            Assert.InRange(pick.SelectedIndex, 0, 2);
+            Assert.True(pick.Propensity > 0.0 && pick.Propensity <= 1.0);
+            if (pick.Explored) exploredCount++;
+        }
+        Assert.True(exploredCount > 10 && exploredCount < 90, $"Unexpected exploredCount={exploredCount}");
+    }
+
+    private static string BuildSyntheticValueModelJson(
+        double blendLrWeight = 1.0,
+        float wCardStrong = 0.45f,
+        int nStrong = 300,
+        float wCardRare = 0.45f,
+        int nRare = 5,
+        float wCardBad = -1.2f,
+        int nBad = 200,
+        float wRelicGood = 0.6f,
+        int nRelic = 200,
+        bool includeMlpFolds = false)
+    {
+        var names = new List<string>
+        {
+            "macro:act_norm", "macro:floor_norm", "macro:hp_ratio", "macro:max_hp_norm",
+            "macro:gold_norm", "macro:deck_size", "macro:upgraded_count", "macro:upgrade_ratio",
+            "macro:basic_strikes", "macro:basic_defends", "macro:curses", "macro:relic_count", "macro:max_energy",
+            "syn:exhaust_fnp", "syn:exhaust_de", "syn:selfhp_rupture", "syn:multihit_str",
+            "syn:highhp_healrelic", "syn:late_thin", "syn:energy_highcost", "syn:vuln_attacks",
+            "card:BURNING_PACT", "card:RARE_TEST_CARD", "card:BAD_TEST_CARD", "card:STRIKE_IRONCLAD",
+            "relic:ANCHOR", "boss:QUEEN_BOSS", "regime:explore_v45"
+        };
+        int d = names.Count;
+        var mu = Enumerable.Repeat(0.0f, d).ToArray();
+        var sd = Enumerable.Repeat(1.0f, d).ToArray();
+        var w = new float[d];
+        w[21] = wCardStrong;
+        w[22] = wCardRare;
+        w[23] = wCardBad;
+        w[24] = -0.35f;
+        w[25] = wRelicGood;
+        w[27] = -0.2f;
+        var counts = new int[d];
+        Array.Fill(counts, 200);
+        counts[21] = nStrong;
+        counts[22] = nRare;
+        counts[23] = nBad;
+        counts[24] = 400;
+        counts[25] = nRelic;
+
+        var synSets = new Dictionary<string, string[]>
+        {
+            ["curse_ids"] = new[] { "ASCENDERS_BANE", "DECAY" },
+            ["exhaust_enablers"] = new[] { "BURNING_PACT" },
+            ["self_hp_cards"] = new[] { "OFFERING" },
+            ["multihit_cards"] = new[] { "SWORD_BOOMERANG" },
+            ["str_sources"] = new[] { "INFLAME" },
+            ["heal_relics"] = new[] { "BURNING_BLOOD" },
+            ["high_cost_cards"] = new[] { "BLUDGEON" },
+            ["vuln_cards"] = new[] { "BASH" },
+            ["real_attacks"] = new[] { "BASH", "BLUDGEON" }
+        };
+
+        var artifact = new OverworldValueArtifact
+        {
+            Version = "overworld_value_v1_step",
+            Character = "IRONCLAD",
+            Ascension = 10,
+            NumRuns = 300,
+            NumSteps = 3000,
+            MacroCount = 13,
+            SynergyCount = 8,
+            ScaledCount = 21,
+            LatestRegime = "explore_v45",
+            BlendLrWeight = blendLrWeight,
+            SynergySets = synSets,
+            FeatureNames = names.ToArray(),
+            FeatureRunCounts = counts,
+            ScalerMean = mu,
+            ScalerStd = sd,
+            LinearWeights = w,
+            LinearBias = 0.0f,
+            MlpFolds = includeMlpFolds
+                ? new List<MlpFoldArtifact>
+                {
+                    new()
+                    {
+                        ScalerMean = Enumerable.Repeat(0.0f, 21).ToArray(),
+                        ScalerStd = Enumerable.Repeat(1.0f, 21).ToArray(),
+                        W1 = Enumerable.Range(0, d).Select(i => new[] { i == 21 ? 1.0f : 0.0f, i == 2 ? 0.5f : 0.0f }).ToArray(),
+                        B1 = new[] { 0.0f, 0.0f },
+                        W2 = new[] { new[] { 1.0f }, new[] { -0.5f } },
+                        B2 = new[] { 0.1f },
+                        W3 = new[] { new[] { 0.8f } },
+                        B3 = new[] { -0.1f },
+                        WSkip = Enumerable.Range(0, d).Select(i => new[] { i == 21 ? 0.3f : 0.0f }).ToArray()
+                    },
+                    new()
+                    {
+                        ScalerMean = Enumerable.Repeat(0.0f, 21).ToArray(),
+                        ScalerStd = Enumerable.Repeat(1.0f, 21).ToArray(),
+                        W1 = Enumerable.Range(0, d).Select(_ => new[] { 0.0f, 0.0f }).ToArray(),
+                        B1 = new[] { 0.0f, 0.0f },
+                        W2 = new[] { new[] { 0.0f }, new[] { 0.0f } },
+                        B2 = new[] { 0.0f },
+                        W3 = new[] { new[] { 0.0f } },
+                        B3 = new[] { 0.0f },
+                        WSkip = Enumerable.Range(0, d).Select(_ => new[] { 0.0f }).ToArray()
+                    }
+                }
+                : null
+        };
+        return System.Text.Json.JsonSerializer.Serialize(artifact);
+    }
+
+    [Fact]
+    public void V57_OverworldValueModel_LinearAndResidualMlpForwardPrecision()
+    {
+        static double Sig(double z) => 1.0 / (1.0 + Math.Exp(-z));
+        static double Silu(double x) => x * Sig(x);
+
+        string json = BuildSyntheticValueModelJson(blendLrWeight: 0.5, wCardStrong: 0.6f, includeMlpFolds: true);
+        var model = OverworldValueModel.LoadFromJson(json, "test_blend");
+        Assert.NotNull(model);
+
+        var deck = new[]
+        {
+            new CardSnapshot("BURNING_PACT", "燃烧契约", CardCategory.Skill, 1, false, 0, false, CardRoles.Draw | CardRoles.ExhaustSynergy, DrawAmount: 2, ExhaustsSelectedHandCards: 1)
+        };
+        var state = new OverworldFeatureState(
+            ActIndex: 1, Floor: 20, PlayerHp: 60, PlayerMaxHp: 80, Gold: 100, MaxEnergy: 3,
+            Deck: deck, RelicIds: new[] { "BURNING_BLOOD" }, ActBossId: "QUEEN_BOSS");
+
+        // Analytical LR: x[21]=1 (w=0.6), x[27]=1 (w=-0.2) -> logit=0.4
+        double expectedLr = Sig(0.4);
+        // Analytical Fold 0 MLP: x[2]=0.75, x[21]=1.0
+        double a1_0 = Silu(1.0);
+        double a1_1 = Silu(0.75 * 0.5);
+        double a2_0 = Silu(a1_0 * 1.0 + a1_1 * (-0.5) + 0.1);
+        double logitMlp0 = a2_0 * 0.8 - 0.1 + 0.3;
+        double expectedMlp = 0.5 * (Sig(logitMlp0) + Sig(0.0));
+        double expected = 0.5 * expectedLr + 0.5 * expectedMlp;
+
+        double actual = model!.PredictWinProb(state);
+        Assert.Equal(expected, actual, 5);
+    }
+
+    [Fact]
+    public void V57_OverworldValueModel_DisabledWhenEnvIsNone()
+    {
+        string? prev = Environment.GetEnvironmentVariable("STS2TRAINER_ML_MODEL");
+        try
+        {
+            OverworldValueModel.SetOverrideForTesting(null);
+            Environment.SetEnvironmentVariable("STS2TRAINER_ML_MODEL", "NONE");
+            OverworldValueModel.ReloadFromEnvironment();
+            Assert.Null(OverworldValueModel.Active);
+            Assert.Equal("NONE", OverworldValueModel.ActiveModelTag);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("STS2TRAINER_ML_MODEL", prev);
+            OverworldValueModel.ReloadFromEnvironment();
+            OverworldValueModel.SetOverrideForTesting(null);
+        }
+    }
+
+    [Fact]
+    public void V57_OverworldValueModel_ClampingAndEmpiricalBayesShrinkage()
+    {
+        // High weight tests clamping; identical weight on n=300 vs n=5 tests shrinkage
+        string json = BuildSyntheticValueModelJson(
+            blendLrWeight: 1.0,
+            wCardStrong: 0.45f, nStrong: 300,
+            wCardRare: 0.45f, nRare: 5,
+            wCardBad: -3.0f, nBad: 500,
+            wRelicGood: 3.0f, nRelic: 500);
+        var model = OverworldValueModel.LoadFromJson(json, "test_clamp");
+        Assert.NotNull(model);
+
+        try
+        {
+            OverworldValueModel.SetOverrideForTesting(model, alphaOverride: 160.0);
+            var baseState = new OverworldFeatureState(
+                ActIndex: 1, Floor: 20, PlayerHp: 60, PlayerMaxHp: 80, Gold: 150, MaxEnergy: 3,
+                Deck: new[] { new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6) },
+                RelicIds: new[] { "BURNING_BLOOD" }, ActBossId: "QUEEN_BOSS");
+
+            var strong = new CardSnapshot("BURNING_PACT", "燃烧契约", CardCategory.Skill, 1, false, 0, false);
+            var rare = new CardSnapshot("RARE_TEST_CARD", "稀有测试", CardCategory.Skill, 1, false, 0, false);
+            var bad = new CardSnapshot("BAD_TEST_CARD", "负面测试", CardCategory.Skill, 1, false, 0, false);
+
+            int dStrong = model!.ComputeDraftCardDeltaScore(baseState, strong);
+            int dRare = model.ComputeDraftCardDeltaScore(baseState, rare);
+            int dBad = model.ComputeDraftCardDeltaScore(baseState, bad);
+            int dRelic = model.ComputeRelicDeltaScore(baseState, "ANCHOR");
+            int dRem = model.ComputeCardRemovalDeltaScore(
+                baseState with { Deck = new[] { bad } }, bad, goldCost: 75);
+
+            Assert.True(dStrong > dRare && dRare >= 0, $"Expected shrinkage dStrong({dStrong}) > dRare({dRare}) >= 0");
+            Assert.Equal(-22, dBad);
+            Assert.Equal(22, dRelic);
+            Assert.Equal(18, dRem);
+        }
+        finally
+        {
+            OverworldValueModel.SetOverrideForTesting(null);
+        }
+    }
+
+    [Fact]
+    public void V57_OverworldValueModel_IntegratesWithDraftRelicAndShopAnalyzers()
+    {
+        string json = BuildSyntheticValueModelJson(
+            blendLrWeight: 1.0,
+            wCardStrong: 0.7f, nStrong: 300,
+            wRelicGood: 0.8f, nRelic: 300);
+        var model = OverworldValueModel.LoadFromJson(json, "test_integ");
+        Assert.NotNull(model);
+
+        var deck = Enumerable.Repeat(
+            new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6), 6)
+            .Concat(Enumerable.Repeat(
+                new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5), 5))
+            .ToList();
+        var burningPact = new CardSnapshot("BURNING_PACT", "燃烧契约", CardCategory.Skill, 1, false, 0, false, CardRoles.Draw | CardRoles.ExhaustSynergy, DrawAmount: 2, ExhaustsSelectedHandCards: 1);
+
+        // Baseline without ML
+        OverworldValueModel.SetOverrideForTesting(null);
+        int baseDraft = DraftSynergyRanker.EvaluateAll(deck, new[] { burningPact }, 1, 60, 80, 6, "QUEEN_BOSS", 10, new[] { "BURNING_BLOOD" }, 20, 150, 3)
+            .RankedOptions.First(o => !o.IsSkip).Score;
+        int baseRelic = RelicEvaluator.ScoreRelic("ANCHOR", "船锚", "战斗开始获得10格挡", deck, 1, 60, 80, 6, 3, new[] { "BURNING_BLOOD" }, 20, 150, "QUEEN_BOSS");
+        var shopItems = new[]
+        {
+            new ShopItemCandidate(0, ShopItemKind.Card, "BURNING_PACT", "燃烧契约", 70, true, Card: burningPact),
+            new ShopItemCandidate(1, ShopItemKind.Relic, "ANCHOR", "船锚", 150, true, DescriptionText: "战斗开始获得10格挡"),
+            new ShopItemCandidate(2, ShopItemKind.CardRemoval, "CARD_REMOVAL", "删牌服务", 75, true)
+        };
+        var baseShop = ShopAnalyzer.EvaluateAllCandidates(shopItems, deck, 200, 1, 60, 80, 0, 3, 6, "QUEEN_BOSS", 10, false, 20, 3, new[] { "BURNING_BLOOD" });
+
+        try
+        {
+            OverworldValueModel.SetOverrideForTesting(model, alphaOverride: 160.0);
+            var mlDraftRes = DraftSynergyRanker.EvaluateAll(deck, new[] { burningPact }, 1, 60, 80, 6, "QUEEN_BOSS", 10, new[] { "BURNING_BLOOD" }, 20, 150, 3)
+                .RankedOptions.First(o => !o.IsSkip);
+            int mlRelic = RelicEvaluator.ScoreRelic("ANCHOR", "船锚", "战斗开始获得10格挡", deck, 1, 60, 80, 6, 3, new[] { "BURNING_BLOOD" }, 20, 150, "QUEEN_BOSS");
+            var mlShop = ShopAnalyzer.EvaluateAllCandidates(shopItems, deck, 200, 1, 60, 80, 0, 3, 6, "QUEEN_BOSS", 10, false, 20, 3, new[] { "BURNING_BLOOD" });
+
+            Assert.True(mlDraftRes.Score > baseDraft, $"Expected ML draft {mlDraftRes.Score} > base {baseDraft}");
+            Assert.Contains("[ML +", mlDraftRes.OneLineReason);
+            Assert.True(mlRelic >= baseRelic, $"Expected ML relic {mlRelic} >= base {baseRelic}");
+            Assert.True(mlShop[2].Score > baseShop[2].Score, $"Expected ML card removal {mlShop[2].Score} > base {baseShop[2].Score}");
+            Assert.Contains("[ML +", mlShop[2].Reason);
+        }
+        finally
+        {
+            OverworldValueModel.SetOverrideForTesting(null);
+        }
+    }
 }

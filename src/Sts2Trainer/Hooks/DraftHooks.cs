@@ -244,7 +244,11 @@ public static class DraftHooks
             playerMaxHp: player.Creature.MaxHp,
             postCombatHeal: postCombatHeal,
             actBossId: actBossId,
-            ascensionLevel: rs?.AscensionLevel ?? 0);
+            ascensionLevel: rs?.AscensionLevel ?? 0,
+            currentRelicIds: player.Relics.Select(r => r.Id.Entry).ToList(),
+            floor: rs?.TotalFloor ?? 0,
+            gold: player.Gold,
+            maxEnergy: player.MaxEnergy);
 
         _activeOverlay.SetRecommendation(summary, focusedCardId);
         ApplyDraftHighlights(summary);

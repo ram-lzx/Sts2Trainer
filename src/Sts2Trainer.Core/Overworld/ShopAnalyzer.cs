@@ -65,7 +65,8 @@ public static class ShopAnalyzer
         int ascensionLevel = 0,
         bool hasSealOfGold = false,
         int floor = 0,
-        int maxEnergy = 3)
+        int maxEnergy = 3,
+        IReadOnlyList<string>? currentRelicIds = null)
     {
         if (items.Count == 0) return Array.Empty<ShopItemEvaluation>();
 
@@ -94,7 +95,11 @@ public static class ShopAnalyzer
                 playerMaxHp,
                 postCombatHeal,
                 actBossId: actBossId,
-                ascensionLevel: ascensionLevel);
+                ascensionLevel: ascensionLevel,
+                currentRelicIds: currentRelicIds,
+                floor: floor,
+                gold: gold,
+                maxEnergy: maxEnergy);
 
             var scoreById = draftEval.RankedOptions
                 .Where(r => !r.IsSkip)
@@ -130,6 +135,20 @@ public static class ShopAnalyzer
                         score = 76;
                         reason = isAct3Clearance ? "终局清仓：删基础牌压缩决战循环" : "低价删基础牌精简次轮循环";
                     }
+                    if (score > 0 && OverworldValueModel.Active is { } remMl && currentDeck.Count > 0)
+                    {
+                        CardSnapshot remTarget = currentDeck.OrderByDescending(ScoreCardForRemoval).First();
+                        var baseState = new OverworldFeatureState(actIndex, floor, playerHp, playerMaxHp, gold, maxEnergy, currentDeck, currentRelicIds, actBossId);
+                        int mlRemDelta = remMl.ComputeCardRemovalDeltaScore(baseState, remTarget, item.Cost);
+                        if (mlRemDelta != 0)
+                        {
+                            score = Math.Clamp(score + mlRemDelta, 0, 100);
+                            if (Math.Abs(mlRemDelta) >= 3)
+                            {
+                                reason += $" [ML {(mlRemDelta > 0 ? "+" : "")}{mlRemDelta}]";
+                            }
+                        }
+                    }
                     break;
 
                 case ShopItemKind.Relic:
@@ -143,7 +162,11 @@ public static class ShopAnalyzer
                         playerHp,
                         playerMaxHp,
                         postCombatHeal,
-                        maxEnergy);
+                        maxEnergy,
+                        currentRelicIds,
+                        floor,
+                        gold,
+                        actBossId);
 
                     if (relicVal >= 72)
                     {
@@ -242,12 +265,13 @@ public static class ShopAnalyzer
         int ascensionLevel = 0,
         bool hasSealOfGold = false,
         int floor = 0,
-        int maxEnergy = 3)
+        int maxEnergy = 3,
+        IReadOnlyList<string>? currentRelicIds = null)
     {
         IReadOnlyList<ShopItemEvaluation> evals = EvaluateAllCandidates(
             items, currentDeck, gold, actIndex, playerHp, playerMaxHp,
             currentPotionCount, maxPotionSlots, postCombatHeal, actBossId, ascensionLevel,
-            hasSealOfGold, floor, maxEnergy);
+            hasSealOfGold, floor, maxEnergy, currentRelicIds);
 
         int buyThreshold = GetBuyThreshold(actIndex, floor);
         int spendableGold = Math.Max(0, gold - GetGoldReserve(hasSealOfGold, actIndex));

@@ -153,7 +153,11 @@ public static class EventDecisionHooks
             deckSize: player.Deck.Cards.Count,
             actIndex: rs.CurrentActIndex,
             currentDeck: deck,
-            postCombatHeal: postCombatHeal);
+            postCombatHeal: postCombatHeal,
+            currentMaxEnergy: player.MaxEnergy,
+            currentRelicIds: player.Relics.Select(r => r.Id.Entry).ToList(),
+            floor: rs.TotalFloor,
+            actBossId: StateReader.ReadBossId(rs));
 
         if (summary.RankedOptions.Count == 0)
         {

@@ -20,12 +20,31 @@ public static class RelicEvaluator
         int playerHp,
         int playerMaxHp,
         int postCombatHeal = 0,
-        int currentMaxEnergy = 3)
+        int currentMaxEnergy = 3,
+        IReadOnlyList<string>? currentRelicIds = null,
+        int floor = 0,
+        int gold = 0,
+        string? actBossId = null)
     {
         string id = (relicId ?? string.Empty).ToUpperInvariant();
         if (id.StartsWith("FAKE_", StringComparison.Ordinal))
         {
             return 0;
+        }
+
+        int Finalize(double baseScore)
+        {
+            OverworldValueModel? activeMl = OverworldValueModel.Active;
+            if (activeMl != null)
+            {
+                var baseState = new OverworldFeatureState(actIndex, floor, playerHp, playerMaxHp, gold, currentMaxEnergy, deck, currentRelicIds, actBossId);
+                int mlDelta = activeMl.ComputeRelicDeltaScore(baseState, id);
+                if (mlDelta != 0)
+                {
+                    return (int)Math.Clamp(Math.Round(baseScore + mlDelta), 0, 100);
+                }
+            }
+            return (int)Math.Clamp(Math.Round(baseScore), 0, 99);
         }
 
         string desc = CardTextSemanticParser.StripFormatting(rawOrCleanDescription);
@@ -48,51 +67,51 @@ public static class RelicEvaluator
         {
             // Brimstone gives ALL ENEMIES +1 Strength EVERY TURN (fatal against multi-hit Bosses like Queen / Amalgam unless deck has hyper-burst)
             int multiHitBursts = deck.Count(c => c.CostsX || c.Hits >= 3 || c.ExhaustsAllOtherHandCards);
-            return (multiHitBursts >= 2 && zeroCostCards >= 2) ? 76 : 32;
+            return Finalize((multiHitBursts >= 2 && zeroCostCards >= 2) ? 76 : 32);
         }
 
         if (id.Contains("CHEMICAL_X") || desc.Contains("耗能为X") || lower.Contains("x-cost") || lower.Contains("cost x"))
         {
-            if (xCostCards == 0) return 18;
-            return xCostCards >= 2 ? 93 : 84;
+            if (xCostCards == 0) return Finalize(18);
+            return Finalize(xCostCards >= 2 ? 93 : 84);
         }
 
         if (id.Contains("CHARONS_ASHES") || (desc.Contains("每当你消耗") && desc.Contains("伤害")))
         {
-            return exhaustCards >= 3 ? 89 : (exhaustCards >= 1 ? 77 : 58);
+            return Finalize(exhaustCards >= 3 ? 89 : (exhaustCards >= 1 ? 77 : 58));
         }
 
         if (id.Contains("DEAD_BRANCH"))
         {
-            return exhaustCards >= 2 ? 98 : 88;
+            return Finalize(exhaustCards >= 2 ? 98 : 88);
         }
 
         if (id.Contains("SNECKO_EYE") || desc.Contains("混乱"))
         {
-            if (zeroCostCards >= 4 && highCostCards <= 2) return 42;
-            return highCostCards >= 4 ? 93 : 78;
+            if (zeroCostCards >= 4 && highCostCards <= 2) return Finalize(42);
+            return Finalize(highCostCards >= 4 ? 93 : 78);
         }
 
         if (id.Contains("RUNIC_PYRAMID") || (desc.Contains("不再丢弃") && desc.Contains("手牌")))
         {
-            return 95;
+            return Finalize(95);
         }
 
         if (id.Contains("PANDORAS_BOX") || (desc.Contains("变化所有") && desc.Contains("打击")))
         {
-            return basicCards >= 6 ? 92 : (basicCards >= 4 ? 82 : 62);
+            return Finalize(basicCards >= 6 ? 92 : (basicCards >= 4 ? 82 : 62));
         }
 
         if (id.Contains("ASTROLABE") || (desc.Contains("变化") && desc.Contains("3张") && desc.Contains("升级")))
         {
-            return basicCards >= 3 ? 88 : 74;
+            return Finalize(basicCards >= 3 ? 88 : 74);
         }
 
         if (id.Contains("KALEIDOSCOPE") || title.Contains("万花筒"))
         {
             // High variance Ancient blessing: adds 2 off-class cards; can hit crazy cross-class payoffs (e.g. Dark Embrace in Shiv)
             // but risks diluting early Act 1 synergy with dead mechanics. Rate conservatively below reliable stats/relics.
-            return 54;
+            return Finalize(54);
         }
 
         // High-risk Vakuu / Ancient energy & draw relics with severe structural downsides
@@ -101,23 +120,23 @@ public static class RelicEvaluator
             // Auto-plays up to 13 hand cards randomly on Turn 1 (targeting leftmost enemy, burning all T1 energy).
             bool lowSideEffectDeck = deck.Count > 0 && deck.Count <= 12 &&
                 !deck.Any(c => c.SelfHpLoss > 0 || c.RandomAutoPlayTopDeckAndExhaust || c.ExhaustsAllOtherHandCards);
-            return lowSideEffectDeck ? 54 : 48;
+            return Finalize(lowSideEffectDeck ? 54 : 48);
         }
 
         if (id.Contains("FIDDLE") || title.Contains("提琴"))
         {
             // +2 draw at start of turn, BUT blocks ALL in-turn card draw (NoDraw).
             int drawCards = deck.Count(c => c.DrawAmount > 0 && c.Category != CardCategory.Power);
-            return drawCards <= 1 ? 82
+            return Finalize(drawCards <= 1 ? 82
                 : drawCards == 2 ? 70
                 : drawCards == 3 ? 58
-                : Math.Max(36, 82 - drawCards * 9);
+                : Math.Max(36, 82 - drawCards * 9));
         }
 
         if (id.Contains("BLOOD_SOAKED_ROSE") || title.Contains("血染玫瑰"))
         {
             // +1 Energy per turn, BUT adds forced-first-play curse Enthralled.
-            return exhaustCards >= 2 ? 74 : 68;
+            return Finalize(exhaustCards >= 2 ? 74 : 68);
         }
 
         // Ancient relics recalibrated against 212-run A10 blind holdout + sts2.dll mechanics
@@ -129,89 +148,89 @@ public static class RelicEvaluator
                 string cid = c.Id.ToUpperInvariant();
                 return cid is "FEEL_NO_PAIN" or "DARK_EMBRACE" or "EVOLVE" or "MEDKIT";
             });
-            return hasDazedEngine ? 76 : 64;
+            return Finalize(hasDazedEngine ? 76 : 64);
         }
 
         if (id.Contains("SPIKED_GAUNTLETS") || title.Contains("尖刺护手"))
         {
             // +1 MaxEnergy per turn; all Power cards cost +1 energy.
             int powerCount = deck.Count(c => c.Category == CardCategory.Power);
-            return powerCount == 0 ? 78
+            return Finalize(powerCount == 0 ? 78
                 : powerCount == 1 ? 72
                 : powerCount == 2 ? 64
-                : 52;
+                : 52);
         }
 
         if (id.Contains("PUMPKIN_CANDLE") || title.Contains("南瓜蜡烛"))
         {
             // +1 MaxEnergy for 5 combats only (extinguishes unless rekindled at campfires, costing Smith/Rest).
-            return 68;
+            return Finalize(68);
         }
 
         if (id.Contains("PAELS_TOOTH") || title.Contains("佩尔之牙"))
         {
             // Removes 5 upgradable cards for 1..5 combats before returning them upgraded.
-            return 72;
+            return Finalize(72);
         }
 
         if (id.Contains("PAELS_BLOOD") || title.Contains("佩尔之血"))
         {
             // Permanent +1 card draw every turn.
-            return 90;
+            return Finalize(90);
         }
 
         if (id.Contains("PAELS_CLAW") || title.Contains("佩尔之爪"))
         {
             // Goopy enchantment across eligible deck cards.
-            return 82;
+            return Finalize(82);
         }
 
         if (id.Contains("CLAWS") || title.Contains("利爪"))
         {
             // Transforms up to 6 chosen cards into Maul.
-            return basicCards >= 3 ? 88 : 80;
+            return Finalize(basicCards >= 3 ? 88 : 80);
         }
 
         if (id.Contains("LOOMING_FRUIT") || title.Contains("逼近之果"))
         {
             // Permanent +31 MaxHP.
-            return playerMaxHp <= 85 ? 90 : 87;
+            return Finalize(playerMaxHp <= 85 ? 90 : 87);
         }
 
         if (id.Contains("YUMMY_COOKIE") || title.Contains("美味曲奇"))
         {
             // Immediately upgrades 4 chosen cards.
-            return 87;
+            return Finalize(87);
         }
 
         if (id.Contains("BIIIG_HUG") || title.Contains("大大拥抱"))
         {
             // Immediately removes 4 chosen cards (adds 1 Soot per shuffle).
-            return (basicCards + curses) >= 3 ? 84 : 76;
+            return Finalize((basicCards + curses) >= 3 ? 84 : 76);
         }
 
         if (id.Contains("SIGNET_RING") || title.Contains("印章戒指"))
         {
             // +888 Gold; less impactful in Act 3 than permanent +1 MaxEnergy
-            return actIndex >= 2 ? 80 : 86;
+            return Finalize(actIndex >= 2 ? 80 : 86);
         }
 
         if (id.Contains("SEAL_OF_GOLD") || title.Contains("黄金印"))
         {
             // +1 Energy per turn while Gold >= 3 (costs 3 Gold/turn; needs shop reserve floor)
-            return 84;
+            return Finalize(84);
         }
 
         if (id.Contains("PAELS_FLESH") || title.Contains("佩尔之肉"))
         {
             // No extra energy on Turns 1-2; +1 Energy only from Turn 3 onward.
-            return 74;
+            return Finalize(74);
         }
 
         if (id.Contains("FORGOTTEN_SOUL") || title.Contains("遗忘之魂"))
         {
             // Deals 1 damage to a random enemy on every Exhaust (zero downside).
-            return exhaustCards >= 2 ? 80 : 70;
+            return Finalize(exhaustCards >= 2 ? 80 : 70);
         }
 
         if (id.Contains("MIGHTY_WINGS") || title.Contains("强悍之翼"))
@@ -220,7 +239,7 @@ public static class RelicEvaluator
             bool hasBigHitSynergy = deck.Any(c =>
                 c.Category == CardCategory.Attack &&
                 (c.BaseDamage * Math.Max(1, c.Hits) >= 18 || c.CostsX || c.Id.ToUpperInvariant() is "BLUDGEON" or "FIEND_FIRE" or "BODY_SLAM" or "UPPERCUT"));
-            return hasBigHitSynergy ? 86 : 78;
+            return Finalize(hasBigHitSynergy ? 86 : 78);
         }
 
         double score = 72.0;
@@ -324,6 +343,6 @@ public static class RelicEvaluator
             }
         }
 
-        return (int)Math.Clamp(Math.Round(score), 0, 99);
+        return Finalize(score);
     }
 }

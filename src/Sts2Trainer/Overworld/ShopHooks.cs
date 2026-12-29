@@ -166,7 +166,8 @@ public static class ShopHooks
                 ascensionLevel: rs.AscensionLevel,
                 hasSealOfGold: hasSealOfGold,
                 floor: floor,
-                maxEnergy: player.MaxEnergy);
+                maxEnergy: player.MaxEnergy,
+                currentRelicIds: player.Relics.Select(r => r.Id.Entry).ToList());
 
             if (_overlay == null || !_overlay.IsValid)
             {

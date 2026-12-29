@@ -128,6 +128,17 @@ def clean_worker_run_saves(appdata_sts2: Path | None, worker_uid: int) -> None:
                 pass
 
 
+def _safe_unlink(path: Path, retries: int = 6, delay: float = 0.25) -> None:
+    for attempt in range(retries):
+        try:
+            if path.exists():
+                path.unlink()
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 < retries:
+                time.sleep(delay)
+
+
 def run_single_seed(
     idx: int,
     game_exe: Path,
@@ -144,6 +155,10 @@ def run_single_seed(
     clairvoyant: bool = False,
     no_combat_sl: bool = False,
     keep_stdout_logs: bool = False,
+    explore_eps: float = 0.0,
+    explore_temp: float = 12.0,
+    ml_model: str | None = None,
+    ml_alpha: float | None = None,
 ) -> dict:
     clean_worker_run_saves(appdata_sts2, worker_uid)
     run_log = log_dir / f"seed_{seed}_{character}_A{ascension}.log"
@@ -164,6 +179,13 @@ def run_single_seed(
     env["STS2TRAINER_BENCH_CLAIRVOYANT"] = "1" if clairvoyant else "0"
     if no_combat_sl:
         env["STS2TRAINER_BENCH_COMBAT_SL"] = "0"
+    if explore_eps > 0:
+        env["STS2TRAINER_BENCH_EXPLORE_EPS"] = str(explore_eps)
+        env["STS2TRAINER_BENCH_EXPLORE_TEMP"] = str(explore_temp)
+    if ml_model is not None:
+        env["STS2TRAINER_ML_MODEL"] = str(ml_model)
+    if ml_alpha is not None:
+        env["STS2TRAINER_ML_ALPHA"] = str(ml_alpha)
     env["STS2TRAINER_BENCH_OUT"] = str(seed_out_jsonl)
     env["STS2TRAINER_BENCH_AUDIT"] = str(audit_jsonl)
     env["STS2TRAINER_BENCH_LOG"] = str(run_log)
@@ -249,11 +271,7 @@ def run_single_seed(
         and (bool(new_record.get("victory")) or new_record.get("outcome") == "defeat")
     )
     if is_normal_finish and not keep_stdout_logs:
-        try:
-            if stdout_log.exists():
-                stdout_log.unlink()
-        except OSError:
-            pass
+        _safe_unlink(stdout_log)
 
     return new_record
 
@@ -321,6 +339,10 @@ def main() -> int:
     parser.add_argument("--clairvoyant", action="store_true", help="Enable Clairvoyant lookahead mode (STS2TRAINER_BENCH_CLAIRVOYANT=1)")
     parser.add_argument("--no-combat-sl", action="store_true", help="Disable automatic combat S/L retry even when --clairvoyant is enabled")
     parser.add_argument("--keep-stdout-logs", action="store_true", help="Keep *_stdout.log files even for normal win/defeat runs (default: delete on normal finish, keep on error/crash/timeout)")
+    parser.add_argument("--explore-eps", type=float, default=0.0, help="Off-policy Softmax-mixture exploration epsilon for overworld decisions (0.0=greedy, 0.15=recommended for ML data)")
+    parser.add_argument("--explore-temp", type=float, default=12.0, help="Softmax temperature for off-policy exploration (default: 12.0)")
+    parser.add_argument("--ml-model", default=None, help="Path to overworld_value_*.json model artifact, or NONE to disable (sets STS2TRAINER_ML_MODEL)")
+    parser.add_argument("--ml-alpha", type=float, default=None, help="Residual scaling coefficient alpha (sets STS2TRAINER_ML_ALPHA)")
     parser.add_argument("--seeds", nargs="*", help="Explicit seed list (e.g. --seeds BENCH1 BENCH2 BENCH3)")
     parser.add_argument("--count", type=int, default=5, help="Number of sequential seeds if --seeds not provided")
     parser.add_argument("--seed-prefix", default="STS2BENCH", help="Prefix for generated seeds")
@@ -382,6 +404,10 @@ def main() -> int:
                 clairvoyant=args.clairvoyant,
                 no_combat_sl=args.no_combat_sl,
                 keep_stdout_logs=args.keep_stdout_logs,
+                explore_eps=args.explore_eps,
+                explore_temp=args.explore_temp,
+                ml_model=args.ml_model,
+                ml_alpha=args.ml_alpha,
             )
             if (
                 rec.get("outcome") == "crash_or_no_result"
@@ -407,6 +433,8 @@ def main() -> int:
                     clairvoyant=args.clairvoyant,
                     no_combat_sl=args.no_combat_sl,
                     keep_stdout_logs=args.keep_stdout_logs,
+                    explore_eps=args.explore_eps,
+                    explore_temp=args.explore_temp,
                 )
             with print_lock:
                 completed_count += 1
@@ -425,11 +453,19 @@ def main() -> int:
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(worker_task, i, s) for i, s in enumerate(seeds)]
-            for fut in concurrent.futures.as_completed(futures):
-                idx, rec = fut.result()
-                ordered_results[idx] = rec
+            with out_jsonl.open("a", encoding="utf-8") as f_stream:
+                for fut in concurrent.futures.as_completed(futures):
+                    idx, rec = fut.result()
+                    ordered_results[idx] = rec
+                    f_stream.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    f_stream.flush()
 
         final_results = [r for r in ordered_results if r is not None]
+        if not args.keep_stdout_logs:
+            for r in final_results:
+                if bool(r.get("victory")) or r.get("outcome") == "defeat":
+                    cand_stdout = run_dir / f"seed_{r.get('seed')}_{r.get('character')}_A{r.get('ascension')}_stdout.log"
+                    _safe_unlink(cand_stdout)
         with out_jsonl.open("w", encoding="utf-8") as f:
             for r in final_results:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")

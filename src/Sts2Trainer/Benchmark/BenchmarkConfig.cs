@@ -10,6 +10,7 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Runs;
+using Sts2Trainer.Core.Overworld;
 using Sts2Trainer.State;
 
 namespace Sts2Trainer.Benchmark;
@@ -27,6 +28,8 @@ public static class BenchmarkConfig
     public static bool UnlockNeow { get; } = ReadEnvOrDefault("STS2TRAINER_BENCH_NO_NEOW", "0") != "1";
     public static bool ClairvoyantMode { get; } = ReadEnvOrDefault("STS2TRAINER_BENCH_CLAIRVOYANT", "0") == "1";
     public static bool CombatSlEnabled { get; } = ReadBoolEnvOrDefault("STS2TRAINER_BENCH_COMBAT_SL", ClairvoyantMode);
+    public static double ExploreEps { get; } = Math.Clamp(ReadNonNegFloatEnvOrDefault("STS2TRAINER_BENCH_EXPLORE_EPS", 0.0f), 0.0f, 0.5f);
+    public static double ExploreTemp { get; } = Math.Max(1.0f, ReadFloatEnvOrDefault("STS2TRAINER_BENCH_EXPLORE_TEMP", 12.0f));
     public static string? OutputPath { get; } = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_OUT")?.Trim();
     public static string? LogFile { get; } = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_LOG")?.Trim();
     public static int MaxTurnsPerCombat { get; } = ReadIntEnvOrDefault("STS2TRAINER_BENCH_MAX_TURNS", 60);
@@ -50,6 +53,8 @@ public static class BenchmarkConfig
     public static int PredErrorTurnCount;
     public static int SlRetriesTotal;
     public static int SlCombatsSaved;
+    public static int ExploreDecisionsCount;
+    public static int ExploreStepsTotal;
     public static readonly List<string> ActBosses = new();
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -77,6 +82,8 @@ public static class BenchmarkConfig
         PredErrorTurnCount = 0;
         SlRetriesTotal = 0;
         SlCombatsSaved = 0;
+        ExploreDecisionsCount = 0;
+        ExploreStepsTotal = 0;
         ActBosses.Clear();
         Interlocked.Exchange(ref _resultWrittenFlag, 0);
         BenchmarkAuditLogger.Reset();
@@ -166,7 +173,11 @@ public static class BenchmarkConfig
                 unused_potions_at_end = unusedPotionsAtEnd,
                 pred_error_turns = predErrorTurns,
                 sl_retries_total = SlRetriesTotal,
-                sl_combats_saved = SlCombatsSaved
+                sl_combats_saved = SlCombatsSaved,
+                explore_eps = Math.Round(ExploreEps, 3),
+                explore_decisions = ExploreDecisionsCount,
+                ml_model = OverworldValueModel.ActiveModelTag,
+                ml_alpha = Math.Round(OverworldValueModel.Alpha, 1)
             };
 
             string line = JsonSerializer.Serialize(payload, JsonOpts);
@@ -212,10 +223,43 @@ public static class BenchmarkConfig
         return ulong.TryParse(val, out ulong parsed) ? parsed : fallback;
     }
 
+    public static ExplorationPick SampleOverworldExploration(
+        IReadOnlyList<int> sortedDescendingScores,
+        string tag,
+        int maxGapFromBest = 22,
+        int maxTopK = 3)
+    {
+        if (ExploreEps <= 0.0 || sortedDescendingScores.Count <= 1)
+        {
+            return new ExplorationPick(0, false, 1.0);
+        }
+
+        int step = ExploreStepsTotal++;
+        int seedHash = StringComparer.Ordinal.GetHashCode($"{Seed}|{LastActIndex}|{LastFloor}|{tag}|{step}");
+        ExplorationPick pick = ExplorationSampler.Sample(
+            sortedDescendingScores,
+            ExploreEps,
+            ExploreTemp,
+            maxGapFromBest,
+            seedHash,
+            maxTopK);
+        if (pick.Explored)
+        {
+            ExploreDecisionsCount++;
+        }
+        return pick;
+    }
+
     private static float ReadFloatEnvOrDefault(string key, float fallback)
     {
         string? val = Environment.GetEnvironmentVariable(key)?.Trim();
         return float.TryParse(val, out float parsed) && parsed > 0.1f ? parsed : fallback;
+    }
+
+    private static float ReadNonNegFloatEnvOrDefault(string key, float fallback)
+    {
+        string? val = Environment.GetEnvironmentVariable(key)?.Trim();
+        return float.TryParse(val, out float parsed) && parsed >= 0.0f ? parsed : fallback;
     }
 
     private static bool ReadBoolEnvOrDefault(string key, bool fallback)

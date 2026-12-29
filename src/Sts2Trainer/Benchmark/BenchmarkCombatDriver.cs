@@ -142,12 +142,16 @@ public static class BenchmarkCombatDriver
             }
         }
 
-        CombatTacticalProfile[] retryProfiles = cachedSave == null
+        int initialPotionCount = initialSnap?.Potions?.Count ?? player.Potions.Count();
+        CombatTacticalProfile[] rawRetryProfiles = cachedSave == null
             ? Array.Empty<CombatTacticalProfile>()
             : (roomType == "Boss" ? BossRetryProfiles : (roomType == "Elite" ? EliteRetryProfiles : Array.Empty<CombatTacticalProfile>()));
+        CombatTacticalProfile[] retryProfiles = initialPotionCount == 0
+            ? rawRetryProfiles.Where(p => p != CombatTacticalProfile.EarlyPotionTempo && p != CombatTacticalProfile.HoldPotionsEarly).ToArray()
+            : rawRetryProfiles;
 
         var combatSw = Stopwatch.StartNew();
-        double slBudgetSec = roomType == "Boss" ? 180.0 : 90.0;
+        double slBudgetSec = roomType == "Boss" ? 120.0 : 90.0;
         int slRetriesUsed = 0;
         int attemptSeq = 0;
         CombatTacticalProfile activeProfile = CombatTacticalProfile.Standard;
@@ -196,7 +200,7 @@ public static class BenchmarkCombatDriver
         if (isF48Boss1 &&
             result.Outcome == AttemptOutcome.Won &&
             slRetriesUsed == 0 &&
-            (result.HpLost >= 28 || result.FinalHp < 55) &&
+            (result.FinalHp < 52 || (result.FinalHp < 62 && result.HpLost >= 35)) &&
             combatSw.Elapsed.TotalSeconds < 120.0)
         {
             CombatTacticalProfile bestWinProfile = activeProfile;
@@ -224,6 +228,10 @@ public static class BenchmarkCombatDriver
                     bestWinProfile = extraProfile;
                     bestWinResult = extra;
                     lastAttemptWasBestWin = true;
+                    if (bestWinResult.FinalHp >= result.FinalHp + 12 && bestWinResult.FinalHp >= 60)
+                    {
+                        break;
+                    }
                 }
                 else
                 {

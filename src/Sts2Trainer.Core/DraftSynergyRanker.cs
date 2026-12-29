@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Sts2Trainer.Core.Overworld;
 
 namespace Sts2Trainer.Core;
 
@@ -36,8 +37,16 @@ public static class DraftSynergyRanker
         int playerMaxHp,
         int postCombatHeal = 0,
         string? actBossId = null,
-        int ascensionLevel = 0)
+        int ascensionLevel = 0,
+        IReadOnlyList<string>? currentRelicIds = null,
+        int floor = 0,
+        int gold = 0,
+        int maxEnergy = 3)
     {
+        OverworldValueModel? activeMl = OverworldValueModel.Active;
+        OverworldFeatureState? mlBaseState = (activeMl != null && currentDeck.Count > 0)
+            ? new OverworldFeatureState(actIndex, floor, playerHp, playerMaxHp, gold, maxEnergy, currentDeck, currentRelicIds, actBossId)
+            : null;
         double ascFactor = Math.Clamp(ascensionLevel / 10.0, 0.0, 1.0);
         int actNumber = Math.Max(1, actIndex + 1);
         int deckSize = currentDeck.Count;
@@ -523,10 +532,19 @@ public static class DraftSynergyRanker
                 score -= 5.5;
             }
 
-            int clamped = (int)Math.Clamp(Math.Round(score), 10, 99);
+            int mlDelta = (activeMl != null && mlBaseState != null)
+                ? activeMl.ComputeDraftCardDeltaScore(mlBaseState, card)
+                : 0;
+            int clamped = mlDelta != 0
+                ? (int)Math.Clamp(Math.Round(score + mlDelta), 0, 100)
+                : (int)Math.Clamp(Math.Round(score), 10, 99);
             string topReason = reasons.Count > 0
                 ? string.Join("；", reasons.OrderByDescending(r => r.Weight).Select(r => r.Text).Distinct().Take(2))
                 : "常规过渡单卡，按牌组厚度权衡跳过";
+            if (Math.Abs(mlDelta) >= 3)
+            {
+                topReason += $" [ML {(mlDelta > 0 ? "+" : "")}{mlDelta}]";
+            }
 
             rawItems.Add((card.Id, card.Title, false, clamped, card.FormatShortRoleTags(), topReason));
         }

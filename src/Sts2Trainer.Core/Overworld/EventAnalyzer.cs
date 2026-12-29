@@ -76,7 +76,10 @@ public static partial class EventAnalyzer
         int actIndex,
         IReadOnlyList<CardSnapshot>? currentDeck = null,
         int postCombatHeal = 0,
-        int currentMaxEnergy = 3)
+        int currentMaxEnergy = 3,
+        IReadOnlyList<string>? currentRelicIds = null,
+        int floor = 0,
+        string? actBossId = null)
     {
         double hpRatio = playerMaxHp > 0 ? Math.Clamp((double)playerHp / playerMaxHp, 0.0, 1.0) : 1.0;
         IReadOnlyList<CardSnapshot> safeDeck = currentDeck ?? Array.Empty<CardSnapshot>();
@@ -169,10 +172,12 @@ public static partial class EventAnalyzer
                 string lostName = !string.IsNullOrWhiteSpace(opt.LostRelicTitle) ? opt.LostRelicTitle! : opt.LostRelicId!;
                 int gainScore = RelicEvaluator.ScoreRelic(
                     opt.RelicId!, gainName, opt.RawRelicDescription ?? opt.Description,
-                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal, currentMaxEnergy);
+                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal, currentMaxEnergy,
+                    currentRelicIds, floor, gold, actBossId);
                 int loseScore = RelicEvaluator.ScoreRelic(
                     opt.LostRelicId!, lostName, opt.LostRelicDescription ?? string.Empty,
-                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal, currentMaxEnergy);
+                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal, currentMaxEnergy,
+                    currentRelicIds, floor, gold, actBossId);
                 int net = gainScore - loseScore;
                 score = 50.0 + net * 0.90;
                 evaluatedExplicitRelic = true;
@@ -196,7 +201,11 @@ public static partial class EventAnalyzer
                     playerHp,
                     playerMaxHp,
                     postCombatHeal,
-                    currentMaxEnergy);
+                    currentMaxEnergy,
+                    currentRelicIds,
+                    floor,
+                    gold,
+                    actBossId);
                 // Center around 50 baseline so a 92-score Energy relic becomes ~86 while an 18-score brick becomes ~24
                 double delta = (relicScore - 50) * 0.85;
                 score += delta;
@@ -217,7 +226,8 @@ public static partial class EventAnalyzer
                 string lostName = !string.IsNullOrWhiteSpace(opt.LostRelicTitle) ? opt.LostRelicTitle! : opt.LostRelicId!;
                 int loseScore = RelicEvaluator.ScoreRelic(
                     opt.LostRelicId!, lostName, opt.LostRelicDescription ?? string.Empty,
-                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal, currentMaxEnergy);
+                    safeDeck, actIndex, playerHp, playerMaxHp, postCombatHeal, currentMaxEnergy,
+                    currentRelicIds, floor, gold, actBossId);
                 int net = 72 - loseScore;
                 score = 50.0 + net * 0.90;
                 evaluatedExplicitRelic = true;
