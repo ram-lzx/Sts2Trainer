@@ -435,6 +435,8 @@ def main() -> int:
                     keep_stdout_logs=args.keep_stdout_logs,
                     explore_eps=args.explore_eps,
                     explore_temp=args.explore_temp,
+                    ml_model=args.ml_model,
+                    ml_alpha=args.ml_alpha,
                 )
             with print_lock:
                 completed_count += 1

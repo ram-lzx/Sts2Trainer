@@ -172,6 +172,12 @@ public static class BenchmarkHooks
             {
                 progress.ObtainEpochOverride(EpochModel.GetId<NeowEpoch>(), EpochState.Revealed);
             }
+            // Unlock full Silent content epochs so core cards and relics are present in benchmark pools
+            progress.ObtainEpochOverride(EpochModel.GetId<Silent2Epoch>(), EpochState.Revealed);
+            progress.ObtainEpochOverride(EpochModel.GetId<Silent3Epoch>(), EpochState.Revealed);
+            progress.ObtainEpochOverride(EpochModel.GetId<Silent5Epoch>(), EpochState.Revealed);
+            progress.ObtainEpochOverride(EpochModel.GetId<Silent6Epoch>(), EpochState.Revealed);
+            progress.ObtainEpochOverride(EpochModel.GetId<Silent7Epoch>(), EpochState.Revealed);
             if (BenchmarkConfig.AscensionLevel > 0)
             {
                 // StartRunLobby.IsAscensionEpochRevealed disables Ascension on fresh profiles unless <Char>4Epoch is revealed!

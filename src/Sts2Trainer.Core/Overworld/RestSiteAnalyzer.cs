@@ -258,11 +258,13 @@ public static class RestSiteAnalyzer
 
         // Qualitative game-changing upgrades (cost reduction, AOE scaling, multi-turn debuff, targeted exhaust, +draw)
         if (c.UpgradeCostDelta < 0) s += (-c.UpgradeCostDelta) * 22.0;
-        if (id is "UPPERCUT" or "WHIRLWIND" or "ARMAMENTS" or "POMMEL_STRIKE" or "DARK_EMBRACE" or "CORRUPTION" or "BARRICADE" or "TRUE_GRIT" or "BODY_SLAM" or "APOTHEOSIS")
+        if (id is "UPPERCUT" or "WHIRLWIND" or "ARMAMENTS" or "POMMEL_STRIKE" or "DARK_EMBRACE" or "CORRUPTION" or "BARRICADE" or "TRUE_GRIT" or "BODY_SLAM" or "APOTHEOSIS" or
+                  "NEUTRALIZE" or "MALAISE" or "WRAITH_FORM" or "AFTERIMAGE" or "AFTER_IMAGE" or "FOOTWORK" or "WELL_LAID_PLANS" or "NIGHTMARE" or "BULLET_TIME" or "SHADOWMELD" or "TRACKING")
         {
             s += 22.0;
         }
-        else if (id is "BASH" or "FEEL_NO_PAIN" or "DEMON_FORM" or "INFLAME" or "OFFERING" or "CRIMSON_MANTLE" or "FLAME_BARRIER" or "SHRUG_IT_OFF" or "HEMOKINESIS" or "FIEND_FIRE" or "BATTLE_TRANCE" or "BURNING_PACT" or "DISMANTLE")
+        else if (id is "BASH" or "FEEL_NO_PAIN" or "DEMON_FORM" or "INFLAME" or "OFFERING" or "CRIMSON_MANTLE" or "FLAME_BARRIER" or "SHRUG_IT_OFF" or "HEMOKINESIS" or "FIEND_FIRE" or "BATTLE_TRANCE" or "BURNING_PACT" or "DISMANTLE" or
+                       "NOXIOUS_FUMES" or "ACCELERANT" or "BLADE_DANCE" or "TOOLS_OF_THE_TRADE" or "ACCURACY" or "PHANTOM_BLADES" or "BURST" or "PIERCING_WAIL" or "CLOAK_AND_DAGGER" or "PREPARED" or "ACROBATICS")
         {
             s += 14.0;
         }

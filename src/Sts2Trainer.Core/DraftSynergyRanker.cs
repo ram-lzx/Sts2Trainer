@@ -92,8 +92,25 @@ public static class DraftSynergyRanker
             c.Id.Contains("SHIV", StringComparison.OrdinalIgnoreCase) ||
             c.Id.Contains("BLADE_DANCE", StringComparison.OrdinalIgnoreCase) ||
             c.Id.Contains("CLOAK_AND_DAGGER", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Contains("UP_MY_SLEEVE", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Contains("HIDDEN_DAGGERS", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Contains("BLADE_OF_INK", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Contains("FAN_OF_KNIVES", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Contains("STORM_OF_STEEL", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Contains("LEADING_STRIKE", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Contains("INFINITE_BLADES", StringComparison.OrdinalIgnoreCase) ||
+            c.GeneratesShivs > 0 ||
             c.DescriptionText.Contains("小刀", StringComparison.Ordinal) ||
             c.DescriptionText.Contains("Shiv", StringComparison.OrdinalIgnoreCase));
+        int shivScalerCount = currentDeck.Count(c =>
+        {
+            string cu = c.Id.ToUpperInvariant();
+            return cu is "ACCURACY" or "FAN_OF_KNIVES" or "PHANTOM_BLADES";
+        });
+        int discardEnablerCount = currentDeck.Count(c =>
+            c.DiscardsSelectedHandCards > 0 ||
+            c.DiscardsAllHand ||
+            c.Id.ToUpperInvariant() is "SURVIVOR" or "ACROBATICS" or "PREPARED" or "DAGGER_THROW" or "CALCULATED_GAMBLE" or "HIDDEN_DAGGERS" or "TOOLS_OF_THE_TRADE" or "STORM_OF_STEEL");
         int zeroCostAttacksOrSkills = currentDeck.Count(c =>
             !c.CostsX && c.Cost == 0 && c.Category is CardCategory.Attack or CardCategory.Skill);
         int highCostCount = currentDeck.Count(c => !c.CostsX && c.Cost >= 2);
@@ -149,6 +166,17 @@ public static class DraftSynergyRanker
             if (card.ExtraHitRequiresSelfHpLoss && selfHpLossCards == 0) estHits = 1;
 
             int rawTotalDmg = card.BaseDamage * estHits;
+            if (card.GeneratesShivs > 0)
+            {
+                int perShiv = (card.GeneratesUpgradedShivs ? 6 : 4) + (shivScalerCount > 0 ? 2 : 0);
+                rawTotalDmg += card.GeneratesShivs * perShiv;
+            }
+            if (card.AppliesPoison > 0)
+            {
+                int pHits = card.TargetRandomEnemy && card.Hits > 1 ? card.Hits : 1;
+                double pMult = card.TargetAllEnemies ? 3.2 : 2.3;
+                rawTotalDmg += (int)Math.Round(card.AppliesPoison * pHits * pMult);
+            }
             int rawBlock = card.EffectiveBlock;
             int normCost = card.CostsX ? 2 : Math.Max(0, card.Cost);
 
@@ -297,6 +325,23 @@ public static class DraftSynergyRanker
                 double bonus = card.Roles.HasFlag(CardRoles.Sly) ? 16.0 : 11.0;
                 score += bonus;
                 reasons.Add((bonus, card.Roles.HasFlag(CardRoles.Sly) ? "狡诈弃置白嫖触发" : "契合弃牌运转体系"));
+            }
+
+            // Sly high-cost gating: require reliable discard enablers to avoid bricking
+            bool highCostSlyWithEnablers = !card.CostsX && card.Cost >= 2 && card.Roles.HasFlag(CardRoles.Sly) && discardEnablerCount >= 2;
+            if (!card.CostsX && card.Cost >= 2 && card.Roles.HasFlag(CardRoles.Sly))
+            {
+                if (discardEnablerCount <= 1)
+                {
+                    score -= 12.0;
+                    reasons.Add((12.0, "高费奇巧牌缺乏可靠弃牌器易卡手"));
+                }
+                else
+                {
+                    double enabBonus = 8.0 + Math.Min(6.0, (discardEnablerCount - 2) * 3.0);
+                    score += enabBonus;
+                    reasons.Add((enabBonus, $"弃牌器充足({discardEnablerCount}张)，奇巧可稳定白嫖"));
+                }
             }
 
             if (forgeStarAnchors > 0 && (card.Roles.HasFlag(CardRoles.ForgeOrStarsPayoff) || card.GainsStars > 0))
@@ -527,7 +572,7 @@ public static class DraftSynergyRanker
                 score += 5.5;
                 reasons.Add((5.5, "自带升级省下火堆锻造位"));
             }
-            if (!card.CostsX && card.Cost >= 2 && energyCount == 0 && avgCost >= 1.30 && card.Category != CardCategory.Power)
+            if (!card.CostsX && card.Cost >= 2 && energyCount == 0 && avgCost >= 1.30 && card.Category != CardCategory.Power && !highCostSlyWithEnablers)
             {
                 score -= 5.5;
             }
@@ -589,6 +634,7 @@ public static class DraftSynergyRanker
                   "CRUELTY" or "ONE_TWO_PUNCH" or "PYRE" or "FIEND_FIRE" or "THRASH" or "ECHO_FORM" or
                   "DEFRAGMENT" or "CAPACITOR" or "LOOP" or "BIASED_COGNITION" or
                   "FOOTWORK" or "NOXIOUS_FUMES" or "ACCELERANT" or "WELL_LAID_PLANS" or "WRAITH_FORM" or "CATALYST" or
+                  "AFTERIMAGE" or "AFTER_IMAGE" or "ACCURACY" or "PHANTOM_BLADES" or "ENVENOM" or "FAN_OF_KNIVES" or "SERPENT_FORM" or "TRACKING" or
                   "FURNACE" or "REAPER_FORM")
         {
             return true;
@@ -1009,6 +1055,62 @@ public static class DraftSynergyRanker
             }
             note = "批量清理状态/技能牌并转化高额格挡";
             return 12.0 + (trueExhaustPayoffs > 0 ? 8.0 : 0.0);
+        }
+
+        // --- Silent (猎手) Lightweight Traps, Gating & Staples ---
+        if (id == "GRAND_FINALE")
+        {
+            if (drawCount <= 3 && deckSize > 16)
+            {
+                note = "缺少极致控牌/过牌压缩时华丽收场极易成死卡";
+                return -22.0;
+            }
+            note = "过牌/薄牌支持下可作爆发终结技";
+            return 4.0;
+        }
+
+        int poisonCardsInDeck = currentDeck.Count(c =>
+            c.AppliesPoison > 0 ||
+            c.Id.ToUpperInvariant() is "DEADLY_POISON" or "BOUNCING_FLASK" or "NOXIOUS_FUMES" or "HAZE" or "OUTBREAK" or "SNAKEBITE" or "ENVENOM");
+        if (id is "BUBBLE_BUBBLE" or "MIRAGE" or "ACCELERANT")
+        {
+            if (poisonCardsInDeck == 0)
+            {
+                note = "牌组0毒源时裸抓中毒联动卡易成白板";
+                return -18.0;
+            }
+            note = $"配合已有 {poisonCardsInDeck} 张毒源放大毒体系收益";
+            return Math.Min(16.0, 6.0 + poisonCardsInDeck * 3.5);
+        }
+
+        int shivSourcesInDeck = currentDeck.Count(c =>
+            c.GeneratesShivs > 0 ||
+            c.Id.ToUpperInvariant() is "BLADE_DANCE" or "CLOAK_AND_DAGGER" or "UP_MY_SLEEVE" or "HIDDEN_DAGGERS" or "BLADE_OF_INK" or "FAN_OF_KNIVES" or "STORM_OF_STEEL" or "LEADING_STRIKE" or "INFINITE_BLADES");
+        if (id is "KNIFE_TRAP" or "ACCURACY" or "PHANTOM_BLADES")
+        {
+            if (shivSourcesInDeck == 0)
+            {
+                note = "牌组无小刀源时裸抓小刀收益卡价值偏低";
+                return -16.0;
+            }
+            note = $"配合已有 {shivSourcesInDeck} 张小刀源放大输出上限";
+            return Math.Min(16.0, 6.0 + shivSourcesInDeck * 3.5);
+        }
+
+        if (id is "WRAITH_FORM" or "AFTERIMAGE" or "AFTER_IMAGE" or "ADRENALINE")
+        {
+            note = "静默猎手顶级泛用核心";
+            return existingCopies == 0 ? 18.0 : 12.0;
+        }
+        if (id is "FOOTWORK" or "WELL_LAID_PLANS" or "MALAISE" or "PIERCING_WAIL" or "SHADOWMELD")
+        {
+            note = "静默猎手高胜率防御/控制中坚";
+            return existingCopies == 0 ? 13.0 : 7.0;
+        }
+        if (id is "ACROBATICS" or "BACKFLIP" or "CALCULATED_GAMBLE" or "NOXIOUS_FUMES")
+        {
+            note = "静默猎手优质循环/持续输出组件";
+            return existingCopies <= 1 ? 10.0 : 4.0;
         }
 
         return 0.0;

@@ -21,24 +21,32 @@ public sealed record DetailedDefenseOutcome(
 /// </summary>
 public static class CombatDamageCalculator
 {
+    public static int ComputePoisonTurnDamage(int poison, int accelerant = 0, bool enemyIsIntangible = false)
+    {
+        if (poison <= 0) return 0;
+        int triggers = Math.Min(poison, 1 + Math.Max(0, accelerant));
+        if (enemyIsIntangible) return triggers;
+        return triggers * poison - triggers * (triggers - 1) / 2;
+    }
+
     /// <summary>
     /// True ONLY if the enemy is already dead or will die to Poison at the START of enemy turn
     /// BEFORE attacking. In StS / StS2, Poison bypasses enemy Block!
     /// Doom does NOT kill before attacking (it executes at end of enemy turn).
     /// </summary>
-    public static bool IsDeadBeforeAttack(int hp, int poison)
+    public static bool IsDeadBeforeAttack(int hp, int poison, int accelerant = 0, bool enemyIsIntangible = false)
     {
         if (hp <= 0) return true;
-        return hp - Math.Max(0, poison) <= 0;
+        return hp - ComputePoisonTurnDamage(poison, accelerant, enemyIsIntangible) <= 0;
     }
 
     /// <summary>
     /// True if the enemy will be dead by the END of the enemy turn (direct kill, Poison, or Doom execution).
     /// </summary>
-    public static bool IsDeadAfterEnemyTurn(int hp, int poison, int doom)
+    public static bool IsDeadAfterEnemyTurn(int hp, int poison, int doom, int accelerant = 0, bool enemyIsIntangible = false)
     {
-        if (IsDeadBeforeAttack(hp, poison)) return true;
-        int hpAfterPoison = hp - Math.Max(0, poison);
+        if (IsDeadBeforeAttack(hp, poison, accelerant, enemyIsIntangible)) return true;
+        int hpAfterPoison = hp - ComputePoisonTurnDamage(poison, accelerant, enemyIsIntangible);
         return doom > 0 && hpAfterPoison <= doom;
     }
 
@@ -204,10 +212,12 @@ public static class CombatDamageCalculator
             int effPoison = enemyPoisonOverrides != null && enemyPoisonOverrides.TryGetValue(enemy.Index, out int po)
                 ? po
                 : enemy.Poison;
+            bool enemyIntangible = enemy.SafePowers.Any(p =>
+                EnemyTacticsClassifier.NormalizePowerId(p.Id) == "INTANGIBLE");
 
             // Poison kills BEFORE enemy attacks and bypasses enemy Block.
             // Doom executes AFTER enemy attacks and therefore does NOT skip the enemy's attack!
-            if (IsDeadBeforeAttack(enemy.Hp, effPoison))
+            if (IsDeadBeforeAttack(enemy.Hp, effPoison, playerPowers.Accelerant, enemyIntangible))
             {
                 continue;
             }
@@ -328,7 +338,9 @@ public static class CombatDamageCalculator
                 if (hasNonMinionAlive && isMinion) continue;
                 if (e.Hp <= 0 || (deadEnemyIndices != null && deadEnemyIndices.Contains(e.Index))) continue;
                 int effPoison = enemyPoisonOverrides != null && enemyPoisonOverrides.TryGetValue(e.Index, out int ep) ? ep : e.Poison;
-                if (!IsDeadAfterEnemyTurn(e.Hp, effPoison, e.Doom))
+                bool eIntangible = e.SafePowers.Any(p =>
+                    EnemyTacticsClassifier.NormalizePowerId(p.Id) == "INTANGIBLE");
+                if (!IsDeadAfterEnemyTurn(e.Hp, effPoison, e.Doom, playerPowers.Accelerant, eIntangible))
                 {
                     combatContinues = true;
                     break;
@@ -469,7 +481,9 @@ public static class CombatDamageCalculator
         double damageMultiplier = 1.0,
         double baseDamagePreScale = 1.0,
         int enemyHardToKillCap = -1,
-        double vulnerableMultiplier = 1.5)
+        double vulnerableMultiplier = 1.5,
+        int enemySlowStacks = 0,
+        double trackingMultiplier = 1.0)
     {
         int ignoredFlutter = 0;
         return SimulateAttackOnEnemyExtended(
@@ -493,7 +507,9 @@ public static class CombatDamageCalculator
             damageMultiplier: damageMultiplier,
             baseDamagePreScale: baseDamagePreScale,
             enemyHardToKillCap: enemyHardToKillCap,
-            vulnerableMultiplier: vulnerableMultiplier);
+            vulnerableMultiplier: vulnerableMultiplier,
+            enemySlowStacks: enemySlowStacks,
+            trackingMultiplier: trackingMultiplier);
     }
 
     /// <summary>
@@ -523,7 +539,9 @@ public static class CombatDamageCalculator
         double damageMultiplier = 1.0,
         double baseDamagePreScale = 1.0,
         int enemyHardToKillCap = -1,
-        double vulnerableMultiplier = 1.5)
+        double vulnerableMultiplier = 1.5,
+        int enemySlowStacks = 0,
+        double trackingMultiplier = 1.0)
     {
         _ = enemyWasAlreadyVulnerable;
         totalThornsHitsTriggered = 0;
@@ -539,17 +557,24 @@ public static class CombatDamageCalculator
             double strScale = playerIsWeak ? 0.75 : 1.0;
             rawPerHit += addedPlayerStrength * strScale;
         }
-        int perHit = Math.Max(0, (int)Math.Floor(rawPerHit));
-
+        decimal mult = 1m;
         if (enemyIsNowVulnerable)
         {
-            perHit = Math.Max(0, (int)Math.Floor(perHit * vulnerableMultiplier));
+            mult *= (decimal)vulnerableMultiplier;
         }
-
+        if (enemySlowStacks > 0)
+        {
+            mult *= 1m + 0.1m * enemySlowStacks;
+        }
+        if (Math.Abs(trackingMultiplier - 1.0) > 0.001)
+        {
+            mult *= (decimal)trackingMultiplier;
+        }
         if (Math.Abs(damageMultiplier - 1.0) > 0.001)
         {
-            perHit = Math.Max(0, (int)Math.Floor(perHit * damageMultiplier));
+            mult *= (decimal)damageMultiplier;
         }
+        int perHit = Math.Max(0, (int)Math.Floor((decimal)rawPerHit * mult));
 
         int totalHpRemoved = 0;
         for (int i = 0; i < hits && enemyHp > 0; i++)

@@ -147,12 +147,15 @@ public static class StateReader
 
         try
         {
-            if (card.Keywords.Contains(CardKeyword.Sly))
+            if (card.IsSlyThisTurn || card.Keywords.Contains(CardKeyword.Sly))
             {
                 roles |= CardRoles.Sly | CardRoles.DiscardSynergy;
             }
         }
         catch { }
+
+        bool isShivCard = false;
+        try { isShivCard = card.Tags.Contains(CardTag.Shiv); } catch { }
 
         bool isAllEnemies = card.TargetType == TargetType.AllEnemies || textSem.IsAoE;
         bool requiresEnemyTarget = card.TargetType == TargetType.AnyEnemy;
@@ -164,7 +167,9 @@ public static class StateReader
         int calcBaseFallback = 0;
         int calcExtraFallback = 0;
         int generatesShivs = 0;
-        bool isShivGenerator = cardIdUpper is "BLADE_DANCE" or "CLOAK_AND_DAGGER" or "INFINITE_BLADES" ||
+        int energyNextTurnAmount = 0;
+        bool isShivGenerator = cardIdUpper is "BLADE_DANCE" or "CLOAK_AND_DAGGER" or "INFINITE_BLADES" or
+                                              "UP_MY_SLEEVE" or "LEADING_STRIKE" or "BLADE_OF_INK" or "FAN_OF_KNIVES" ||
                                cleanDesc.Contains("小刀") ||
                                cleanDesc.Contains("Shiv", StringComparison.OrdinalIgnoreCase);
 
@@ -281,6 +286,16 @@ public static class StateReader
                             // Exclude non-immediate / conditional / threshold EnergyVars:
                             // EXPECT_A_FIGHT (cost reduction), DRUM_OF_BATTLE (on exhaust), PYRE (per-turn Power),
                             // KI_REST (conditional on Melody), RIGHT_HAND_HAND (threshold "耗能>=2").
+                            bool isNextTurnEnergy =
+                                cardIdUpper == "SIDESTEP" ||
+                                cleanDesc.Contains("下回合") ||
+                                cleanDesc.Contains("next turn", StringComparison.OrdinalIgnoreCase);
+                            if (isNextTurnEnergy)
+                            {
+                                roles |= CardRoles.EnergyOrStars;
+                                energyNextTurnAmount = Math.Max(energyNextTurnAmount, val);
+                                break;
+                            }
                             bool energyIsGain =
                                 (cleanDesc.Contains("获得") && (rawDesc.Contains("energy_icon", StringComparison.OrdinalIgnoreCase) || cleanDesc.Contains("能量") || cleanDesc.Contains("[E]"))) ||
                                 (cleanDesc.Contains("gain", StringComparison.OrdinalIgnoreCase) && (cleanDesc.Contains("energy", StringComparison.OrdinalIgnoreCase) || cleanDesc.Contains("[e]", StringComparison.OrdinalIgnoreCase)));
@@ -433,6 +448,235 @@ public static class StateReader
         if (combatState == null && baseDamage == 0 && calcBaseFallback > 0)
         {
             baseDamage = calcBaseFallback + (cardIdUpper == "PERFECTED_STRIKE" ? calcExtraFallback * 5 : calcExtraFallback);
+        }
+
+        // Silent card exact mechanic extraction (verified via ilspycmd against sts2.dll)
+        bool generatesUpgradedShivs = false;
+        bool generatesInkyShivs = false;
+        int discardsSelectedHandCards = 0;
+        bool discardsAllHand = false;
+        bool discardsAllHandAndDrawsSame = false;
+        bool discardsAllHandForShivs = false;
+        bool requiresTargetPoisoned = false;
+        bool triggersPoisonImmediately = false;
+        bool blockEqualsTotalEnemyPoison = false;
+        int conditionalSkillDrawBlock = 0;
+        bool setsHandFreeThisTurn = false;
+        int grantsFreeSkill = 0;
+        int appliesShadowmeld = 0;
+        int appliesBurstStacks = 0;
+        bool costReducedPerSkillPlayed = false;
+        bool hitsEqualAttacksPlayedThisTurn = false;
+        bool hitsEqualHandSkills = false;
+        int damageDecreasesPerHandCard = 0;
+        bool stripsBlockAndArtifact = false;
+        bool isTempDexterity = false;
+        int appliesStrangle = 0;
+        bool repeatsOnKill = false;
+        bool isGrandFinale = false;
+        int blockNextTurnAmount = 0;
+        int drawNextTurnAmount = 0;
+        bool grantsDoubleDamageNextTurn = false;
+        bool grantsRetainHand = false;
+        bool grantsWellLaidPlans = false;
+        int appliesAccelerant = 0;
+        int appliesAccuracy = 0;
+        int appliesPhantomBlades = 0;
+        bool grantsFanOfKnives = false;
+        int appliesEnvenom = 0;
+        int appliesCorrosiveWave = 0;
+        int appliesTrackingPercent = 0;
+        int appliesSpeedster = 0;
+        int appliesSerpentForm = 0;
+        int exhaustPileShivsCount = 0;
+
+        static int ReadNamedVar(CardModel cm, string key, int fallback)
+        {
+            try
+            {
+                int v = cm.DynamicVars[key].IntValue;
+                return v > 0 ? v : fallback;
+            }
+            catch { return fallback; }
+        }
+
+        switch (cardIdUpper)
+        {
+            case "FAN_OF_KNIVES":
+                grantsFanOfKnives = true;
+                generatesShivs = ReadNamedVar(card, "Shivs", card.IsUpgraded ? 5 : 4);
+                roles |= CardRoles.FrontloadDamage | CardRoles.AoE;
+                break;
+            case "HIDDEN_DAGGERS":
+                discardsSelectedHandCards = ReadNamedVar(card, "Cards", 2);
+                generatesShivs = ReadNamedVar(card, "Shivs", 2);
+                generatesUpgradedShivs = card.IsUpgraded;
+                drawAmount = 0;
+                roles &= ~CardRoles.Draw;
+                roles |= CardRoles.DiscardSynergy | CardRoles.FrontloadDamage;
+                break;
+            case "BLADE_OF_INK":
+                generatesShivs = ReadNamedVar(card, "Cards", card.IsUpgraded ? 3 : 2);
+                generatesInkyShivs = true;
+                roles |= CardRoles.FrontloadDamage | CardRoles.Weak;
+                break;
+            case "UP_MY_SLEEVE":
+                generatesShivs = Math.Max(generatesShivs, ReadNamedVar(card, "Cards", card.IsUpgraded ? 4 : 3));
+                roles |= CardRoles.FrontloadDamage;
+                break;
+            case "LEADING_STRIKE":
+                generatesShivs = Math.Max(generatesShivs, ReadNamedVar(card, "Shivs", 2));
+                roles |= CardRoles.FrontloadDamage;
+                break;
+            case "STORM_OF_STEEL":
+                discardsAllHand = true;
+                discardsAllHandForShivs = true;
+                generatesUpgradedShivs = card.IsUpgraded;
+                roles |= CardRoles.DiscardSynergy | CardRoles.FrontloadDamage;
+                break;
+            case "KNIFE_TRAP":
+                try
+                {
+                    exhaustPileShivsCount = player?.PlayerCombatState?.ExhaustPile.Cards.Count(c => c.Tags.Contains(CardTag.Shiv)) ?? 0;
+                }
+                catch { exhaustPileShivsCount = 0; }
+                roles |= CardRoles.FrontloadDamage;
+                break;
+            case "SURVIVOR":
+                discardsSelectedHandCards = 1;
+                roles |= CardRoles.DiscardSynergy;
+                break;
+            case "ACROBATICS":
+                discardsSelectedHandCards = 1;
+                roles |= CardRoles.DiscardSynergy;
+                break;
+            case "DAGGER_THROW":
+                discardsSelectedHandCards = 1;
+                drawAmount = Math.Max(drawAmount, 1);
+                roles |= CardRoles.Draw | CardRoles.DiscardSynergy;
+                break;
+            case "PREPARED":
+                discardsSelectedHandCards = Math.Max(1, drawAmount > 0 ? drawAmount : (card.IsUpgraded ? 2 : 1));
+                roles |= CardRoles.DiscardSynergy;
+                break;
+            case "CALCULATED_GAMBLE":
+                discardsAllHand = true;
+                discardsAllHandAndDrawsSame = true;
+                roles |= CardRoles.DiscardSynergy | CardRoles.Draw;
+                break;
+            case "SHADOW_STEP":
+                discardsAllHand = true;
+                grantsDoubleDamageNextTurn = true;
+                drawAmount = 0;
+                roles &= ~CardRoles.Draw;
+                roles |= CardRoles.DiscardSynergy | CardRoles.BuffScaling;
+                break;
+            case "MALAISE":
+                appliesStrDown = 1;
+                appliesWeak = 1;
+                roles |= CardRoles.StrengthDown | CardRoles.Weak;
+                break;
+            case "EXPOSE":
+                stripsBlockAndArtifact = true;
+                appliesVuln = Math.Max(appliesVuln, ReadNamedVar(card, "Power", card.IsUpgraded ? 3 : 2));
+                roles |= CardRoles.Vulnerable;
+                break;
+            case "ESCAPE_PLAN":
+                drawAmount = Math.Max(drawAmount, 1);
+                roles |= CardRoles.Draw;
+                break;
+            case "BUBBLE_BUBBLE":
+                requiresTargetPoisoned = true;
+                break;
+            case "OUTBREAK":
+                triggersPoisonImmediately = true;
+                break;
+            case "MIRAGE":
+                blockEqualsTotalEnemyPoison = true;
+                break;
+            case "BULLET_TIME":
+                setsHandFreeThisTurn = true;
+                roles |= CardRoles.EnergyOrStars;
+                break;
+            case "POUNCE":
+                grantsFreeSkill = 1;
+                roles |= CardRoles.EnergyOrStars;
+                break;
+            case "SHADOWMELD":
+                appliesShadowmeld = ReadNamedVar(card, "Power", 1);
+                roles |= CardRoles.Block | CardRoles.BuffScaling;
+                break;
+            case "BURST":
+                appliesBurstStacks = ReadNamedVar(card, "Skills", card.IsUpgraded ? 2 : 1);
+                roles |= CardRoles.BuffScaling;
+                break;
+            case "PINPOINT":
+                costReducedPerSkillPlayed = true;
+                break;
+            case "FINISHER":
+                hitsEqualAttacksPlayedThisTurn = true;
+                break;
+            case "FLECHETTES":
+                hitsEqualHandSkills = true;
+                break;
+            case "PRECISE_CUT":
+                baseDamage = calcBaseFallback > 0 ? calcBaseFallback : (card.IsUpgraded ? 16 : 13);
+                damageDecreasesPerHandCard = calcExtraFallback > 0 ? calcExtraFallback : 2;
+                break;
+            case "ANTICIPATE":
+                isTempDexterity = true;
+                break;
+            case "STRANGLE":
+                appliesStrangle = ReadNamedVar(card, "StranglePower", card.IsUpgraded ? 3 : 2);
+                roles |= CardRoles.OtherDebuff;
+                break;
+            case "ECHOING_SLASH":
+                repeatsOnKill = true;
+                break;
+            case "GRAND_FINALE":
+                isGrandFinale = true;
+                break;
+            case "PREDATOR":
+                drawNextTurnAmount = 2;
+                roles |= CardRoles.Draw;
+                break;
+            case "EXPERTISE":
+                grantsRetainHand = true;
+                roles |= CardRoles.BuffScaling;
+                break;
+            case "WELL_LAID_PLANS":
+                grantsWellLaidPlans = true;
+                roles |= CardRoles.BuffScaling;
+                break;
+            case "ACCELERANT":
+                appliesAccelerant = ReadNamedVar(card, "Accelerant", card.IsUpgraded ? 2 : 1);
+                break;
+            case "ACCURACY":
+                appliesAccuracy = ReadNamedVar(card, "AccuracyPower", card.IsUpgraded ? 6 : 4);
+                break;
+            case "PHANTOM_BLADES":
+                appliesPhantomBlades = ReadNamedVar(card, "PhantomBladesPower", card.IsUpgraded ? 11 : 8);
+                break;
+            case "ENVENOM":
+                appliesEnvenom = ReadNamedVar(card, "EnvenomPower", card.IsUpgraded ? 2 : 1);
+                break;
+            case "CORROSIVE_WAVE":
+                appliesCorrosiveWave = ReadNamedVar(card, "CorrosiveWave", card.IsUpgraded ? 3 : 2);
+                break;
+            case "TRACKING":
+                appliesTrackingPercent = 50;
+                break;
+            case "SPEEDSTER":
+                appliesSpeedster = ReadNamedVar(card, "SpeedsterPower", 3);
+                break;
+            case "SERPENT_FORM":
+                appliesSerpentForm = ReadNamedVar(card, "SerpentFormPower", card.IsUpgraded ? 6 : 4);
+                break;
+            case "SIDESTEP":
+                gainsEnergy = 0;
+                energyNextTurnAmount = Math.Max(energyNextTurnAmount, card.IsUpgraded ? 2 : 1);
+                roles |= CardRoles.EnergyOrStars;
+                break;
         }
 
         // Clean up false text-regex role flags on special cards
@@ -672,8 +916,18 @@ public static class StateReader
         }
 
         // v3.8: NoDraw enforcement & cross-class exclusive-mechanic metadata
+        if (cardIdUpper == "ESCAPE_PLAN")
+        {
+            conditionalSkillDrawBlock = effectiveBlock;
+            effectiveBlock = 0;
+        }
+        else if (cardIdUpper == "DODGE_AND_ROLL")
+        {
+            blockNextTurnAmount = effectiveBlock;
+        }
+
         bool appliesNoDraw =
-            cardIdUpper == "BATTLE_TRANCE" ||
+            cardIdUpper is "BATTLE_TRANCE" or "BULLET_TIME" ||
             cleanDesc.Contains("不能再抽") ||
             cleanDesc.Contains("无法再抽") ||
             cleanDesc.Contains("cannot draw", StringComparison.OrdinalIgnoreCase);
@@ -855,7 +1109,47 @@ public static class StateReader
             AppliesSelfNoBlockTurns: appliesSelfNoBlockTurns,
             TaintedAmount: taintedAmount,
             ReplacesHandWithRandomCards: replacesHandWithRandom,
-            TransformsHandAttacksToGiantRock: transformsHandAttacksToGiantRock);
+            TransformsHandAttacksToGiantRock: transformsHandAttacksToGiantRock,
+            IsShivCard: isShivCard,
+            GeneratesUpgradedShivs: generatesUpgradedShivs,
+            GeneratesInkyShivs: generatesInkyShivs,
+            DiscardsSelectedHandCards: discardsSelectedHandCards,
+            DiscardsAllHand: discardsAllHand,
+            DiscardsAllHandAndDrawsSame: discardsAllHandAndDrawsSame,
+            DiscardsAllHandForShivs: discardsAllHandForShivs,
+            RequiresTargetPoisoned: requiresTargetPoisoned,
+            TriggersPoisonImmediately: triggersPoisonImmediately,
+            BlockEqualsTotalEnemyPoison: blockEqualsTotalEnemyPoison,
+            ConditionalSkillDrawBlock: conditionalSkillDrawBlock,
+            SetsHandFreeThisTurn: setsHandFreeThisTurn,
+            GrantsFreeSkill: grantsFreeSkill,
+            AppliesShadowmeld: appliesShadowmeld,
+            AppliesBurstStacks: appliesBurstStacks,
+            CostReducedPerSkillPlayed: costReducedPerSkillPlayed,
+            HitsEqualAttacksPlayedThisTurn: hitsEqualAttacksPlayedThisTurn,
+            HitsEqualHandSkills: hitsEqualHandSkills,
+            DamageDecreasesPerHandCard: damageDecreasesPerHandCard,
+            StripsBlockAndArtifact: stripsBlockAndArtifact,
+            IsTempDexterity: isTempDexterity,
+            AppliesStrangle: appliesStrangle,
+            RepeatsOnKill: repeatsOnKill,
+            IsGrandFinale: isGrandFinale,
+            BlockNextTurnAmount: blockNextTurnAmount,
+            EnergyNextTurnAmount: energyNextTurnAmount,
+            DrawNextTurnAmount: drawNextTurnAmount,
+            GrantsDoubleDamageNextTurn: grantsDoubleDamageNextTurn,
+            GrantsRetainHand: grantsRetainHand,
+            GrantsWellLaidPlans: grantsWellLaidPlans,
+            AppliesAccelerant: appliesAccelerant,
+            AppliesAccuracy: appliesAccuracy,
+            AppliesPhantomBlades: appliesPhantomBlades,
+            GrantsFanOfKnives: grantsFanOfKnives,
+            AppliesEnvenom: appliesEnvenom,
+            AppliesCorrosiveWave: appliesCorrosiveWave,
+            AppliesTrackingPercent: appliesTrackingPercent,
+            AppliesSpeedster: appliesSpeedster,
+            AppliesSerpentForm: appliesSerpentForm,
+            ExhaustPileShivsCount: exhaustPileShivsCount);
     }
 
     private static void ExtractStatusCurseEndOfTurnMechanics(
@@ -1292,6 +1586,10 @@ public static class StateReader
             WitheringPresencePower? witherPow = enemy.Powers.OfType<WitheringPresencePower>().FirstOrDefault();
             int witherCountdown = witherPow != null ? Math.Max(0, witherPow.DisplayAmount) : 0;
 
+            SlowPower? slowPow = enemy.Powers.OfType<SlowPower>().FirstOrDefault();
+            bool hasSlow = slowPow != null;
+            int slowStacks = slowPow != null ? Math.Max(0, slowPow.DisplayAmount / 10) : 0;
+
             bool hasNextTurnPred = nextTurnPredictions.TryGetValue(item.OrigIdx, out var nextPred);
             enemies.Add(new EnemyCombatSnapshot(
                 Index: item.OrigIdx,
@@ -1323,7 +1621,9 @@ public static class StateReader
                 HasNextTurnPrediction: hasNextTurnPred,
                 FlutterStacks: SafePowerAmount<FlutterPower>(enemy),
                 TurnAfterNextAttackHits: hasNextTurnPred ? nextPred.TurnAfterNextHits : null,
-                HasTurnAfterNextPrediction: hasNextTurnPred && nextPred.HasTurnAfterNext));
+                HasTurnAfterNextPrediction: hasNextTurnPred && nextPred.HasTurnAfterNext,
+                HasSlow: hasSlow,
+                SlowStacks: slowStacks));
         }
 
         int floor = rs?.TotalFloor ?? 0;
@@ -1905,6 +2205,7 @@ public static class StateReader
         int dmg = 0, blk = 0, heal = 0, draw = 0, energy = 0, str = 0, dex = 0, vuln = 0, weak = 0;
         int strDown = 0, dmgRedPct = 0, thorns = 0;
         int plating = 0, regen = 0, ritual = 0, clarity = 0, buffer = 0, blockNextTurn = 0, radiance = 0;
+        int poison = 0, generatesUpgradedShivs = 0;
         bool isAoE = p.TargetType == TargetType.AllEnemies || desc.Contains("所有敌人") || desc.ToLowerInvariant().Contains("all enemies");
         bool intangOrBuf = desc.Contains("无实体") || desc.Contains("缓冲") || desc.ToLowerInvariant().Contains("intangible") || desc.ToLowerInvariant().Contains("buffer");
         // Fix FLEX_POTION polarity bug: Self-targeted temporary buff potions say "回合结束时失去5点力量",
@@ -1933,6 +2234,7 @@ public static class StateReader
                     case PowerVar<DexterityPower>: dex = Math.Max(dex, v); break;
                     case PowerVar<VulnerablePower>: vuln = Math.Max(vuln, v); break;
                     case PowerVar<WeakPower>: weak = Math.Max(weak, v); break;
+                    case PowerVar<PoisonPower>: poison = Math.Max(poison, v); break;
                     case PowerVar<ThornsPower>: thorns = Math.Max(thorns, v); break;
                     case PowerVar<PlatingPower>: plating = Math.Max(plating, v); break;
                     case PowerVar<RadiancePower>: radiance = Math.Max(radiance, v); break;
@@ -1981,6 +2283,10 @@ public static class StateReader
                         else if (string.Equals(dv.Name, "IntangiblePower", StringComparison.OrdinalIgnoreCase) && v > 0)
                         {
                             intangOrBuf = true;
+                        }
+                        else if (string.Equals(dv.Name, "PoisonPower", StringComparison.OrdinalIgnoreCase) && v > 0)
+                        {
+                            poison = Math.Max(poison, v);
                         }
                         break;
                 }
@@ -2037,6 +2343,11 @@ public static class StateReader
         {
             radiance = 3;
         }
+        if (idUpper == "CUNNING_POTION")
+        {
+            generatesUpgradedShivs = Math.Max(3, draw);
+            draw = 0;
+        }
 
         bool activeUsable = p.Usage is PotionUsage.CombatOnly or PotionUsage.AnyTime;
         bool isAuto = p.Usage == PotionUsage.Automatic;
@@ -2068,7 +2379,9 @@ public static class StateReader
             Clarity: clarity,
             Buffer: buffer,
             BlockNextTurn: blockNextTurn,
-            Radiance: radiance);
+            Radiance: radiance,
+            Poison: poison,
+            GeneratesUpgradedShivs: generatesUpgradedShivs);
     }
 
     private static PlayerDefensePowers ReadPlayerPowers(Creature c, PlayerCombatState pcs, CombatState combatState)
@@ -2210,6 +2523,31 @@ public static class StateReader
         }
         catch { }
 
+        bool phantomBladesUsedThisTurn = false;
+        int priorAttacksThisTurn = 0;
+        try
+        {
+            phantomBladesUsedThisTurn = CombatManager.Instance.History.CardPlaysFinished.Any(e =>
+                e.HappenedThisTurn(combatState) &&
+                e.CardPlay.Card.Tags.Contains(CardTag.Shiv) &&
+                e.CardPlay.Player == c.Player);
+            priorAttacksThisTurn = CombatManager.Instance.History.CardPlaysFinished.Count(e =>
+                e.HappenedThisTurn(combatState) &&
+                e.CardPlay.Card.Type == CardType.Attack &&
+                e.CardPlay.Player == c.Player);
+        }
+        catch { }
+
+        int tempDexterity = 0;
+        try
+        {
+            tempDexterity = c.Powers
+                .OfType<TemporaryDexterityPower>()
+                .Where(p => p.Type == PowerType.Buff)
+                .Sum(p => Math.Max(0, p.Amount));
+        }
+        catch { }
+
         return new PlayerDefensePowers(
             Plating: SafePowerAmount<PlatingPower>(c),
             FrostOrbBlock: frostBlock,
@@ -2242,7 +2580,28 @@ public static class StateReader
             Constrict: constrict,
             ConstrictApplierIndex: constrictApplierIndex,
             DarkEmbrace: SafePowerAmount<DarkEmbracePower>(c),
-            ViciousDraw: SafePowerAmount<ViciousPower>(c));
+            ViciousDraw: SafePowerAmount<ViciousPower>(c),
+            Accelerant: SafePowerAmount<AccelerantPower>(c),
+            Accuracy: SafePowerAmount<AccuracyPower>(c),
+            PhantomBlades: SafePowerAmount<PhantomBladesPower>(c),
+            PhantomBladesUsedThisTurn: phantomBladesUsedThisTurn,
+            HasFanOfKnives: c.HasPower<FanOfKnivesPower>(),
+            Envenom: SafePowerAmount<EnvenomPower>(c),
+            CorrosiveWave: SafePowerAmount<CorrosiveWavePower>(c),
+            ShadowmeldStacks: SafePowerAmount<ShadowmeldPower>(c),
+            BurstStacks: SafePowerAmount<BurstPower>(c),
+            FreeSkillStacks: SafePowerAmount<FreeSkillPower>(c),
+            TrackingPercent: SafePowerAmount<TrackingPower>(c),
+            Speedster: SafePowerAmount<SpeedsterPower>(c),
+            SerpentForm: SafePowerAmount<SerpentFormPower>(c),
+            HasWellLaidPlans: c.HasPower<WellLaidPlansPower>(),
+            RetainHandTurns: SafePowerAmount<RetainHandPower>(c),
+            BlockNextTurn: SafePowerAmount<BlockNextTurnPower>(c),
+            EnergyNextTurn: SafePowerAmount<EnergyNextTurnPower>(c),
+            DrawNextTurn: SafePowerAmount<DrawCardsNextTurnPower>(c),
+            DoubleDamageTurns: SafePowerAmount<DoubleDamagePower>(c),
+            TempDexterity: tempDexterity,
+            PriorAttacksThisTurn: priorAttacksThisTurn);
     }
 
     public static bool TryReadWuppyRelicHp(Player? player, out int currentHp, out int maxHp, out string title)

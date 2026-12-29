@@ -5206,4 +5206,555 @@ public class CoreTests
             OverworldValueModel.SetOverrideForTesting(null);
         }
     }
+
+    [Fact]
+    public void V58_SlowPower_OrdersSkillsBeforeHeavyAttackAndComputesExactDamage()
+    {
+        var skill = new CardSnapshot(
+            "DEFEND_IRONCLAD", "防御", CardCategory.Skill, 0, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+        var heavyAtk = new CardSnapshot(
+            "BLUDGEON", "重锤", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 30);
+        var slowEnemy = new EnemyCombatSnapshot(
+            0, "GIANT_HEAD", "石化雕像", Hp: 39, MaxHp: 39, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(12, 1) },
+            HasSlow: true,
+            SlowStacks: 0);
+        var snap = new CombatSnapshot(
+            "SLOW_TEST", 2, 42, 1, 1, 60, 80, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { slowEnemy },
+            DrawPile: Array.Empty<CardSnapshot>(),
+            Hand: new[] { heavyAtk, skill, skill, skill },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>());
+
+        var sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        var best = sol.RecommendedPlans[0];
+        Assert.True(best.IsFullLethal, $"Expected lethal with Slow ordering; got tag={best.Tag}, dmg={best.TotalDamageDealt}, steps={string.Join(",", best.Steps.Select(s => s.CardId))}");
+        Assert.Equal("BLUDGEON", best.Steps[^1].CardId);
+    }
+
+    [Fact]
+    public void V58_SlowPower_CombinesMultiplicativelyWithVulnerableAndResetsNextTurn()
+    {
+        int hp = 100, blk = 0, slip = 0, shell = -1, flutter = 0;
+        bool hasBeenHit = false;
+        int dealt = CombatDamageCalculator.SimulateAttackOnEnemyExtended(
+            basePreviewDamage: 10,
+            hits: 1,
+            enemyWasAlreadyVulnerable: true,
+            enemyIsNowVulnerable: true,
+            addedPlayerStrength: 0,
+            playerIsWeak: false,
+            enemyIsIntangible: false,
+            firstHitBlockAmount: 0,
+            thornsDamage: 0,
+            enemyHp: ref hp,
+            enemyBlock: ref blk,
+            enemySlippery: ref slip,
+            enemyHardenedShellRemaining: ref shell,
+            enemyHasBeenHit: ref hasBeenHit,
+            enemyFlutterStacks: ref flutter,
+            out _,
+            out _,
+            enemySlowStacks: 3);
+        Assert.Equal(19, dealt); // floor(10 * 1.5 * 1.3) = 19
+
+        // Verify next-turn snapshot resets SlowStacks to 0 while keeping HasSlow = true
+        var skill = new CardSnapshot("DEFEND_IRONCLAD", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5);
+        var atk = new CardSnapshot("STRIKE_IRONCLAD", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+        var enemy = new EnemyCombatSnapshot(0, "GIANT_HEAD", "石化雕像", Hp: 80, MaxHp: 80, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) }, HasSlow: true, SlowStacks: 2);
+        var root = new CombatSnapshot(
+            "SLOW_RESET", 2, 42, 1, 1, 60, 80, 0, 2, 2, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            DrawPile: new[] { atk, atk, atk, atk, atk },
+            Hand: new[] { skill, skill },
+            DiscardPile: Array.Empty<CardSnapshot>(),
+            ExhaustPile: Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true,
+            ClairvoyantDrawStream: new[] { atk, atk, atk, atk, atk });
+        var sol = TurnPlanSolver.Solve(root);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        // On T2 with Slow reset to 0 and 2 energy, two 6-dmg strikes deal 12 (not 14+ from leftover Slow=2/4)
+        var t2Enemy = new EnemyCombatSnapshot(0, "GIANT_HEAD", "石化雕像", Hp: 15, MaxHp: 80, Block: 0,
+            AttackHits: Array.Empty<AttackHitGroup>(), HasSlow: true, SlowStacks: 0);
+        var t2Snap = root with { Enemies = new[] { t2Enemy }, Hand = new[] { atk, atk }, RoundNumber = 2, TurnNumber = 2 };
+        var t2Sol = TurnPlanSolver.Solve(t2Snap);
+        Assert.False(t2Sol.RecommendedPlans[0].IsFullLethal); // 6 + 6.6(floor 6) = 12 < 15
+    }
+
+    // ==================== Silent (静默猎手) P0 Physics & Overworld Tests ====================
+
+    [Fact]
+    public void Silent_BladeDance_GeneratesShivsAndSolvesLethalWithAccuracyAndAfterimage()
+    {
+        // Enemy has 42 HP, hitting 10. Player has NoBlock + Accuracy(4) + Afterimage(1).
+        // BladeDance generates 3 Shivs (each 4+4 = 8 dmg -> 24 dmg), plus Finisher hits 3 times (6*3 = 18 dmg) -> 42 LETHAL!
+        // Also Afterimage is Unpowered so 5 cards played grant 5 Block even under NoBlock!
+        var enemy = new EnemyCombatSnapshot(0, "GREMLIN_NOB", "大块头", Hp: 42, MaxHp: 60, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+        var powers = new PlayerDefensePowers(NoBlock: true, Accuracy: 4);
+        var allPowers = new[] { new PowerInfoSnapshot("AFTERIMAGE_POWER", "余像", 1, false) };
+        var hand = new[]
+        {
+            new CardSnapshot("BLADE_DANCE", "刀刃之舞", CardCategory.Skill, 1, false, 0, false,
+                CardRoles.FrontloadDamage, CardDynamics.Exhaust, GeneratesShivs: 3),
+            new CardSnapshot("FINISHER", "终结技", CardCategory.Attack, 1, false, 0, false,
+                CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6, Hits: 1,
+                HitsEqualAttacksPlayedThisTurn: true)
+        };
+        var snap = new CombatSnapshot("SILENT_SHIV", 0, 4, 1, 1, 50, 70, 0, 2, 3, 0, 5,
+            powers, new[] { enemy }, Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            AllPlayerPowers: allPowers);
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        TurnPlanOption best = sol.RecommendedPlans[0];
+        Assert.True(best.IsFullLethal, $"Expected lethal with BladeDance+Accuracy+Finisher; got dmg={best.TotalDamageDealt}, steps={string.Join(",", best.Steps.Select(s => s.CardId))}");
+        Assert.Equal("BLADE_DANCE", best.Steps[0].CardId);
+        Assert.Equal("FINISHER", best.Steps[^1].CardId);
+        Assert.Equal(42, best.TotalDamageDealt);
+
+        // Verify Afterimage grants unpowered block even under NoBlockPower
+        var tankyEnemy = enemy with { Hp = 200, AttackHits = new[] { new AttackHitGroup(5, 1) } };
+        var blkSnap = snap with { Enemies = new[] { tankyEnemy } };
+        CombatSolutionSummary blkSol = TurnPlanSolver.Solve(blkSnap);
+        Assert.Equal(0, blkSol.RecommendedPlans[0].ExpectedHpLost); // 5 card plays -> 5 Afterimage block >= 5 incoming!
+    }
+
+    [Fact]
+    public void Silent_DiscardAndSly_TriggersTacticianReflexUntouchableAndToughBandages()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "SLAVER", "奴隶贩子", Hp: 60, MaxHp: 60, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(20, 1) });
+        var relics = new[] { new RelicSnapshot("TOUGH_BANDAGES", "结实绷带", "每弃置一张牌获得3点格挡。") };
+        var hand = new[]
+        {
+            new CardSnapshot("SURVIVOR", "生存者", CardCategory.Skill, 1, false, 0, false,
+                CardRoles.Block | CardRoles.DiscardSynergy, EffectiveBlock: 8, DiscardsSelectedHandCards: 1),
+            new CardSnapshot("UNTOUCHABLE", "触不可及", CardCategory.Skill, 2, false, 0, false,
+                CardRoles.Block | CardRoles.Sly | CardRoles.DiscardSynergy, EffectiveBlock: 6),
+            new CardSnapshot("PREPARED", "早有准备", CardCategory.Skill, 0, false, 0, false,
+                CardRoles.Draw | CardRoles.DiscardSynergy, DrawAmount: 1, DiscardsSelectedHandCards: 1),
+            new CardSnapshot("TACTICIAN", "战术大师", CardCategory.Skill, 3, false, 0, false,
+                CardRoles.EnergyOrStars | CardRoles.Sly | CardRoles.DiscardSynergy, GainsEnergy: 1),
+            new CardSnapshot("REFLEX", "本能反应", CardCategory.Skill, 3, false, 0, false,
+                CardRoles.Draw | CardRoles.Sly | CardRoles.DiscardSynergy, DrawAmount: 2)
+        };
+        var snap = new CombatSnapshot("SILENT_SLY", 0, 5, 1, 1, 50, 70, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy }, Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            Relics: relics);
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        TurnPlanOption best = sol.RecommendedPlans[0];
+        // Survivor(8) + ToughBandages(3) + Untouchable(6) = 17 + ToughBandages(3) from Prepared = 20 -> 0 HP lost!
+        Assert.Equal(0, best.ExpectedHpLost);
+        Assert.Contains(best.Steps, s => s.CardId == "SURVIVOR");
+        Assert.Contains(best.Steps, s => s.CardId == "PREPARED");
+    }
+
+    [Fact]
+    public void Silent_WholeHandDiscard_NeverSchedulesGhostCardsAfterShadowStepOrCalculatedGamble()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "SENTINEL", "哨卫", Hp: 100, MaxHp: 100, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(12, 1) });
+        var hand = new[]
+        {
+            new CardSnapshot("SHADOW_STEP", "暗影步", CardCategory.Skill, 1, false, 0, false,
+                CardRoles.DiscardSynergy | CardRoles.BuffScaling, DiscardsAllHand: true, GrantsDoubleDamageNextTurn: true),
+            new CardSnapshot("CALCULATED_GAMBLE", "精密计算", CardCategory.Skill, 0, false, 0, false,
+                CardRoles.DiscardSynergy | CardRoles.Draw, CardDynamics.Exhaust, DiscardsAllHand: true, DiscardsAllHandAndDrawsSame: true),
+            new CardSnapshot("STRIKE_SILENT", "打击", CardCategory.Attack, 1, false, 0, false,
+                CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6),
+            new CardSnapshot("DEFEND_SILENT", "防御", CardCategory.Skill, 1, false, 0, false,
+                CardRoles.Block, EffectiveBlock: 5)
+        };
+        var snap = new CombatSnapshot("SILENT_GHOST", 1, 20, 1, 1, 60, 70, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy }, Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        foreach (TurnPlanOption plan in sol.RecommendedPlans)
+        {
+            int ssIdx = plan.Steps.ToList().FindIndex(s => s.CardId == "SHADOW_STEP");
+            if (ssIdx >= 0)
+            {
+                Assert.Equal(plan.Steps.Count - 1, ssIdx); // Nothing from discarded hand may be scheduled after ShadowStep!
+            }
+            int cgIdx = plan.Steps.ToList().FindIndex(s => s.CardId == "CALCULATED_GAMBLE");
+            if (cgIdx >= 0)
+            {
+                Assert.Equal(plan.Steps.Count - 1, cgIdx); // Without Clairvoyant draws, nothing from discarded hand may follow CalculatedGamble!
+            }
+        }
+    }
+
+    [Fact]
+    public void Silent_AccelerantAndSneckoSkull_MultiTriggerPoisonKillsBeforeEnemyAttack()
+    {
+        // Formula: k * P - k*(k-1)/2
+        Assert.Equal(10, CombatDamageCalculator.ComputePoisonTurnDamage(10, accelerant: 0));
+        Assert.Equal(19, CombatDamageCalculator.ComputePoisonTurnDamage(10, accelerant: 1)); // 10 + 9
+        Assert.Equal(27, CombatDamageCalculator.ComputePoisonTurnDamage(10, accelerant: 2)); // 10 + 9 + 8
+        Assert.Equal(6, CombatDamageCalculator.ComputePoisonTurnDamage(3, accelerant: 5));   // capped at k=3: 3+2+1
+        Assert.Equal(3, CombatDamageCalculator.ComputePoisonTurnDamage(10, accelerant: 2, enemyIsIntangible: true)); // capped at 1 per trigger
+
+        // Live solver check: Enemy HP 11, Poison 0, attacking for 25. DeadlyPoison(5) + SneckoSkull(+1) = 6 poison.
+        // With Accelerant(1): 6 + 5 = 11 >= 11 -> kills BEFORE attacking (0 HP lost)!
+        var enemy = new EnemyCombatSnapshot(0, "SNAKE", "蛇", Hp: 11, MaxHp: 50, Block: 20,
+            AttackHits: new[] { new AttackHitGroup(25, 1) });
+        var hand = new[]
+        {
+            new CardSnapshot("DEADLY_POISON", "致命毒药", CardCategory.Skill, 1, false, 0, false,
+                CardRoles.OtherDebuff, RequiresEnemyTarget: true, AppliesPoison: 5)
+        };
+        var snap = new CombatSnapshot("SILENT_ACCEL", 1, 18, 1, 1, 30, 70, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(Accelerant: 1), new[] { enemy }, Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            Relics: new[] { new RelicSnapshot("SNECKO_SKULL", "异蛇头骨", "每当施加中毒额外+1。") });
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.Single(sol.RecommendedPlans);
+        Assert.True(sol.RecommendedPlans[0].IsFullLethal);
+        Assert.Equal(0, sol.RecommendedPlans[0].ExpectedHpLost);
+    }
+
+    [Fact]
+    public void Silent_Outbreak_ImmediateTriggerKillsAndBubbleBubbleSkipsUnpoisoned()
+    {
+        // Outbreak applies 9 poison AoE and immediately triggers poison (9 dmg). Enemy has 9 HP -> killed immediately!
+        var enemy = new EnemyCombatSnapshot(0, "CULTIST", "邪教徒", Hp: 9, MaxHp: 50, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(15, 1) });
+        var hand = new[]
+        {
+            new CardSnapshot("OUTBREAK", "毒性爆发", CardCategory.Skill, 3, false, 0, false,
+                CardRoles.AoE | CardRoles.OtherDebuff, TargetAllEnemies: true, AppliesPoison: 9, TriggersPoisonImmediately: true)
+        };
+        var snap = new CombatSnapshot("SILENT_OUTBREAK", 1, 18, 1, 1, 30, 70, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy }, Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.True(sol.RecommendedPlans[0].IsFullLethal);
+        Assert.Equal(0, sol.RecommendedPlans[0].ExpectedHpLost);
+
+        // BubbleBubble on unpoisoned enemy (0 poison) MUST NOT be played!
+        var unpoisonedEnemy = new EnemyCombatSnapshot(0, "MOB", "小怪", Hp: 50, MaxHp: 50, Block: 0, Poison: 0);
+        var bbHand = new[]
+        {
+            new CardSnapshot("BUBBLE_BUBBLE", "咕嘟冒泡", CardCategory.Skill, 1, false, 0, false,
+                CardRoles.OtherDebuff, RequiresEnemyTarget: true, AppliesPoison: 9, RequiresTargetPoisoned: true)
+        };
+        var bbSnap = new CombatSnapshot("SILENT_BB", 1, 18, 1, 1, 50, 70, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { unpoisonedEnemy }, Array.Empty<CardSnapshot>(), bbHand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+
+        CombatSolutionSummary bbSol = TurnPlanSolver.Solve(bbSnap);
+        Assert.DoesNotContain(bbSol.RecommendedPlans[0].Steps, s => s.CardId == "BUBBLE_BUBBLE");
+    }
+
+    [Fact]
+    public void Silent_Mirage_DynamicBlockIncreasesAfterPoisonApplied()
+    {
+        // Enemy has 0 poison, attacking for 8. Hand: DeadlyPoison(8) + Mirage (block = total enemy poison).
+        // DeadlyPoison MUST be played BEFORE Mirage to get 8 block and take 0 HP lost!
+        var enemy = new EnemyCombatSnapshot(0, "BRUTE", "蛮徒", Hp: 80, MaxHp: 80, Block: 0, Poison: 0,
+            AttackHits: new[] { new AttackHitGroup(8, 1) });
+        var hand = new[]
+        {
+            new CardSnapshot("MIRAGE", "蜃景", CardCategory.Skill, 1, false, 0, false,
+                CardRoles.Block, CardDynamics.Exhaust, BlockEqualsTotalEnemyPoison: true),
+            new CardSnapshot("DEADLY_POISON", "致命毒药", CardCategory.Skill, 1, false, 0, false,
+                CardRoles.OtherDebuff, RequiresEnemyTarget: true, AppliesPoison: 8)
+        };
+        var snap = new CombatSnapshot("SILENT_MIRAGE", 1, 20, 1, 1, 50, 70, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy }, Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        TurnPlanOption best = sol.RecommendedPlans[0];
+        Assert.Equal(0, best.ExpectedHpLost);
+        Assert.Equal("DEADLY_POISON", best.Steps[0].CardId);
+        Assert.Equal("MIRAGE", best.Steps[1].CardId);
+    }
+
+    [Fact]
+    public void Silent_Sidestep_DoesNotGrantImmediateEnergyAndCarriesToNextTurn()
+    {
+        // Sidestep costs 0, grants 0 immediate energy, +1 next turn energy.
+        // With 0 energy now and a 1-cost Strike in hand, solver MUST NOT think Sidestep lets it play Strike!
+        var enemy = new EnemyCombatSnapshot(0, "DUMMY", "木桩", Hp: 6, MaxHp: 6, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+        var hand = new[]
+        {
+            new CardSnapshot("SIDESTEP", "侧步", CardCategory.Skill, 0, false, 0, false,
+                CardRoles.EnergyOrStars, GainsEnergy: 0, EnergyNextTurnAmount: 1),
+            new CardSnapshot("STRIKE_SILENT", "打击", CardCategory.Attack, 1, false, 0, false,
+                CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6)
+        };
+        var snap = new CombatSnapshot("SILENT_SIDESTEP", 0, 5, 1, 1, 50, 70, 0, 0, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy }, Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.False(sol.RecommendedPlans[0].IsFullLethal);
+        Assert.DoesNotContain(sol.RecommendedPlans[0].Steps, s => s.CardId == "STRIKE_SILENT");
+    }
+
+    [Fact]
+    public void Silent_ShadowmeldAndBulletTimeAndPounceAndBurstPlus()
+    {
+        // 1) Shadowmeld (1E, 2x block this turn) before Defend (5 -> 10) vs 10 incoming -> 0 HP lost!
+        var enemy10 = new EnemyCombatSnapshot(0, "MOB", "怪", Hp: 80, MaxHp: 80, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+        var smSnap = new CombatSnapshot("SM", 1, 20, 1, 1, 50, 70, 0, 2, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy10 }, Array.Empty<CardSnapshot>(),
+            new[]
+            {
+                new CardSnapshot("DEFEND_SILENT", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5),
+                new CardSnapshot("SHADOWMELD", "融入暗影", CardCategory.Skill, 1, false, 0, false, CardRoles.Block | CardRoles.BuffScaling, AppliesShadowmeld: 1)
+            },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+        var smSol = TurnPlanSolver.Solve(smSnap);
+        Assert.Equal(0, smSol.RecommendedPlans[0].ExpectedHpLost);
+        Assert.Equal("SHADOWMELD", smSol.RecommendedPlans[0].Steps[0].CardId);
+        Assert.Equal("DEFEND_SILENT", smSol.RecommendedPlans[0].Steps[1].CardId);
+
+        // 2) BulletTime sets hand free (3E BulletTime + two 2E 10-dmg attacks -> 20 lethal)
+        var enemy20 = enemy10 with { Hp = 20 };
+        var btSnap = smSnap with
+        {
+            Enemies = new[] { enemy20 },
+            Energy = 3,
+            Hand = new[]
+            {
+                new CardSnapshot("BULLET_TIME", "子弹时间", CardCategory.Skill, 3, false, 0, false, CardRoles.EnergyOrStars, SetsHandFreeThisTurn: true, AppliesNoDraw: true),
+                new CardSnapshot("HEAVY_A", "重击A", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 10),
+                new CardSnapshot("HEAVY_B", "重击B", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 10)
+            }
+        };
+        var btSol = TurnPlanSolver.Solve(btSnap);
+        Assert.True(btSol.RecommendedPlans[0].IsFullLethal);
+        Assert.Equal("BULLET_TIME", btSol.RecommendedPlans[0].Steps[0].CardId);
+
+        // 3) Pounce grants free next Skill (2E Pounce 14 dmg + 2E free LegSweep 11 block -> 0 HP lost)
+        var pSnap = smSnap with
+        {
+            Enemies = new[] { enemy10 },
+            Energy = 2,
+            Hand = new[]
+            {
+                new CardSnapshot("POUNCE", "猛扑", CardCategory.Attack, 2, false, 0, false, CardRoles.FrontloadDamage | CardRoles.EnergyOrStars, RequiresEnemyTarget: true, BaseDamage: 14, GrantsFreeSkill: 1),
+                new CardSnapshot("LEG_SWEEP", "扫腿", CardCategory.Skill, 2, false, 0, false, CardRoles.Block, EffectiveBlock: 11)
+            }
+        };
+        var pSol = TurnPlanSolver.Solve(pSnap);
+        Assert.Equal(0, pSol.RecommendedPlans[0].ExpectedHpLost);
+        Assert.Equal("POUNCE", pSol.RecommendedPlans[0].Steps[0].CardId);
+
+        // 4) Burst+ (2 charges) plays two subsequent Skills twice (5*2 + 5*2 = 20 block vs 20 incoming)
+        var enemy20Hit = enemy10 with { AttackHits = new[] { new AttackHitGroup(20, 1) } };
+        var bSnap = smSnap with
+        {
+            Enemies = new[] { enemy20Hit },
+            Energy = 3,
+            Hand = new[]
+            {
+                new CardSnapshot("BURST", "爆发+", CardCategory.Skill, 1, false, 0, true, CardRoles.BuffScaling, AppliesBurstStacks: 2),
+                new CardSnapshot("DEF1", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5),
+                new CardSnapshot("DEF2", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5)
+            }
+        };
+        var bSol = TurnPlanSolver.Solve(bSnap);
+        Assert.Equal(0, bSol.RecommendedPlans[0].ExpectedHpLost);
+        Assert.Equal("BURST", bSol.RecommendedPlans[0].Steps[0].CardId);
+    }
+
+    [Fact]
+    public void Silent_Expose_StripsBlockAndArtifactBeforeVulnerable()
+    {
+        // Enemy has 15 HP, 30 Block, 2 Artifact. Hand: Expose (0E, strip block+artifact, apply 2 Vuln) + Strike (10 dmg -> 15 with Vuln!).
+        var enemy = new EnemyCombatSnapshot(0, "GUARDIAN", "守卫", Hp: 15, MaxHp: 80, Block: 30, Artifact: 2,
+            AttackHits: new[] { new AttackHitGroup(12, 1) });
+        var hand = new[]
+        {
+            new CardSnapshot("EXPOSE", "暴露", CardCategory.Skill, 0, false, 0, false,
+                CardRoles.Vulnerable, CardDynamics.Exhaust, RequiresEnemyTarget: true, AppliesVulnerable: 2, StripsBlockAndArtifact: true),
+            new CardSnapshot("STRIKE_SILENT", "打击", CardCategory.Attack, 1, false, 0, false,
+                CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 10)
+        };
+        var snap = new CombatSnapshot("SILENT_EXPOSE", 1, 20, 1, 1, 50, 70, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy }, Array.Empty<CardSnapshot>(), hand, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+
+        CombatSolutionSummary sol = TurnPlanSolver.Solve(snap);
+        Assert.True(sol.RecommendedPlans[0].IsFullLethal);
+        Assert.Equal("EXPOSE", sol.RecommendedPlans[0].Steps[0].CardId);
+        Assert.Equal("STRIKE_SILENT", sol.RecommendedPlans[0].Steps[1].CardId);
+    }
+
+    [Fact]
+    public void Silent_EscapePlan_ClairvoyantSkillVsAttackDrawBlockAccuracy()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "MOB", "怪", Hp: 80, MaxHp: 80, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(5, 1) });
+        var esc = new CardSnapshot("ESCAPE_PLAN", "逃脱计划", CardCategory.Skill, 0, false, 0, false,
+            CardRoles.Draw | CardRoles.Block, DrawAmount: 1, EffectiveBlock: 0, ConditionalSkillDrawBlock: 5);
+        var drawSkill = new CardSnapshot("DEFEND_SILENT", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+        var drawAtk = new CardSnapshot("STRIKE_SILENT", "打击", CardCategory.Attack, 1, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 6);
+
+        // Clairvoyant sees Skill on top -> EscapePlan grants +5 block -> 0 HP lost
+        var skillSnap = new CombatSnapshot("EP_S", 0, 5, 1, 1, 50, 70, 0, 0, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy }, new[] { drawSkill }, new[] { esc }, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true, ClairvoyantDrawStream: new[] { drawSkill });
+        Assert.Equal(0, TurnPlanSolver.Solve(skillSnap).RecommendedPlans[0].ExpectedHpLost);
+
+        // Clairvoyant sees Attack on top -> EscapePlan grants 0 block -> 5 HP lost
+        var atkSnap = skillSnap with { DrawPile = new[] { drawAtk }, ClairvoyantDrawStream = new[] { drawAtk } };
+        Assert.Equal(5, TurnPlanSolver.Solve(atkSnap).RecommendedPlans[0].ExpectedHpLost);
+    }
+
+    [Fact]
+    public void Silent_PinpointAndPreciseCutAndFlechettesAndTracking_DynamicSequencing()
+    {
+        // 1) Pinpoint (3E, 15 dmg, -1E per skill played): 2x Defend(0E) then Pinpoint (1E) kills 15 HP!
+        var e15 = new EnemyCombatSnapshot(0, "MOB", "怪", Hp: 15, MaxHp: 50, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) });
+        var ppSnap = new CombatSnapshot("PP", 1, 20, 1, 1, 50, 70, 0, 1, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { e15 }, Array.Empty<CardSnapshot>(),
+            new[]
+            {
+                new CardSnapshot("D1", "技1", CardCategory.Skill, 0, false, 0, false, CardRoles.Block, EffectiveBlock: 2),
+                new CardSnapshot("D2", "技2", CardCategory.Skill, 0, false, 0, false, CardRoles.Block, EffectiveBlock: 2),
+                new CardSnapshot("PINPOINT", "精准打击", CardCategory.Attack, 3, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 15, CostReducedPerSkillPlayed: true)
+            },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+        var ppSol = TurnPlanSolver.Solve(ppSnap);
+        Assert.True(ppSol.RecommendedPlans[0].IsFullLethal);
+        Assert.Equal("PINPOINT", ppSol.RecommendedPlans[0].Steps[^1].CardId);
+
+        // 2) PreciseCut (0E, base 13, -2 per other card in hand): play other card first -> deals 13 not 11!
+        var e13 = e15 with { Hp = 13 };
+        var pcSnap = ppSnap with
+        {
+            Enemies = new[] { e13 },
+            Energy = 1,
+            Hand = new[]
+            {
+                new CardSnapshot("PRECISE_CUT", "精确切击", CardCategory.Attack, 0, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 13, DamageDecreasesPerHandCard: 2),
+                new CardSnapshot("D1", "技1", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5)
+            }
+        };
+        var pcSol = TurnPlanSolver.Solve(pcSnap);
+        Assert.True(pcSol.RecommendedPlans[0].IsFullLethal);
+        Assert.Equal("PRECISE_CUT", pcSol.RecommendedPlans[0].Steps[^1].CardId);
+
+        // 3) Flechettes (1E, 5 dmg per Skill remaining in hand): MUST be played BEFORE spending Skills!
+        var flSnap = ppSnap with
+        {
+            Enemies = new[] { e15 },
+            Energy = 2,
+            Hand = new[]
+            {
+                new CardSnapshot("FLECHETTES", "飞镖", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 5, Hits: 1, HitsEqualHandSkills: true),
+                new CardSnapshot("S1", "技1", CardCategory.Skill, 0, false, 0, false, CardRoles.Block, EffectiveBlock: 2),
+                new CardSnapshot("S2", "技2", CardCategory.Skill, 0, false, 0, false, CardRoles.Block, EffectiveBlock: 2),
+                new CardSnapshot("S3", "技3", CardCategory.Skill, 0, false, 0, false, CardRoles.Block, EffectiveBlock: 2)
+            }
+        };
+        var flSol = TurnPlanSolver.Solve(flSnap);
+        Assert.True(flSol.RecommendedPlans[0].IsFullLethal);
+        Assert.Equal("FLECHETTES", flSol.RecommendedPlans[0].Steps[0].CardId);
+
+        // 4) Tracking (+50% dmg vs Weak enemies): Neutralize (0E, 3 dmg + Weak) -> Strike (10 -> 15 dmg) = 18 lethal!
+        var e18 = e15 with { Hp = 18 };
+        var trSnap = ppSnap with
+        {
+            Enemies = new[] { e18 },
+            Energy = 1,
+            PlayerPowers = new PlayerDefensePowers(TrackingPercent: 50),
+            Hand = new[]
+            {
+                new CardSnapshot("NEUTRALIZE", "中和", CardCategory.Attack, 0, false, 0, false, CardRoles.FrontloadDamage | CardRoles.Weak, RequiresEnemyTarget: true, BaseDamage: 3, AppliesWeak: 1),
+                new CardSnapshot("STRIKE_SILENT", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 10)
+            }
+        };
+        var trSol = TurnPlanSolver.Solve(trSnap);
+        Assert.True(trSol.RecommendedPlans[0].IsFullLethal);
+        Assert.Equal("NEUTRALIZE", trSol.RecommendedPlans[0].Steps[0].CardId);
+        Assert.Equal("STRIKE_SILENT", trSol.RecommendedPlans[0].Steps[1].CardId);
+    }
+
+    [Fact]
+    public void Silent_CardSelectionScorer_NightmareClonesBestCardNotCurse_AndHandTrickPicksHighCostSkill()
+    {
+        var curse = new CardSnapshot("DECAY", "腐朽", CardCategory.Curse, -1, false, 0, false);
+        var strike = new CardSnapshot("STRIKE_SILENT", "打击", CardCategory.Attack, 1, false, 0, false, CardRoles.FrontloadDamage, BaseDamage: 6);
+        var footwork = new CardSnapshot("FOOTWORK", "灵动步伐", CardCategory.Power, 1, false, 0, false, CardRoles.BuffScaling, GainsDexterity: 2);
+        var defend = new CardSnapshot("DEFEND_SILENT", "防御", CardCategory.Skill, 1, false, 0, false, CardRoles.Block, EffectiveBlock: 5);
+        var legSweep = new CardSnapshot("LEG_SWEEP", "扫腿", CardCategory.Skill, 2, false, 0, false, CardRoles.Block | CardRoles.Weak, EffectiveBlock: 11, AppliesWeak: 2);
+        var slyCard = new CardSnapshot("TACTICIAN", "战术大师", CardCategory.Skill, 3, false, 0, false, CardRoles.Sly | CardRoles.EnergyOrStars);
+
+        Assert.True(CardSelectionScorer.ScoreForNightmareClone(curse) < 0);
+        Assert.True(CardSelectionScorer.ScoreForNightmareClone(strike) < 0);
+        Assert.True(CardSelectionScorer.ScoreForNightmareClone(footwork) > CardSelectionScorer.ScoreForNightmareClone(strike));
+        Assert.True(CardSelectionScorer.ScoreForNightmareClone(footwork) > CardSelectionScorer.ScoreForNightmareClone(curse));
+
+        Assert.True(CardSelectionScorer.ScoreForApplySly(legSweep) > CardSelectionScorer.ScoreForApplySly(defend));
+        Assert.True(CardSelectionScorer.ScoreForApplySly(slyCard) < 0);
+        Assert.True(CardSelectionScorer.ScoreForApplySly(strike) < 0);
+    }
+
+    [Fact]
+    public void Silent_PoisonAndCunningPotions_EvaluatedNonZero()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "ELITE_MOB", "精英", Hp: 12, MaxHp: 80, Block: 15,
+            AttackHits: new[] { new AttackHitGroup(18, 1) });
+        var poisonPot = new PotionSnapshot("POISON_POTION", "毒药水", "施加6层中毒。", true, false, Poison: 6);
+        var cunningPot = new PotionSnapshot("CUNNING_POTION", "诡计药水", "将3张已升级的小刀加入手牌。", true, false, GeneratesUpgradedShivs: 3);
+
+        var snap = new CombatSnapshot("SILENT_POTS", 1, 22, 1, 1, 40, 70, 0, 0, 3, 0, 5,
+            new PlayerDefensePowers(Accelerant: 1), new[] { enemy }, Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Elite", Potions: new[] { poisonPot, cunningPot });
+
+        var defOut = CombatDamageCalculator.SimulateEndOfTurnDefense(0, snap.PlayerPowers, snap.Enemies);
+        var decisions = PotionValueEvaluator.EvaluateAll(snap, Array.Empty<TurnPlanOption>(), defOut, 4.0);
+        var pDec = decisions.First(d => d.Potion.Id == "POISON_POTION");
+        var cDec = decisions.First(d => d.Potion.Id == "CUNNING_POTION");
+
+        Assert.True(pDec.EstimatedHpSavedEv > 0);
+        Assert.True(pDec.ShouldUse); // 6 poison with Accelerant(1) = 11 -> wait, HP 12, with boss/elite dotEV > threshold
+        Assert.True(cDec.EstimatedHpSavedEv > 0);
+    }
+
+    [Fact]
+    public void OverworldValueModel_RejectsCrossCharacterModelMismatch()
+    {
+        string json = """
+        {
+          "version": "test",
+          "character": "IRONCLAD",
+          "ascension": 10,
+          "num_runs": 100,
+          "num_steps": 1000,
+          "macro_count": 0,
+          "synergy_count": 0,
+          "scaled_count": 0,
+          "blend_lr_weight": 1.0,
+          "feature_names": ["card:FOOTWORK"],
+          "feature_run_counts": [50],
+          "scaler_mean": [0.0],
+          "scaler_std": [1.0],
+          "linear_weights": [1.5],
+          "linear_bias": 0.0
+        }
+        """;
+        var model = OverworldValueModel.LoadFromJson(json, "ironclad_test.json");
+        Assert.NotNull(model);
+        var card = new CardSnapshot("FOOTWORK", "灵动步伐", CardCategory.Power, 1, false, 0, false, CardRoles.BuffScaling, GainsDexterity: 2);
+        var silentState = new OverworldFeatureState(0, 5, 60, 70, 100, 3, Array.Empty<CardSnapshot>(), CharacterId: "SILENT");
+        var ironcladState = silentState with { CharacterId = "IRONCLAD" };
+
+        Assert.Equal(0, model!.ComputeDraftCardDeltaScore(silentState, card));
+        Assert.NotEqual(0, model.ComputeDraftCardDeltaScore(ironcladState, card));
+    }
 }

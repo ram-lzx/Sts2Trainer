@@ -81,6 +81,42 @@ public static class RelicEvaluator
             return Finalize(exhaustCards >= 3 ? 89 : (exhaustCards >= 1 ? 77 : 58));
         }
 
+        // Silent-specific relic context scoring
+        int discardSources = deck.Count(c =>
+            c.DiscardsSelectedHandCards > 0 || c.DiscardsAllHand || c.Roles.HasFlag(CardRoles.DiscardSynergy) ||
+            c.Id.ToUpperInvariant() is "SURVIVOR" or "ACROBATICS" or "PREPARED" or "DAGGER_THROW" or "CALCULATED_GAMBLE" or "HIDDEN_DAGGERS" or "TOOLS_OF_THE_TRADE" or "STORM_OF_STEEL");
+        int poisonSources = deck.Count(c =>
+            c.AppliesPoison > 0 ||
+            c.Id.ToUpperInvariant() is "DEADLY_POISON" or "BOUNCING_FLASK" or "NOXIOUS_FUMES" or "HAZE" or "OUTBREAK" or "SNAKEBITE" or "ENVENOM");
+        int shivSources = deck.Count(c =>
+            c.GeneratesShivs > 0 ||
+            c.Id.ToUpperInvariant() is "BLADE_DANCE" or "CLOAK_AND_DAGGER" or "UP_MY_SLEEVE" or "HIDDEN_DAGGERS" or "BLADE_OF_INK" or "FAN_OF_KNIVES" or "STORM_OF_STEEL" or "LEADING_STRIKE" or "INFINITE_BLADES");
+
+        if (id.Contains("TOUGH_BANDAGES"))
+        {
+            return Finalize(Math.Clamp(84 + discardSources * 2, 84, 94));
+        }
+        if (id.Contains("TINGSHA"))
+        {
+            return Finalize(Math.Clamp(78 + discardSources * 2, 78, 88));
+        }
+        if (id.Contains("SNECKO_SKULL"))
+        {
+            return Finalize(Math.Clamp(76 + poisonSources * 3, 76, 90));
+        }
+        if (id.Contains("TWISTED_FUNNEL"))
+        {
+            return Finalize(poisonSources >= 2 ? 88 : 82);
+        }
+        if (id.Contains("HELICAL_DART"))
+        {
+            return Finalize(Math.Clamp(76 + shivSources * 3, 76, 88));
+        }
+        if (id.Contains("NINJA_SCROLL"))
+        {
+            return Finalize(shivSources >= 1 ? 86 : 82);
+        }
+
         if (id.Contains("DEAD_BRANCH"))
         {
             return Finalize(exhaustCards >= 2 ? 98 : 88);

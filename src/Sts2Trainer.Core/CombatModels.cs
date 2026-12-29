@@ -82,7 +82,28 @@ public sealed record PlayerDefensePowers(
     int Constrict = 0,
     int ConstrictApplierIndex = -1,
     int DarkEmbrace = 0,
-    int ViciousDraw = 0);
+    int ViciousDraw = 0,
+    int Accelerant = 0,
+    int Accuracy = 0,
+    int PhantomBlades = 0,
+    bool PhantomBladesUsedThisTurn = false,
+    bool HasFanOfKnives = false,
+    int Envenom = 0,
+    int CorrosiveWave = 0,
+    int ShadowmeldStacks = 0,
+    int BurstStacks = 0,
+    int FreeSkillStacks = 0,
+    int TrackingPercent = 0,
+    int Speedster = 0,
+    int SerpentForm = 0,
+    bool HasWellLaidPlans = false,
+    int RetainHandTurns = 0,
+    int BlockNextTurn = 0,
+    int EnergyNextTurn = 0,
+    int DrawNextTurn = 0,
+    int DoubleDamageTurns = 0,
+    int TempDexterity = 0,
+    int PriorAttacksThisTurn = 0);
 
 public sealed record AttackHitGroup(int SingleDamage, int Repeats)
 {
@@ -146,7 +167,9 @@ public sealed record EnemyCombatSnapshot(
     bool HasNextTurnPrediction = false,
     int FlutterStacks = 0,
     IReadOnlyList<AttackHitGroup>? TurnAfterNextAttackHits = null,
-    bool HasTurnAfterNextPrediction = false)
+    bool HasTurnAfterNextPrediction = false,
+    bool HasSlow = false,
+    int SlowStacks = 0)
 {
     public IReadOnlyList<AttackHitGroup> SafeHits => AttackHits ?? Array.Empty<AttackHitGroup>();
     public IReadOnlyList<AttackHitGroup> SafeNextTurnHits => NextTurnAttackHits ?? Array.Empty<AttackHitGroup>();
@@ -267,7 +290,47 @@ public sealed record CardSnapshot(
     int AppliesSelfNoBlockTurns = 0,
     int TaintedAmount = 0,
     bool ReplacesHandWithRandomCards = false,
-    bool TransformsHandAttacksToGiantRock = false)
+    bool TransformsHandAttacksToGiantRock = false,
+    bool IsShivCard = false,
+    bool GeneratesUpgradedShivs = false,
+    bool GeneratesInkyShivs = false,
+    int DiscardsSelectedHandCards = 0,
+    bool DiscardsAllHand = false,
+    bool DiscardsAllHandAndDrawsSame = false,
+    bool DiscardsAllHandForShivs = false,
+    bool RequiresTargetPoisoned = false,
+    bool TriggersPoisonImmediately = false,
+    bool BlockEqualsTotalEnemyPoison = false,
+    int ConditionalSkillDrawBlock = 0,
+    bool SetsHandFreeThisTurn = false,
+    int GrantsFreeSkill = 0,
+    int AppliesShadowmeld = 0,
+    int AppliesBurstStacks = 0,
+    bool CostReducedPerSkillPlayed = false,
+    bool HitsEqualAttacksPlayedThisTurn = false,
+    bool HitsEqualHandSkills = false,
+    int DamageDecreasesPerHandCard = 0,
+    bool StripsBlockAndArtifact = false,
+    bool IsTempDexterity = false,
+    int AppliesStrangle = 0,
+    bool RepeatsOnKill = false,
+    bool IsGrandFinale = false,
+    int BlockNextTurnAmount = 0,
+    int EnergyNextTurnAmount = 0,
+    int DrawNextTurnAmount = 0,
+    bool GrantsDoubleDamageNextTurn = false,
+    bool GrantsRetainHand = false,
+    bool GrantsWellLaidPlans = false,
+    int AppliesAccelerant = 0,
+    int AppliesAccuracy = 0,
+    int AppliesPhantomBlades = 0,
+    bool GrantsFanOfKnives = false,
+    int AppliesEnvenom = 0,
+    int AppliesCorrosiveWave = 0,
+    int AppliesTrackingPercent = 0,
+    int AppliesSpeedster = 0,
+    int AppliesSerpentForm = 0,
+    int ExhaustPileShivsCount = 0)
 {
     public bool LeavesCycleAfterFirstPlay =>
         Category == CardCategory.Power || Dynamics.HasFlag(CardDynamics.Exhaust);
@@ -326,7 +389,9 @@ public sealed record PotionSnapshot(
     int Clarity = 0,
     int Buffer = 0,
     int BlockNextTurn = 0,
-    int Radiance = 0);
+    int Radiance = 0,
+    int Poison = 0,
+    int GeneratesUpgradedShivs = 0);
 
 public interface IClairvoyantRng
 {

@@ -28,6 +28,8 @@ public enum CardSelectIntent
     UpgradeHand,
     ExhaustHand,
     DiscardHand,
+    CloneForNightmare,
+    ApplySlyToHandSkill,
     FetchFromCombatPile,
     ChooseGeneratedCard
 }
@@ -110,6 +112,16 @@ public static class BenchmarkCardSelectHooks
     {
         string src = source?.Id.Entry ?? "";
         string srcUpper = src.ToUpperInvariant();
+        if (srcUpper == "NIGHTMARE")
+        {
+            SetIntent(CardSelectIntent.CloneForNightmare, src);
+            return;
+        }
+        if (srcUpper == "HAND_TRICK")
+        {
+            SetIntent(CardSelectIntent.ApplySlyToHandSkill, src);
+            return;
+        }
         CardSelectIntent fallback = srcUpper is "WARCRY" or "SETUP"
             ? CardSelectIntent.FetchFromCombatPile
             : (srcUpper.Contains("GAMBLING_CHIP") || srcUpper.Contains("GAMBLERS_BREW") || srcUpper.Contains("PREPARED"))
@@ -377,6 +389,12 @@ public static class BenchmarkCardSelectHooks
 
             case CardSelectIntent.FetchFromCombatPile:
                 return CardSelectionScorer.ScoreForFetchFromCombatPile(c, preferredFetchId, nextTurnIncomingNow);
+
+            case CardSelectIntent.CloneForNightmare:
+                return CardSelectionScorer.ScoreForNightmareClone(c, player?.PlayerCombatState?.MaxEnergy ?? 3);
+
+            case CardSelectIntent.ApplySlyToHandSkill:
+                return CardSelectionScorer.ScoreForApplySly(c);
 
             case CardSelectIntent.ChooseGeneratedCard:
             default:

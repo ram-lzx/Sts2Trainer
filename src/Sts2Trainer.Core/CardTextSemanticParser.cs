@@ -261,7 +261,7 @@ public static partial class CardTextSemanticParser
             roles |= CardRoles.DiscardSynergy;
         }
 
-        if (text.Contains("狡诈") || lower.Contains("sly"))
+        if (text.Contains("奇巧") || text.Contains("狡诈") || lower.Contains("sly"))
         {
             roles |= CardRoles.Sly | CardRoles.DiscardSynergy;
         }
@@ -387,14 +387,14 @@ public static partial class CardTextSemanticParser
 
         int triggerCardPlayBlock = 0;
         if (triggerAttackBlock == 0 &&
-            ((text.Contains("每当你打出一张牌") && text.Contains("格挡")) ||
+            ((text.Contains("每当你打出一张牌") || text.Contains("你每打出一张牌")) && text.Contains("格挡") ||
              (lower.Contains("whenever you play a card") && lower.Contains("block"))))
         {
             triggerCardPlayBlock = Math.Max(1, ExtractNum(BlockAmountRegex().Match(text)));
         }
 
         int triggerCardPlayDamage = 0;
-        if ((text.Contains("每当你打出一张牌") && text.Contains("伤害")) ||
+        if (((text.Contains("每当你打出一张牌") || text.Contains("你每打出一张牌")) && text.Contains("伤害")) ||
             (lower.Contains("whenever you play a card") && lower.Contains("damage")))
         {
             triggerCardPlayDamage = Math.Max(1, ExtractNum(DamageAmountRegex().Match(text)));

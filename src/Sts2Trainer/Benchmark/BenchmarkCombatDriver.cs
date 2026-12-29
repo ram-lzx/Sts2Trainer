@@ -1076,6 +1076,40 @@ public static class BenchmarkCombatDriver
                 List<Creature> hittable = cs.HittableEnemies.Where(e => e.IsAlive).ToList();
                 if (hittable.Count == 0) return null;
 
+                // For Poison potions, prefer unshielded (no Artifact) attacking enemy we can kill before attack, else highest-HP/threat without Artifact!
+                if (potion.Id.Entry.Contains("POISON", StringComparison.OrdinalIgnoreCase))
+                {
+                    int poisonAmt = 6;
+                    try
+                    {
+                        if (potion.DynamicVars.TryGetValue("PoisonPower", out var pv) && pv.IntValue > 0)
+                            poisonAmt = pv.IntValue;
+                    }
+                    catch { }
+                    bool hasSkull = snap.SafeRelics.Any(r => !r.Id.StartsWith("FAKE_", StringComparison.OrdinalIgnoreCase) && r.Id.Contains("SNECKO_SKULL", StringComparison.OrdinalIgnoreCase));
+                    if (hasSkull) poisonAmt += 1;
+                    int accel = Math.Max(0, snap.PlayerPowers.Accelerant);
+
+                    EnemyCombatSnapshot? poisonTarget = snap.Enemies
+                        .Where(e => e.Hp > 0 && e.Artifact == 0 &&
+                                    e.TotalRawAttackDamage > 0 &&
+                                    !CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison, accel) &&
+                                    CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison + poisonAmt, accel))
+                        .OrderByDescending(e => e.TotalRawAttackDamage)
+                        .FirstOrDefault()
+                        ?? snap.Enemies
+                        .Where(e => e.Hp > 0 && e.Artifact == 0)
+                        .OrderByDescending(e => e.Hp)
+                        .ThenByDescending(e => e.TotalRawAttackDamage)
+                        .FirstOrDefault()
+                        ?? snap.Enemies.Where(e => e.Hp > 0).OrderByDescending(e => e.Hp).FirstOrDefault();
+                    if (poisonTarget != null && poisonTarget.Index >= 0 && poisonTarget.Index < cs.Enemies.Count)
+                    {
+                        Creature c = cs.Enemies[poisonTarget.Index];
+                        if (c.IsAlive && hittable.Contains(c)) return c;
+                    }
+                }
+
                 // For vulnerable potions, target highest-HP alive enemy without Artifact that isn't already Vulnerable!
                 if (potion.Id.Entry.Contains("VULNERABLE", StringComparison.OrdinalIgnoreCase) ||
                     potion.Id.Entry.Contains("FEAR", StringComparison.OrdinalIgnoreCase))

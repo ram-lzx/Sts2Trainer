@@ -16,7 +16,8 @@ public sealed record OverworldFeatureState(
     int MaxEnergy,
     IReadOnlyList<CardSnapshot> Deck,
     IReadOnlyList<string>? RelicIds = null,
-    string? ActBossId = null);
+    string? ActBossId = null,
+    string? CharacterId = null);
 
 public sealed class MlpFoldArtifact
 {
@@ -656,8 +657,21 @@ public sealed class OverworldValueModel
         }
     }
 
-    public int ComputeDraftCardDeltaScore(OverworldFeatureState baseState, CardSnapshot candidate)
+    public bool MatchesCharacter(string? characterId = null)
     {
+        string? targetChar = !string.IsNullOrWhiteSpace(characterId)
+            ? characterId.Trim()
+            : Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_CHAR")?.Trim();
+        if (string.IsNullOrEmpty(targetChar) || string.IsNullOrWhiteSpace(_artifact.Character))
+        {
+            return true;
+        }
+        return string.Equals(targetChar, _artifact.Character.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public int ComputeDraftCardDeltaScore(OverworldFeatureState baseState, CardSnapshot candidate, string? characterId = null)
+    {
+        if (!MatchesCharacter(characterId ?? baseState.CharacterId)) return 0;
         string bc = NormalizeBaseCardId(candidate.Id);
         if (!_cardIndex.TryGetValue(bc, out int ci)) return 0;
         int runCount = _runCounts[ci];
@@ -672,8 +686,9 @@ public sealed class OverworldValueModel
         return Math.Clamp((int)Math.Round(scaled), -MaxDraftOrRelicDelta, MaxDraftOrRelicDelta);
     }
 
-    public int ComputeRelicDeltaScore(OverworldFeatureState baseState, string relicId)
+    public int ComputeRelicDeltaScore(OverworldFeatureState baseState, string relicId, string? characterId = null)
     {
+        if (!MatchesCharacter(characterId ?? baseState.CharacterId)) return 0;
         string ru = (relicId ?? string.Empty).Trim().ToUpperInvariant();
         if (ru.Length == 0 || !_relicIndex.TryGetValue(ru, out int ri)) return 0;
         int runCount = _runCounts[ri];
@@ -694,8 +709,9 @@ public sealed class OverworldValueModel
         return Math.Clamp((int)Math.Round(scaled), -MaxDraftOrRelicDelta, MaxDraftOrRelicDelta);
     }
 
-    public int ComputeCardRemovalDeltaScore(OverworldFeatureState baseState, CardSnapshot cardToRemove, int goldCost)
+    public int ComputeCardRemovalDeltaScore(OverworldFeatureState baseState, CardSnapshot cardToRemove, int goldCost, string? characterId = null)
     {
+        if (!MatchesCharacter(characterId ?? baseState.CharacterId)) return 0;
         string bc = NormalizeBaseCardId(cardToRemove.Id);
         if (!_cardIndex.TryGetValue(bc, out int ci)) return 0;
         int runCount = _runCounts[ci];

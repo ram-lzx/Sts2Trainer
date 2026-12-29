@@ -256,6 +256,87 @@ public static partial class CardSelectionScorer
         return val;
     }
 
+    public static double ScoreForApplySly(CardSnapshot c)
+    {
+        if (c.Category != CardCategory.Skill) return -200.0;
+        if (c.Roles.HasFlag(CardRoles.Sly)) return -150.0;
+        if (c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase))
+        {
+            return 5.0 + (c.IsUpgraded ? 3.0 : 0.0);
+        }
+
+        string id = c.Id.ToUpperInvariant();
+        double s = 25.0 + (c.CostsX ? -15.0 : Math.Max(0, c.Cost) * 24.0);
+        s += id switch
+        {
+            "OUTBREAK" => 24.0,
+            "NIGHTMARE" => 22.0,
+            "BULLET_TIME" => 20.0,
+            "LEG_SWEEP" or "BOUNCING_FLASK" => 18.0,
+            "HAZE" or "UP_MY_SLEEVE" => 16.0,
+            "BLUR" or "MIRAGE" or "SHADOWMELD" or "BURST" => 14.0,
+            "PIERCING_WAIL" => 12.0,
+            "BACKFLIP" or "CLOAK_AND_DAGGER" or "BLADE_DANCE" => 10.0,
+            _ => 0.0
+        };
+        s += c.EffectiveBlock * 1.1 + c.DrawAmount * 6.0 + c.AppliesPoison * 2.5 +
+             c.GeneratesShivs * 4.0 + (c.AppliesWeak + c.AppliesVulnerable) * 5.0 +
+             (c.IsUpgraded ? 4.0 : 0.0);
+        return s;
+    }
+
+    public static double ScoreForNightmareClone(CardSnapshot c, int maxEnergy = 3)
+    {
+        if (c.Category is CardCategory.Status or CardCategory.Curse || c.Dynamics.HasFlag(CardDynamics.Unplayable))
+        {
+            return -200.0;
+        }
+        if (c.Id.StartsWith("STRIKE_", StringComparison.OrdinalIgnoreCase) ||
+            c.Id.StartsWith("DEFEND_", StringComparison.OrdinalIgnoreCase))
+        {
+            return c.IsUpgraded ? -30.0 : -40.0;
+        }
+
+        string id = c.Id.ToUpperInvariant();
+        if (id == "NIGHTMARE") return -20.0;
+
+        double s = 30.0;
+        s += id switch
+        {
+            "WRAITH_FORM" => 95.0,
+            "CATALYST" or "ACCELERANT" => 82.0,
+            "FOOTWORK" or "AFTERIMAGE" or "AFTER_IMAGE" => 78.0,
+            "ADRENALINE" => 76.0,
+            "ALCHEMIZE" => 72.0,
+            "SHADOWMELD" or "BURST" or "MALAISE" => 68.0,
+            "BLADE_DANCE" or "CLOAK_AND_DAGGER" or "LEG_SWEEP" or "PIERCING_WAIL" or "BACKFLIP" => 60.0,
+            "ACROBATICS" or "CALCULATED_GAMBLE" or "DEADLY_POISON" or "NOXIOUS_FUMES" or "BLUR" => 52.0,
+            _ => 0.0
+        };
+
+        if (c.Category == CardCategory.Power) s += 22.0;
+        s += c.BaseDamage * Math.Max(1, c.Hits) * 1.1;
+        s += c.EffectiveBlock * 1.2;
+        s += c.DrawAmount * 7.0;
+        s += c.GainsEnergy * 10.0;
+        s += c.GeneratesShivs * 7.5;
+        s += c.AppliesPoison * 3.5;
+        s += (c.AppliesWeak + c.AppliesVulnerable) * 5.0;
+        s += c.AppliesStrengthDown * 4.0;
+        s += (c.GainsStrength + c.GainsDexterity) * 8.0;
+        s += (c.GainsIntangible + c.GainsBuffer) * 28.0;
+        if (c.IsUpgraded) s += 6.0;
+
+        if (!c.CostsX)
+        {
+            if (c.Cost == 0) s += 24.0;
+            else if (c.Cost == 1) s += 14.0;
+            else if (c.Cost == 2) s += maxEnergy >= 4 ? 4.0 : -8.0;
+            else if (c.Cost >= 3) s -= 20.0;
+        }
+        return s;
+    }
+
     public static bool IsKnowledgeDemonCurseSet(IReadOnlyList<CardSnapshot> options)
     {
         if (options.Count < 2) return false;

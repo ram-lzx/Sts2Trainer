@@ -94,6 +94,7 @@ public static class PotionValueEvaluator
             id.Contains("ENERGY_POTION") ||
             id.Contains("SWIFT_POTION") ||
             id.Contains("POISON_POTION") ||
+            id.Contains("CUNNING_POTION") ||
             id.Contains("BLOOD_POTION") ||
             id.Contains("SPEED_POTION") ||
             id.Contains("FLEX_POTION") ||
@@ -247,6 +248,9 @@ public static class PotionValueEvaluator
         bool hasOrnithopter = snap.SafeRelics.Any(r =>
             !r.Id.StartsWith("FAKE_", StringComparison.OrdinalIgnoreCase) &&
             r.Id.Contains("TOY_ORNITHOPTER", StringComparison.OrdinalIgnoreCase));
+        bool hasSneckoSkull = snap.SafeRelics.Any(r =>
+            !r.Id.StartsWith("FAKE_", StringComparison.OrdinalIgnoreCase) &&
+            r.Id.Contains("SNECKO_SKULL", StringComparison.OrdinalIgnoreCase));
         int barkMult = hasSacredBark ? 2 : 1;
         double orniBonus = hasOrnithopter ? 5.0 : 0.0;
 
@@ -399,6 +403,10 @@ public static class PotionValueEvaluator
                                (savedByStrDown > 0 && bestHpLost - savedByStrDown < snap.PlayerHp) ||
                                (savedByDmgRed > 0 && bestHpLost - savedByDmgRed < snap.PlayerHp) ||
                                (p.Weak > 0 && hasUnshieldedAttackingEnemy) ||
+                               (p.Poison > 0 && snap.Enemies.Any(e => e.Hp > 0 && e.Artifact == 0 && e.TotalRawAttackDamage > 0 &&
+                                   !CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison, snap.PlayerPowers.Accelerant) &&
+                                   CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison + p.Poison * barkMult + (hasSneckoSkull ? 1 : 0), snap.PlayerPowers.Accelerant) &&
+                                   bestHpLost - Math.Min(bestHpLost, e.TotalRawAttackDamage) < snap.PlayerHp)) ||
                                (id.Contains("GAMBLERS_BREW") && badHandCards >= 1) ||
                                genCardCanSave ||
                                (!snap.ClairvoyantMode && id.Contains("SKILL_POTION"));
@@ -622,6 +630,77 @@ public static class PotionValueEvaluator
                         {
                             ev = raceEv;
                             reasonTag = $"Boss竞速补{potDmg}伤压缩回合";
+                        }
+                    }
+                }
+            }
+
+            // D.5) Poison Potion EV (accounts for SneckoSkull +1, Accelerant multi-trigger, skips Artifact!)
+            if (!alreadyFullLethal && p.Poison > 0 && snap.Enemies.Count > 0)
+            {
+                int poisonAdded = p.Poison * barkMult + (hasSneckoSkull ? 1 : 0);
+                int accel = Math.Max(0, snap.PlayerPowers.Accelerant);
+                var validPoisonTargets = snap.Enemies
+                    .Where(e => e.Hp > 0 && e.Artifact == 0 && !CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison, accel))
+                    .ToList();
+                if (validPoisonTargets.Count > 0)
+                {
+                    EnemyCombatSnapshot? lethalPoisonKill = validPoisonTargets
+                        .Where(e => CombatDamageCalculator.IsDeadBeforeAttack(e.Hp, e.Poison + poisonAdded, accel) && e.TotalRawAttackDamage > 0)
+                        .OrderByDescending(e => e.TotalRawAttackDamage)
+                        .FirstOrDefault();
+                    if (lethalPoisonKill != null)
+                    {
+                        double killEv = Math.Min(bestHpLost, lethalPoisonKill.TotalRawAttackDamage) + 6.0 + orniBonus;
+                        if (killEv > ev)
+                        {
+                            ev = killEv;
+                            reasonTag = $"毒药+{poisonAdded}直接毒死{lethalPoisonKill.Name}免伤";
+                        }
+                    }
+
+                    double horizonTurns = Math.Min(5.0, Math.Max(1.0, estimatedRemainingTurns));
+                    double dotEv = poisonAdded * horizonTurns * 0.65 * (1.0 + 0.45 * accel) + orniBonus;
+                    if (snap.RoomTypeTag is "Boss" or "Elite" || bestHpLost >= 10 || beltFull)
+                    {
+                        if (dotEv > ev)
+                        {
+                            ev = dotEv;
+                            reasonTag = $"毒药+{poisonAdded}层(触媒{accel})长战总毒伤EV";
+                        }
+                    }
+                }
+            }
+
+            // D.6) Cunning Potion EV (creates upgraded 6-dmg Shivs in hand, respects hand cap & Accuracy/Strength/FanOfKnives)
+            if (!alreadyFullLethal && p.GeneratesUpgradedShivs > 0 && snap.Enemies.Count > 0)
+            {
+                int handRoom = Math.Max(0, 10 - snap.Hand.Count);
+                int shivsCreated = Math.Min(handRoom, p.GeneratesUpgradedShivs * barkMult);
+                if (shivsCreated > 0)
+                {
+                    int perShivBase = 6 + Math.Max(0, snap.PlayerPowers.Accuracy) + snap.PlayerPowers.Strength;
+                    int phantomBonus = !snap.PlayerPowers.PhantomBladesUsedThisTurn ? Math.Max(0, snap.PlayerPowers.PhantomBlades) : 0;
+                    int aliveEnemiesCount = Math.Max(1, snap.Enemies.Count(e => e.Hp > 0));
+                    int singleTargetTotal = shivsCreated * perShivBase + phantomBonus;
+                    int totalShivDmg = snap.PlayerPowers.HasFanOfKnives ? singleTargetTotal * aliveEnemiesCount : singleTargetTotal;
+
+                    if (!hasAdaptableEnemy && remainingEnemyHpGap > 0 && totalShivDmg >= remainingEnemyHpGap)
+                    {
+                        double lethalEv = bestHpLost + Math.Min(18.0, Math.Max(8.0, estimatedRemainingTurns * 5.0)) + orniBonus;
+                        if (lethalEv > ev)
+                        {
+                            ev = lethalEv;
+                            reasonTag = $"诡计药水造{shivsCreated}把小刀+({totalShivDmg}伤)直接斩杀";
+                        }
+                    }
+                    else if (snap.RoomTypeTag is "Boss" or "Elite" || bestHpLost >= 10 || beltFull)
+                    {
+                        double burstEv = totalShivDmg * (snap.RoomTypeTag == "Boss" ? 0.65 : 0.55) + orniBonus;
+                        if (burstEv > ev)
+                        {
+                            ev = burstEv;
+                            reasonTag = $"诡计药水造{shivsCreated}把小刀+爆发{totalShivDmg}伤";
                         }
                     }
                 }
