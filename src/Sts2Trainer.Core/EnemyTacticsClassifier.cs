@@ -255,6 +255,10 @@ public static class EnemyTacticsClassifier
                 alerts.Add($"{enemy.Name}枯萎倒计时{enemy.WitherCountdown}牌");
             }
         }
+        if (enemy.HasSlow)
+        {
+            alerts.Add($"{enemy.Name}缓慢(+10%/牌,当前+{enemy.SlowStacks * 10}%,重击放后)");
+        }
 
         return new EnemyTacticsProfile(
             Traits: traits,

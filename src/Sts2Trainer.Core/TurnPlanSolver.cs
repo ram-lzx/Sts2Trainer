@@ -219,6 +219,8 @@ public static class TurnPlanSolver
         public int RandomTargetCursor;
         public int CardSelectCursor;
         public ulong ExhaustedUnplayableMask;
+        public ulong DiscardedPlayableMask;
+        public ulong DiscardedUnplayableMask;
         public bool TurnEnded;
         public int Energy;
         public int Stars;
@@ -395,16 +397,20 @@ public static class TurnPlanSolver
                 if (e.AddedStrengthUp > 0) addedStrUp[e.Index] = e.AddedStrengthUp;
             }
 
-            // If all non-minion bosses/enemies are directly killed (HP <= 0), remaining MinionPower enemies flee/die immediately.
-            bool allNonMinionsDirectlyKilled = Enemies.Any(e => !e.IsMinion) &&
-                Enemies.Where(e => !e.IsMinion).All(e => !e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) && e.Hp <= 0);
-            if (allNonMinionsDirectlyKilled)
+            // If all non-minion bosses/enemies are dead before attack (directly or via Poison), remaining MinionPower enemies flee/die immediately.
+            bool allNonMinionsDeadBeforeAttack = Enemies.Any(e => !e.IsMinion) &&
+                Enemies.Where(e => !e.IsMinion).All(e => !e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) && e.IsDeadBeforeAttack);
+            if (allNonMinionsDeadBeforeAttack)
             {
                 foreach (EnemySimState e in Enemies)
                 {
                     if (e.IsMinion) deadBeforeAttackSet.Add(e.Index);
                 }
             }
+            bool combatEndedDirectly = Enemies.Length == 0 ||
+                (Enemies.Any(e => !e.IsMinion)
+                    ? Enemies.Where(e => !e.IsMinion).All(e => !e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) && e.Hp <= 0)
+                    : Enemies.All(e => !e.Profile.Has(EnemyTraitFlags.MultiPhaseAdaptable) && e.Hp <= 0));
 
             // Ethereal cards in hand auto-exhaust at player turn end BEFORE Orichalcum & enemy attacks,
             // triggering FeelNoPainPower (ValueProp.Unpowered, unaffected by NoBlockPower).
@@ -465,7 +471,10 @@ public static class TurnPlanSolver
                 newlyVulnerableEnemyIndices: newlyVulnSet,
                 addedColossus: AddedColossus,
                 addedPlayerTainted: AddedPlayerTainted,
-                addedCrimsonMantleSelfDamage: AllTrulyDead ? 0 : AddedCrimsonMantleSelfDamage);
+                addedCrimsonMantleSelfDamage: AllTrulyDead ? 0 : AddedCrimsonMantleSelfDamage,
+                playerHp: Math.Max(0, root.PlayerHp - SelfHpLost),
+                playerMaxHp: root.PlayerMaxHp,
+                combatAlreadyEndedDirectly: combatEndedDirectly);
 
             // Include immediate self-HP loss (e.g. Thorns unblocked recoil or Bloodletting) & intra-turn Osty absorption
             if (SelfHpLost > 0 || OstyDamageTakenInTurn > 0)
@@ -555,9 +564,27 @@ public static class TurnPlanSolver
             .Where(c => !playableSet.Contains(c))
             .ToList();
 
+        static bool IsMinionBaseline(EnemyCombatSnapshot e) =>
+            e.IsMinion || e.SafePowers.Any(p => p.Id.Contains("MINION", StringComparison.OrdinalIgnoreCase));
+        bool baselineHasNonMinion = snapshot.Enemies.Any(e => !IsMinionBaseline(e));
+        bool baselineAllDeadBeforeAttack = snapshot.Enemies.Count == 0 ||
+            (baselineHasNonMinion
+                ? snapshot.Enemies.Where(e => !IsMinionBaseline(e))
+                : snapshot.Enemies)
+            .All(e =>
+            {
+                EnemyTacticsProfile prof = EnemyTacticsClassifier.Classify(e);
+                return !prof.Has(EnemyTraitFlags.MultiPhaseAdaptable) &&
+                       (e.Hp <= 0 || CombatDamageCalculator.IsDeadBeforeAttack(
+                           e.Hp, e.Poison, snapshot.PlayerPowers.Accelerant, prof.Has(EnemyTraitFlags.EnemyIntangible)));
+            });
+
         int baseHandBlockable = 0;
         int baseHandUnblockable = 0;
-        ComputeHandPenaltiesForAll(snapshot.Hand, out baseHandBlockable, out baseHandUnblockable);
+        if (!baselineAllDeadBeforeAttack)
+        {
+            ComputeHandPenaltiesForAll(snapshot.Hand, out baseHandBlockable, out baseHandUnblockable);
+        }
 
         DetailedDefenseOutcome baselineDetailed = CombatDamageCalculator.SimulateEndOfTurnDefenseDetailed(
             baselineStartBlock,
@@ -566,7 +593,9 @@ public static class TurnPlanSolver
             ostyHp: snapshot.OstyHp,
             wuppyHp: snapshot.WuppyHp,
             endOfTurnBlockableHandDamage: baseHandBlockable,
-            endOfTurnUnblockableHandHpLoss: baseHandUnblockable);
+            endOfTurnUnblockableHandHpLoss: baseHandUnblockable,
+            playerHp: snapshot.PlayerHp,
+            playerMaxHp: snapshot.PlayerMaxHp);
         DefenseOutcome baselineDefense = baselineDetailed.Outcome;
         if (snapshot.PlayerPowers.HasTheGambit && baselineDetailed.UnblockedAttackDamage > 0)
         {
@@ -1836,6 +1865,8 @@ public static class TurnPlanSolver
             RandomTargetCursor = parent.RandomTargetCursor,
             CardSelectCursor = parent.CardSelectCursor,
             ExhaustedUnplayableMask = parent.ExhaustedUnplayableMask,
+            DiscardedPlayableMask = parent.DiscardedPlayableMask,
+            DiscardedUnplayableMask = parent.DiscardedUnplayableMask,
             TurnEnded = card.EndsTurn || (card.ExhaustsAllOtherHandCards && !(ctx.ClairvoyantMode && parent.ActiveDarkEmbrace > 0 && !parent.CannotDrawMore && unplayedRemainingInHand > 0)),
             Energy = Math.Max(0, parent.Energy - spentEnergy) + immediateGainsEnergy * playCount + relicBonusEnergy,
             Stars = Math.Max(0, parent.Stars - Math.Max(0, card.StarCost)) + Math.Max(0, card.GainsStars) * playCount,
@@ -3702,12 +3733,22 @@ public static class TurnPlanSolver
         {
             child.PlayedMask |= (1UL << idx);
             CardSnapshot dc = ctx.PlayableHand[idx];
+            if (!dc.Roles.HasFlag(CardRoles.Sly) ||
+                (dc.Category != CardCategory.Power && !dc.Dynamics.HasFlag(CardDynamics.Exhaust)))
+            {
+                child.DiscardedPlayableMask |= (1UL << idx);
+            }
             if (dc.Roles.HasFlag(CardRoles.Sly)) slyCards.Add(dc);
         }
         foreach (int u in discUnplayable)
         {
             child.ExhaustedUnplayableMask |= (1UL << u);
             CardSnapshot dc = ctx.UnplayableHand[u];
+            if (!dc.Roles.HasFlag(CardRoles.Sly) ||
+                (dc.Category != CardCategory.Power && !dc.Dynamics.HasFlag(CardDynamics.Exhaust)))
+            {
+                child.DiscardedUnplayableMask |= (1UL << u);
+            }
             if (dc.Roles.HasFlag(CardRoles.Sly)) slyCards.Add(dc);
         }
 
@@ -3925,6 +3966,8 @@ public static class TurnPlanSolver
             RandomTargetCursor = parent.RandomTargetCursor,
             CardSelectCursor = parent.CardSelectCursor,
             ExhaustedUnplayableMask = parent.ExhaustedUnplayableMask,
+            DiscardedPlayableMask = parent.DiscardedPlayableMask,
+            DiscardedUnplayableMask = parent.DiscardedUnplayableMask,
             TurnEnded = parent.TurnEnded,
             Energy = parent.Energy,
             Stars = parent.Stars,
@@ -3985,7 +4028,7 @@ public static class TurnPlanSolver
             ActiveAccelerant = parent.ActiveAccelerant,
             ActiveAccuracy = parent.ActiveAccuracy,
             ActivePhantomBlades = parent.ActivePhantomBlades,
-            PhantomBladesUsed = true,
+            PhantomBladesUsed = parent.PhantomBladesUsed,
             ActiveFanOfKnives = parent.ActiveFanOfKnives,
             ActiveEnvenom = parent.ActiveEnvenom,
             ActiveCorrosiveWave = parent.ActiveCorrosiveWave,
@@ -4065,14 +4108,8 @@ public static class TurnPlanSolver
         double baseVulnMult = playerPowers.VulnerableDamageMult > 0 ? playerPowers.VulnerableDamageMult : 1.5;
         int skullBonus = child.Relics.HasSneckoSkull ? 1 : 0;
 
-        bool wasPbUsed = exhaustsToPool ? (child.Relics.AttacksPlayedThisTurn > 0 && child.PhantomBladesUsed && false) : child.PhantomBladesUsed;
-        _ = wasPbUsed;
-        int pbBonus = exhaustsToPool ? 0 : (child.PhantomBladesUsed ? 0 : child.ActivePhantomBlades);
-        // For ApplyVirtualShiv, caller already flipped PhantomBladesUsed=true on child; check whether this was the first shiv
-        if (exhaustsToPool)
-        {
-            pbBonus = child.ExhaustedShivsInSim == 1 && !root.PlayerPowers.PhantomBladesUsedThisTurn ? child.ActivePhantomBlades : 0;
-        }
+        int pbBonus = !child.PhantomBladesUsed ? child.ActivePhantomBlades : 0;
+        child.PhantomBladesUsed = true;
         int baseVal = (shivKind == 1 ? 6 : 4) + child.ActiveAccuracy + pbBonus + root.PlayerPowers.Strength + child.AddedStrength;
         int dmg = Math.Max(0, (int)Math.Floor(baseVal * (playerWeak ? 0.75 : 1.0)));
 
@@ -5089,7 +5126,7 @@ public static class TurnPlanSolver
         CardSnapshot? headbuttTopCard)
     {
         CombatSnapshot root = ctx.Snapshot;
-        int nextHp = Math.Max(1, root.PlayerHp - t1Detail.Outcome.ExactHpLost);
+        int nextHp = Math.Clamp(root.PlayerHp - t1Detail.Outcome.ExactHpLost, 1, Math.Max(1, root.PlayerMaxHp));
         bool retainsBlock = root.PlayerPowers.RetainsBlock || n1.AddedRetainsBlock;
         int nextBlock = (retainsBlock ? Math.Max(0, t1Detail.Outcome.Overblock) : 0)
                         + Math.Max(0, root.PlayerPowers.BlockNextTurn) + Math.Max(0, n1.AddedBlockNextTurn);
@@ -5157,7 +5194,8 @@ public static class TurnPlanSolver
             DrawNextTurn = 0,
             DoubleDamageTurns = nextDoubleDmgTurns,
             TempDexterity = 0,
-            PriorAttacksThisTurn = 0
+            PriorAttacksThisTurn = 0,
+            Regen = Math.Max(0, root.PlayerPowers.Regen - 1)
         };
 
         var nextAllPowers = new List<PowerInfoSnapshot>();
@@ -5222,16 +5260,33 @@ public static class TurnPlanSolver
         {
             nextShuffleRng = root.ClairvoyantShuffleRng.Clone();
 
-            // Collect cards played in Turn 1 (non-Exhaust, non-Power) and unplayed non-Retain/non-Ethereal hand cards
+            // Collect cards discarded during Turn 1 (even if allHandExhausted ran afterwards),
+            // plus cards played in Turn 1 (non-Exhaust, non-Power) and unplayed non-Retain/non-Ethereal hand cards.
             var t1Discarded = new List<CardSnapshot>();
             bool allHandExhausted = n1.ExhaustedAllHandInSim;
             bool nonAtkExhausted = n1.ExhaustedNonAttacksInSim;
+
+            for (int j = 0; j < ctx.PlayableHand.Count; j++)
+            {
+                if ((n1.DiscardedPlayableMask & (1UL << j)) != 0)
+                {
+                    t1Discarded.Add(ctx.PlayableHand[j]);
+                }
+            }
+            for (int u = 0; u < ctx.UnplayableHand.Count; u++)
+            {
+                if ((n1.DiscardedUnplayableMask & (1UL << u)) != 0)
+                {
+                    t1Discarded.Add(ctx.UnplayableHand[u]);
+                }
+            }
 
             if (!allHandExhausted)
             {
                 for (int j = 0; j < ctx.PlayableHand.Count; j++)
                 {
                     if ((n1.InHandMask & (1UL << j)) == 0) continue;
+                    if ((n1.DiscardedPlayableMask & (1UL << j)) != 0) continue;
                     CardSnapshot hc = ctx.PlayableHand[j];
                     bool playedOrExhausted = (n1.PlayedMask & (1UL << j)) != 0;
                     if (playedOrExhausted)

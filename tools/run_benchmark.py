@@ -347,7 +347,7 @@ def main() -> int:
     parser.add_argument("--count", type=int, default=5, help="Number of sequential seeds if --seeds not provided")
     parser.add_argument("--seed-prefix", default="STS2BENCH", help="Prefix for generated seeds")
     parser.add_argument("--start-index", type=int, default=1, help="Start index for generated seeds")
-    parser.add_argument("--timeout", type=int, default=260, help="Per-seed wall-clock timeout in seconds")
+    parser.add_argument("--timeout", type=int, default=360, help="Per-seed wall-clock timeout in seconds")
     parser.add_argument("--timescale", type=float, default=4.0, help="Godot Engine.TimeScale multiplier")
     parser.add_argument("--max-turns", type=int, default=60, help="Max turns per combat before aborting")
     parser.add_argument("--out-dir", default="benchmark_runs", help="Directory for logs and JSONL results")

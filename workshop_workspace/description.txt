@@ -1,20 +1,31 @@
-Sts2Trainer v4.4.0 — 《杀戮尖塔2》模块化战术教练插件（全场景精算 · 实时商店/高亮 · 可选深度辉眼与 AI）
+Sts2Trainer v4.5.0 — 《杀戮尖塔2》模块化战术教练插件（静默猎手上线 · 缓慢机制精算 · 按角色解耦 ML）
 
 三大独立核心模块 + 可选增强模式，随时在游戏内按 [ESC] 暂停菜单 / 游戏「设置」/「Modding」界面或按 [F6]/[F10] 自由开关，实时生效：
 
+【v4.5.0 核心更新】
+1. 静默猎手（Silent）正式适配上线
+   - 补全静默猎手 P0 底层物理仿真（小刀、中毒、弃牌与狡诈联动、专属能力与药水结算）；
+   - 补齐静默猎手专属抓牌、遗物与火堆局外构筑评估，完整适配多职业战术规划。
+2. 通用战斗机制补强：敌方「缓慢（Slow）」精准乘算
+   - 忠实对齐 sts2.dll 的 SlowPower 伤害倍率递增机制；
+   - 支持「先打功能/低伤牌垫层数、重击放最后」的非交换牌序求解与机制提示。
+3. 按角色解耦的局外 ML 价值框架
+   - 支持铁甲战士与静默猎手按角色独立热加载模型、严格跨角色隔离保护与有界残差融合；
+   - 无模型文件时静默退回纯规则评估，零性能与稳定性开销。
+
 【1. 局内模块：A10 双 Boss 级机制忠实仿真 + 4 级药水 EV + 撤销一步】
-- 底层引擎忠实对齐 sts2.dll：完整结算覆甲、冰球、瓦解、无实体、缓冲、滑溜、硬壳、毒、厄运、Osty/瓦皮承伤、缠绕（ConstrictPower）、绯红斗篷、孤注一掷、不动如山 2× 还原、虚无牌触发无惧疼痛、应急按钮、振翅减伤/击晕、添柴与原始力量。
-- v4.4.0 关键修复：彻底消除执迷(ENTHRALLED)+魂缚(BOUND) 5 费 0 操作死锁；修复赌博筹码/赌徒特酿空弃问题；为强力武器(MIGHTY_WEAPON)补充每次打出塞 2 张晕眩污染惩罚；优化速度药水与药水形状的石头在精英/Boss 竞速中的估值。
+- 底层引擎忠实对齐 sts2.dll：完整结算铁甲战士与静默猎手核心机制，以及覆甲、冰球、瓦解、无实体、缓冲、滑溜、硬壳、缓慢（Slow）、毒、厄运、Osty/瓦皮承伤、缠绕（ConstrictPower）、绯红斗篷、孤注一掷、不动如山 2× 还原、虚无牌触发无惧疼痛、应急按钮、振翅减伤/击晕、添柴与原始力量。
 - 4 级药水价值经济学（EV）与确定性「撤销一步」（F7）/「重演本战」（F9）。
 
-【2. 抓牌与局外模块：实时商店推荐 + 三层尾段清仓 + 路线/事件/火堆/遗物】
-- 新增实时商店推荐面板（ShopOverlay）与货架槽位高亮徽章（首选金框 / 推荐青框），同时覆盖普通商店与假商人；持有黄金印(SEAL_OF_GOLD)时自动保留运转底金（1–2 层 ≥45g，3 层 ≥30g）；三层 F40+ 自动切换清仓模式（门槛 52，放宽药水与删牌上限）。
-- 事件分析严格区分虚无诅咒（笨拙/进阶之灾）与永久负面诅咒（腐朽/凡庸/疼痛等），准确评估战神祭坛与遗忘之墓；校准黄金印、佩尔之肉、遗忘之魂、强悍之翼评分；收紧厚牌库无惧疼痛/柴薪/头槌/震颤边际递减。
+【2. 抓牌与局外模块：多职业构筑 + 实时商店推荐 + 三层尾段清仓 + 路线/事件/火堆/遗物】
+- 覆盖铁甲战士与静默猎手专属协同抓牌/遗物/火堆评分，以及可选按角色热加载的局外 ML 残差价值推理。
+- 实时商店推荐面板（ShopOverlay）与货架槽位高亮徽章（首选金框 / 推荐青框），覆盖普通商店与假商人；持有黄金印(SEAL_OF_GOLD)时自动保留运转底金（1–2 层 ≥45g，3 层 ≥30g）；三层 F40+ 自动切换清仓模式。
+- 事件分析严格区分虚无诅咒与永久负面诅咒，DAG 路线规划与火堆决策全覆盖。
 
 【可选功能 1：深度辉眼模式（默认关闭，零作弊）】
 - 在 F10 设置中手动开启后，无副作用克隆游戏 RNG：
-  - 局内：18 张抽牌/重洗流、随机目标队列、真 3 回合连续怪物意图预测、添柴(STOKE)精确生成牌预读、赌博筹码/赌徒特酿精确贪心换牌（绝不把好牌换成诅咒/废牌）、2/3 回合跨回合前瞻与壁垒保留格挡候选优化。
-  - 事件内：水晶球 11×11 全格透视与零诅咒最优路径高亮（大/小占卜自动指引）、叮当匠时间(TinkerTime)词条预读。
+  - 局内：18 张抽牌/重洗流、随机目标队列、真 3 回合连续怪物意图预测、添柴(STOKE)精确生成牌预读、赌博筹码/赌徒特酿精确贪心换牌、2/3 回合跨回合前瞻与壁垒保留格挡候选优化。
+  - 事件内：水晶球 11×11 全格透视与零诅咒最优路径高亮、叮当匠时间(TinkerTime)词条预读。
 
 【可选功能 2：流式 AI 教练（默认关闭）】
 - 默认关闭（零联网）。按 F6/F10 启用后支持任意 OpenAI 兼容接口 / DeepSeek / 本地代理。
@@ -25,7 +36,11 @@ Sts2Trainer v4.4.0 — 《杀戮尖塔2》模块化战术教练插件（全场�
 ---
 
 [English Summary]
-Sts2Trainer v4.4.0 is a zero-dependency, modular Slay the Spire 2 tactical coach:
-1. [Combat] Exact sts2.dll-verified mechanics (fixed ENTHRALLED+BOUND deadlock, GAMBLING_CHIP/GAMBLERS_BREW empty discards, MIGHTY_WEAPON 2-Dazed penalty, SPEED_POTION/POTION_SHAPED_ROCK Boss race EV, Flutter, Stoke, Primal Force, ConstrictPower, TheGambit, VitalSpark/Tainted, Aeonglass Wither countdown, TestSubject multi-phase, Queen MinionPower & ChainsOfBinding) + 4-tier Potion EV + deterministic Undo (F7) & Replay (F9).
-2. [Draft & Overworld] Live Shop overlay & NMerchantSlot highlight badges (normal shop + FakeMerchant), Seal of Gold combat reserve, Act 3 F40+ clearance mode, Ethereal vs permanent curse event pricing (Warlord/Forgotten Grave), recalibrated relic scores & late-deck diminishing returns, DAG Map Route planner, and Campfire advisor.
-3. [Optional Modes — Both OFF by Default] Opt-in Clairvoyant lookahead (zero-side-effect RNG cloning for 18-card draw stream, true 3-turn MonsterAi intent prediction, STOKE exact generated cards, Clairvoyant Gambling Chip/Gambler's Brew mulligan, Crystal Sphere 11x11 curse-free solver & overlay, TinkerTime rider preview) and optional streaming AI coach via F10 settings.
+Sts2Trainer v4.5.0 is a zero-dependency, modular Slay the Spire 2 tactical coach:
+1. [v4.5.0 Highlights]
+   - Full Silent Adaptation: P0 physics simulation for Shiv, Poison, Discard/Sly synergies, Silent-exclusive powers & potions, plus Silent draft/relic/rest overworld evaluation.
+   - SlowPower Mechanics: Exact sts2.dll SlowPower damage multiplier modeling and non-commutative play ordering (utility/low-damage cards first to build stacks, heavy hits last) with tactic hints.
+   - Per-Character Decoupled ML Framework: Independent hot-reloading overworld value models for Ironclad and Silent with strict cross-character isolation and bounded residual fusion (silently falls back to pure rules with zero overhead when no model file is present).
+2. [Combat] Exact sts2.dll-verified mechanics (Ironclad & Silent core mechanics, Slow, Flutter, Stoke, Primal Force, ConstrictPower, TheGambit, VitalSpark/Tainted, Aeonglass Wither countdown, TestSubject multi-phase, Queen MinionPower & ChainsOfBinding, Gambling Chip/Gambler's Brew, Enthralled+Bound) + 4-tier Potion EV + deterministic Undo (F7) & Replay (F9).
+3. [Draft & Overworld] Multi-character synergy draft/relic/rest evaluation, live Shop overlay & NMerchantSlot highlight badges (normal shop + FakeMerchant), Seal of Gold combat reserve, Act 3 F40+ clearance mode, Ethereal vs permanent curse event pricing, DAG Map Route planner, and Campfire advisor.
+4. [Optional Modes — Both OFF by Default] Opt-in Clairvoyant lookahead (zero-side-effect RNG cloning for 18-card draw stream, true 3-turn MonsterAi intent prediction, STOKE exact generated cards, Clairvoyant Gambling Chip/Gambler's Brew mulligan, Crystal Sphere 11x11 curse-free solver & overlay, TinkerTime rider preview) and optional streaming AI coach via F10 settings.

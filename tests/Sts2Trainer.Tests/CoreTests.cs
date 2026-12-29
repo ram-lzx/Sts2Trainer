@@ -5952,4 +5952,111 @@ public class CoreTests
         Assert.True(model.ComputeDraftCardDeltaScore(state, Mk("BURNING_PACT")) > 0);
         Assert.Equal(0, model.ComputeDraftCardDeltaScore(state with { CharacterId = "SILENT" }, Mk("BURNING_PACT")));
     }
+
+    [Fact]
+    public void Silent_BossDiesToPoison_CancelsMinionAttackAndClearsHandStatusPenalties()
+    {
+        var boss = new EnemyCombatSnapshot(0, "QUEEN_BOSS", "女王", Hp: 10, MaxHp: 400, Block: 0,
+            Poison: 10, IsMinion: false,
+            AllPowers: new[] { new PowerInfoSnapshot("POISON_POWER", "中毒", 10, true) });
+        var minion = new EnemyCombatSnapshot(1, "TORCH_HEAD_AMALGAM", "火炬头聚合体", Hp: 150, MaxHp: 200, Block: 0,
+            IsMinion: true, AttackHits: new[] { new AttackHitGroup(20, 1) },
+            AllPowers: new[] { new PowerInfoSnapshot("MINION_POWER", "爪牙", 1, false) });
+        var toxic = new CardSnapshot("TOXIC", "毒素", CardCategory.Status, 1, false, 0, false,
+            Dynamics: CardDynamics.Unplayable);
+        var wither = new CardSnapshot("WITHER", "凋萎", CardCategory.Status, -1, false, 0, false,
+            Dynamics: CardDynamics.Unplayable);
+
+        var defend = new CardSnapshot("DEFEND_SILENT", "防御", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block, EffectiveBlock: 5);
+
+        var snap = new CombatSnapshot("SILENT_POISON_BOSS_MINION", 2, 49, 3, 1, 40, 70, 0, 3, 3, 0, 5,
+            new PlayerDefensePowers(), new[] { boss, minion },
+            Array.Empty<CardSnapshot>(),
+            new[] { toxic, wither, defend },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            RoomTypeTag: "Boss");
+
+        var sol = TurnPlanSolver.Solve(snap);
+        Assert.Equal(0, sol.CurrentDefenseIfEndNow.ExactHpLost);
+        Assert.True(sol.RecommendedPlans.Count == 0 || sol.RecommendedPlans[0].ExpectedHpLost == 0);
+    }
+
+    [Fact]
+    public void Silent_RegenPower_HealsBeforeEnemyAttackAndComputesExactNetHpLost()
+    {
+        var powers = new PlayerDefensePowers(Regen: 5);
+        var noAtkEnemy = new EnemyCombatSnapshot(0, "SLIME", "史莱姆", Hp: 50, MaxHp: 50, Block: 0);
+        var atkEnemy = new EnemyCombatSnapshot(0, "SLIME", "史莱姆", Hp: 50, MaxHp: 50, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(8, 1) });
+
+        var dHealOnly = CombatDamageCalculator.SimulateEndOfTurnDefenseDetailed(
+            0, powers, new[] { noAtkEnemy }, playerHp: 60, playerMaxHp: 70);
+        Assert.Equal(-5, dHealOnly.Outcome.ExactHpLost);
+
+        var dHealAndHit = CombatDamageCalculator.SimulateEndOfTurnDefenseDetailed(
+            0, powers, new[] { atkEnemy }, playerHp: 60, playerMaxHp: 70);
+        Assert.Equal(3, dHealAndHit.Outcome.ExactHpLost);
+        Assert.Equal(8, dHealAndHit.UnblockedAttackDamage);
+
+        var dFullHp = CombatDamageCalculator.SimulateEndOfTurnDefenseDetailed(
+            0, powers, new[] { atkEnemy }, playerHp: 70, playerMaxHp: 70);
+        Assert.Equal(8, dFullHp.Outcome.ExactHpLost);
+    }
+
+    [Fact]
+    public void Silent_KnifeTrap_AppliesPhantomBladesOnlyToFirstReplayedShiv()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "DUMMY", "木桩", Hp: 50, MaxHp: 50, Block: 0);
+        var knifeTrap = new CardSnapshot("KNIFE_TRAP", "飞刀陷阱", CardCategory.Skill, 2, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, ExhaustPileShivsCount: 3);
+
+        var snap = new CombatSnapshot("SILENT_KNIFE_TRAP", 1, 10, 2, 1, 60, 70, 0, 2, 2, 0, 5,
+            new PlayerDefensePowers(PhantomBlades: 8, PhantomBladesUsedThisTurn: false),
+            new[] { enemy }, Array.Empty<CardSnapshot>(), new[] { knifeTrap },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>());
+
+        var sol = TurnPlanSolver.Solve(snap);
+        var best = sol.RecommendedPlans[0];
+        Assert.Equal(20, best.TotalDamageDealt); // (4 + 8) + 4 + 4 = 20, NOT (4 + 8) * 3 = 36
+        Assert.False(best.IsFullLethal);
+    }
+
+    [Fact]
+    public void Silent_DiscardToDiscardPile_RecycledIntoTurn2Reshuffle()
+    {
+        var enemy = new EnemyCombatSnapshot(0, "DUMMY", "木桩", Hp: 30, MaxHp: 30, Block: 0,
+            AttackHits: new[] { new AttackHitGroup(10, 1) },
+            NextTurnAttackHits: new[] { new AttackHitGroup(15, 1) },
+            HasNextTurnPrediction: true);
+        var survivor = new CardSnapshot("SURVIVOR", "生存者", CardCategory.Skill, 1, false, 0, false,
+            CardRoles.Block | CardRoles.DiscardSynergy, EffectiveBlock: 8, DiscardsSelectedHandCards: 1);
+        var bigAtk = new CardSnapshot("STRIKE_SILENT", "重击", CardCategory.Attack, 2, false, 0, false,
+            CardRoles.FrontloadDamage, RequiresEnemyTarget: true, BaseDamage: 30);
+        var rng = new FixedClairvoyantRng();
+
+        var snap = new CombatSnapshot("SILENT_DISCARD_RECYCLE", 1, 10, 1, 1, 60, 70, 0, 1, 2, 0, 5,
+            new PlayerDefensePowers(), new[] { enemy },
+            Array.Empty<CardSnapshot>(),
+            new[] { survivor, bigAtk },
+            Array.Empty<CardSnapshot>(), Array.Empty<CardSnapshot>(),
+            ClairvoyantMode: true,
+            ClairvoyantDrawPileCount: 0,
+            ClairvoyantShuffleRng: rng);
+
+        var sol = TurnPlanSolver.Solve(snap);
+        Assert.NotEmpty(sol.RecommendedPlans);
+        var best = sol.RecommendedPlans[0];
+        Assert.NotEmpty(best.Steps);
+        Assert.Equal("SURVIVOR", best.Steps[0].CardId);
+        Assert.Equal(2, best.ExpectedHpLost);
+        Assert.Equal(2, best.ExpectedTwoTurnHpLost);
+    }
+
+    private sealed class FixedClairvoyantRng : IClairvoyantRng
+    {
+        public int NextInt(int min, int maxExclusive) => min;
+        public void ForkForShuffle() { }
+        public IClairvoyantRng Clone() => new FixedClairvoyantRng();
+    }
 }

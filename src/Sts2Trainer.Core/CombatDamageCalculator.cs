@@ -121,7 +121,10 @@ public static class CombatDamageCalculator
         IReadOnlySet<int>? newlyVulnerableEnemyIndices = null,
         bool addedColossus = false,
         int addedPlayerTainted = 0,
-        int addedCrimsonMantleSelfDamage = 0)
+        int addedCrimsonMantleSelfDamage = 0,
+        int playerHp = -1,
+        int playerMaxHp = -1,
+        bool combatAlreadyEndedDirectly = false)
     {
         int platingBonus = Math.Max(0, playerPowers.Plating + addedPlating);
         int frostBonus = Math.Max(0, playerPowers.FrostOrbBlock);
@@ -138,6 +141,20 @@ public static class CombatDamageCalculator
 
         var fullBlockedEnemies = new HashSet<int>();
         var unblockedHitsByEnemy = new Dictionary<int, int>();
+
+        // 0.5 RegenPower.BeforeSideTurnEndEarly: heals Amount (capped by MaxHp) at player turn end BEFORE enemy attacks
+        // if combat hasn't already ended directly.
+        static bool IsMinionSnapshot(EnemyCombatSnapshot e) =>
+            e.IsMinion || e.SafePowers.Any(p => p.Id.Contains("MINION", StringComparison.OrdinalIgnoreCase));
+        bool anyNonMinion = enemies.Any(e => !IsMinionSnapshot(e));
+        bool allNonMinionsDirectlyDead = enemies.Count == 0 || (anyNonMinion
+            ? enemies.Where(e => !IsMinionSnapshot(e)).All(e => e.Hp <= 0)
+            : enemies.All(e => e.Hp <= 0));
+        if (playerPowers.Regen > 0 && playerHp >= 0 && playerMaxHp > 0 && !combatAlreadyEndedDirectly && !allNonMinionsDirectlyDead)
+        {
+            int regenHeal = Math.Min(playerPowers.Regen, Math.Max(0, playerMaxHp - playerHp));
+            hpLost -= regenHeal;
+        }
 
         // 1. DisintegrationPower triggers at player turn end (unpowered, blockable, after Plating/Frost; Osty does NOT absorb).
         int disintegration = Math.Max(0, playerPowers.Disintegration);
@@ -200,11 +217,27 @@ public static class CombatDamageCalculator
         }
 
         // 3. Surviving, non-stunned enemies' attacks (sequential per enemy & per hit).
+        bool allNonMinionsDeadBeforeAttack = anyNonMinion && enemies
+            .Where(e => !IsMinionSnapshot(e))
+            .All(e =>
+            {
+                if (EnemyTacticsClassifier.Classify(e).Has(EnemyTraitFlags.MultiPhaseAdaptable))
+                    return false;
+                if (e.Hp <= 0 || (deadEnemyIndices != null && deadEnemyIndices.Contains(e.Index)))
+                    return true;
+                int effP = enemyPoisonOverrides != null && enemyPoisonOverrides.TryGetValue(e.Index, out int ep) ? ep : e.Poison;
+                bool eInt = e.SafePowers.Any(p => EnemyTacticsClassifier.NormalizePowerId(p.Id) == "INTANGIBLE");
+                return IsDeadBeforeAttack(e.Hp, effP, playerPowers.Accelerant, eInt);
+            });
         int totalEnemyRaw = 0;
         int unblockedAttackDamage = 0;
         foreach (EnemyCombatSnapshot enemy in enemies)
         {
             if (enemy.Hp <= 0 || (deadEnemyIndices != null && deadEnemyIndices.Contains(enemy.Index)))
+            {
+                continue;
+            }
+            if (allNonMinionsDeadBeforeAttack && IsMinionSnapshot(enemy))
             {
                 continue;
             }

@@ -103,7 +103,8 @@ public sealed record PlayerDefensePowers(
     int DrawNextTurn = 0,
     int DoubleDamageTurns = 0,
     int TempDexterity = 0,
-    int PriorAttacksThisTurn = 0);
+    int PriorAttacksThisTurn = 0,
+    int Regen = 0);
 
 public sealed record AttackHitGroup(int SingleDamage, int Repeats)
 {

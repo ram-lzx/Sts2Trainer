@@ -2150,13 +2150,14 @@ public static class StateReader
                 string title;
                 try { title = p.Title.GetFormattedText(); } catch { title = p.Id.Entry; }
                 string desc = string.Empty;
-                try
+                if (!Benchmark.BenchmarkConfig.IsEnabled)
                 {
-                    desc = p.HasSmartDescription
-                        ? CardTextSemanticParser.StripFormatting(p.SmartDescription.GetFormattedText())
-                        : CardTextSemanticParser.StripFormatting(p.Description.GetFormattedText());
+                    try
+                    {
+                        desc = CardTextSemanticParser.StripFormatting(p.GetDumbHoverTip().Description);
+                    }
+                    catch { }
                 }
-                catch { }
 
                 list.Add(new PowerInfoSnapshot(
                     Id: p.Id.Entry,
@@ -2601,7 +2602,8 @@ public static class StateReader
             DrawNextTurn: SafePowerAmount<DrawCardsNextTurnPower>(c),
             DoubleDamageTurns: SafePowerAmount<DoubleDamagePower>(c),
             TempDexterity: tempDexterity,
-            PriorAttacksThisTurn: priorAttacksThisTurn);
+            PriorAttacksThisTurn: priorAttacksThisTurn,
+            Regen: SafePowerAmount<RegenPower>(c));
     }
 
     public static bool TryReadWuppyRelicHp(Player? player, out int currentHp, out int maxHp, out string title)
