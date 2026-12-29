@@ -5757,4 +5757,199 @@ public class CoreTests
         Assert.Equal(0, model!.ComputeDraftCardDeltaScore(silentState, card));
         Assert.NotEqual(0, model.ComputeDraftCardDeltaScore(ironcladState, card));
     }
+
+    [Fact]
+    public void OverworldValueModel_SilentSchema_MatchesPythonSynergyFeatures()
+    {
+        // Build a silent_v1 JSON artifact with 13 macro + 8 silent_v1 synergy + 2 cards + 1 relic + 1 regime = 25 dims.
+        var featNames = new[]
+        {
+            "macro:act_norm", "macro:floor_norm", "macro:hp_ratio", "macro:max_hp_norm",
+            "macro:gold_norm", "macro:deck_size", "macro:upgraded_count", "macro:upgrade_ratio",
+            "macro:basic_strikes", "macro:basic_defends", "macro:curses", "macro:relic_count", "macro:max_energy",
+            "syn:shiv_scaler", "syn:poison_amp", "syn:discard_sly", "syn:weak_vuln_payoff",
+            "syn:highhp_healrelic", "syn:late_thin", "syn:energy_draw_engine", "syn:dex_defense",
+            "card:ACCURACY", "card:ACCELERANT", "relic:TOUGH_BANDAGES", "regime:explore_v45"
+        };
+        var runCounts = Enumerable.Repeat(40, featNames.Length).ToArray();
+        var mean = new float[21];
+        mean[3] = 0.1f; // base_max_hp norm offset
+        mean[5] = 12.0f;
+        var std = Enumerable.Repeat(1.0f, 21).ToArray();
+        std[5] = 4.0f;
+        var weights = new float[featNames.Length];
+        weights[3] = 0.25f;  // max_hp_norm (uses base_max_hp = 70)
+        weights[13] = 0.15f; // syn:shiv_scaler
+        weights[14] = 0.12f; // syn:poison_amp
+        weights[15] = 0.18f; // syn:discard_sly
+        weights[16] = 0.08f; // syn:weak_vuln_payoff
+        weights[17] = 0.10f; // syn:highhp_healrelic
+        weights[18] = 0.05f; // syn:late_thin
+        weights[19] = 0.09f; // syn:energy_draw_engine
+        weights[20] = 0.06f; // syn:dex_defense
+        weights[21] = 0.30f; // card:ACCURACY
+        weights[22] = 0.20f; // card:ACCELERANT
+        weights[23] = 0.40f; // relic:TOUGH_BANDAGES
+        weights[24] = -0.10f; // regime:explore_v45
+
+        string json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            version = "overworld_value_v1_step",
+            character = "SILENT",
+            synergy_schema = "silent_v1",
+            base_max_hp = 70,
+            ascension = 10,
+            num_runs = 60,
+            num_steps = 800,
+            macro_count = 13,
+            synergy_count = 8,
+            scaled_count = 21,
+            latest_regime = "explore_v45",
+            blend_lr_weight = 1.0,
+            synergy_sets = new
+            {
+                curse_ids = new[] { "ASCENDERS_BANE" },
+                heal_relics = new[] { "MEAT_ON_THE_BONE" },
+                shiv_generators = new[] { "BLADE_DANCE", "CLOAK_AND_DAGGER", "NINJA_SCROLL" },
+                shiv_scalers = new[] { "ACCURACY", "PHANTOM_BLADES", "SHURIKEN" },
+                poison_sources = new[] { "DEADLY_POISON", "NOXIOUS_FUMES", "TWISTED_FUNNEL" },
+                poison_amplifiers = new[] { "ACCELERANT", "OUTBREAK", "SNECKO_SKULL" },
+                discard_enablers = new[] { "SURVIVOR", "ACROBATICS", "CALCULATED_GAMBLE" },
+                discard_payoffs = new[] { "TACTICIAN", "REFLEX", "TOUGH_BANDAGES" },
+                weak_vuln_sources = new[] { "NEUTRALIZE", "LEG_SWEEP", "PAPER_KRANE" },
+                payoff_attacks = new[] { "PREDATOR", "DASH", "FINISHER" },
+                draw_and_highcost_cards = new[] { "ACROBATICS", "PREDATOR", "LEG_SWEEP" },
+                dex_sources = new[] { "FOOTWORK", "KUNAI" },
+                block_skills = new[] { "DEFEND_SILENT", "LEG_SWEEP", "BACKFLIP" }
+            },
+            feature_names = featNames,
+            feature_run_counts = runCounts,
+            scaler_mean = mean,
+            scaler_std = std,
+            linear_weights = weights,
+            linear_bias = -0.25f
+        });
+
+        var model = OverworldValueModel.LoadFromJson(json, "silent_test.json");
+        Assert.NotNull(model);
+        Assert.Equal("silent_v1", model!.Artifact.SynergySchema);
+        Assert.Equal(70.0f, model.Artifact.BaseMaxHp);
+
+        CardSnapshot Mk(string id, bool up = false) => new(id, id, CardCategory.Skill, 1, false, 0, up);
+        var deck = new List<CardSnapshot>
+        {
+            Mk("STRIKE_SILENT"), Mk("DEFEND_SILENT"), Mk("NEUTRALIZE", up: true),
+            Mk("SURVIVOR"), Mk("ASCENDERS_BANE"),
+            Mk("BLADE_DANCE"), Mk("CLOAK_AND_DAGGER"),
+            Mk("DEADLY_POISON"), Mk("NOXIOUS_FUMES"),
+            Mk("ACROBATICS"), Mk("REFLEX"),
+            Mk("LEG_SWEEP"), Mk("PREDATOR"), Mk("FOOTWORK")
+        };
+        var relics = new[] { "RING_OF_THE_SNAKE", "MEAT_ON_THE_BONE", "SHURIKEN", "SNECKO_SKULL", "PAPER_KRANE" };
+        var silentState = new OverworldFeatureState(
+            ActIndex: 1, Floor: 25, PlayerHp: 56, PlayerMaxHp: 85, Gold: 120, MaxEnergy: 4,
+            Deck: deck, RelicIds: relics, CharacterId: "SILENT");
+
+        double maxHpNorm = (85.0 - 70.0) / 30.0; // 0.5 (NOT Ironclad's 5/30)
+        double floorNorm = 25.0 / 50.0;          // 0.5
+        double hpRatio = 56.0 / 85.0;
+        double dlen = deck.Count;                // 14
+        double f13 = Math.Min(2, 6) * Math.Min(1, 4); // shiv_gen=2 * shiv_scl(SHURIKEN)=1 -> 2
+        double f14 = Math.Min(2, 6) * Math.Min(1, 4); // poi_src=2 * poi_amp(SNECKO_SKULL)=1 -> 2
+        double f15 = Math.Min(2, 6) * Math.Min(1, 4); // disc_enab=2 * disc_pay(REFLEX)=1 -> 2
+        double f16 = Math.Min(3, 5) * Math.Min(1, 6); // wv_src(NEUT,LEG,KRANE)=3 * pay_atk(PRED)=1 -> 3
+        double f17 = hpRatio * 1.0;                   // heal_relics(MEAT_ON_THE_BONE)=1
+        double f18 = floorNorm * (15.0 / Math.Max(10.0, dlen));
+        double f19 = Math.Max(0.0, 4.0 - 3.0) * Math.Min(3, 6); // draw_hc(ACRO,LEG,PRED)=3
+        double f20 = Math.Min(1, 4) * Math.Min(2, 8); // dex_src(FOOTWORK)=1 * blk_skills(DEFEND,LEG)=2 -> 2
+
+        double expectedLogit = -0.25
+            + ((maxHpNorm - mean[3]) / std[3]) * weights[3]
+            + f13 * weights[13] + f14 * weights[14] + f15 * weights[15] + f16 * weights[16]
+            + f17 * weights[17] + f18 * weights[18] + f19 * weights[19] + f20 * weights[20]
+            + weights[24];
+        double expectedProb = 1.0 / (1.0 + Math.Exp(-expectedLogit));
+
+        double actualProb = model.PredictWinProb(silentState);
+        Assert.True(Math.Abs(actualProb - expectedProb) < 1e-5, $"Expected {expectedProb:F7}, got {actualProb:F7}");
+
+        Assert.True(model.ComputeDraftCardDeltaScore(silentState, Mk("ACCURACY")) > 0);
+        Assert.True(model.ComputeDraftCardDeltaScore(silentState, Mk("ACCELERANT")) > 0);
+        Assert.True(model.ComputeRelicDeltaScore(silentState, "TOUGH_BANDAGES") > 0);
+
+        var ironcladState = silentState with { CharacterId = "IRONCLAD" };
+        Assert.Equal(0, model.ComputeDraftCardDeltaScore(ironcladState, Mk("ACCURACY")));
+        Assert.Equal(0, model.ComputeRelicDeltaScore(ironcladState, "TOUGH_BANDAGES"));
+    }
+
+    [Fact]
+    public void OverworldValueModel_IroncladSchema_BackwardCompatibleAndRejectsSilent()
+    {
+        var featNames = new[]
+        {
+            "macro:act_norm", "macro:floor_norm", "macro:hp_ratio", "macro:max_hp_norm",
+            "macro:gold_norm", "macro:deck_size", "macro:upgraded_count", "macro:upgrade_ratio",
+            "macro:basic_strikes", "macro:basic_defends", "macro:curses", "macro:relic_count", "macro:max_energy",
+            "syn:exhaust_fnp", "syn:exhaust_de", "syn:selfhp_rupture", "syn:multihit_str",
+            "syn:highhp_healrelic", "syn:late_thin", "syn:energy_highcost", "syn:vuln_attacks",
+            "card:BURNING_PACT", "regime:sl_v44"
+        };
+        var runCounts = Enumerable.Repeat(80, featNames.Length).ToArray();
+        var mean = new float[21];
+        var std = Enumerable.Repeat(1.0f, 21).ToArray();
+        var weights = new float[featNames.Length];
+        weights[3] = 0.50f;  // max_hp_norm using base_max_hp = 80
+        weights[13] = 0.40f; // syn:exhaust_fnp
+        weights[21] = 0.25f; // card:BURNING_PACT
+
+        string legacyJson = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            version = "overworld_value_v1_step",
+            character = "IRONCLAD",
+            ascension = 10,
+            num_runs = 200,
+            num_steps = 4000,
+            macro_count = 13,
+            synergy_count = 8,
+            scaled_count = 21,
+            latest_regime = "sl_v44",
+            blend_lr_weight = 1.0,
+            synergy_sets = new
+            {
+                curse_ids = new[] { "ASCENDERS_BANE" },
+                exhaust_enablers = new[] { "BURNING_PACT", "TRUE_GRIT" },
+                self_hp_cards = new[] { "OFFERING" },
+                multihit_cards = new[] { "TWIN_STRIKE" },
+                str_sources = new[] { "INFLAME" },
+                heal_relics = new[] { "BURNING_BLOOD" },
+                high_cost_cards = new[] { "BLUDGEON" },
+                vuln_cards = new[] { "BASH" },
+                real_attacks = new[] { "BASH" }
+            },
+            feature_names = featNames,
+            feature_run_counts = runCounts,
+            scaler_mean = mean,
+            scaler_std = std,
+            linear_weights = weights,
+            linear_bias = 0.0f
+        });
+
+        var model = OverworldValueModel.LoadFromJson(legacyJson, "legacy_ironclad.json");
+        Assert.NotNull(model);
+        Assert.Equal("ironclad_v1", model!.Artifact.SynergySchema);
+        Assert.Equal(80.0f, model.Artifact.BaseMaxHp);
+
+        CardSnapshot Mk(string id) => new(id, id, CardCategory.Skill, 1, false, 0, false);
+        var state = new OverworldFeatureState(
+            ActIndex: 0, Floor: 10, PlayerHp: 80, PlayerMaxHp: 110, Gold: 100, MaxEnergy: 3,
+            Deck: new[] { Mk("FEEL_NO_PAIN"), Mk("TRUE_GRIT") },
+            RelicIds: new[] { "BURNING_BLOOD" },
+            CharacterId: "IRONCLAD");
+
+        double expectedLogit = ((110.0 - 80.0) / 30.0) * 0.50 + 1.0 * 0.40;
+        double expectedProb = 1.0 / (1.0 + Math.Exp(-expectedLogit));
+        Assert.True(Math.Abs(model.PredictWinProb(state) - expectedProb) < 1e-5);
+        Assert.True(model.ComputeDraftCardDeltaScore(state, Mk("BURNING_PACT")) > 0);
+        Assert.Equal(0, model.ComputeDraftCardDeltaScore(state with { CharacterId = "SILENT" }, Mk("BURNING_PACT")));
+    }
 }

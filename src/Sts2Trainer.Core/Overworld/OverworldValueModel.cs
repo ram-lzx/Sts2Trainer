@@ -57,6 +57,12 @@ public sealed class OverworldValueArtifact
     [JsonPropertyName("character")]
     public string Character { get; set; } = "IRONCLAD";
 
+    [JsonPropertyName("synergy_schema")]
+    public string SynergySchema { get; set; } = "ironclad_v1";
+
+    [JsonPropertyName("base_max_hp")]
+    public float BaseMaxHp { get; set; } = 80.0f;
+
     [JsonPropertyName("ascension")]
     public int Ascension { get; set; } = 10;
 
@@ -156,6 +162,9 @@ public sealed class OverworldValueModel
     private readonly Dictionary<string, int> _bossIndex = new(StringComparer.Ordinal);
     private readonly int[] _runCounts;
 
+    private readonly string _synergySchema;
+    private readonly float _baseMaxHp;
+
     private readonly HashSet<string> _curseIds;
     private readonly HashSet<string> _exhaustEnablers;
     private readonly HashSet<string> _selfHpCards;
@@ -165,6 +174,19 @@ public sealed class OverworldValueModel
     private readonly HashSet<string> _highCostCards;
     private readonly HashSet<string> _vulnCards;
     private readonly HashSet<string> _realAttacks;
+
+    // Silent v1 synergy sets
+    private readonly HashSet<string> _shivGenerators;
+    private readonly HashSet<string> _shivScalers;
+    private readonly HashSet<string> _poisonSources;
+    private readonly HashSet<string> _poisonAmplifiers;
+    private readonly HashSet<string> _discardEnablers;
+    private readonly HashSet<string> _discardPayoffs;
+    private readonly HashSet<string> _weakVulnSources;
+    private readonly HashSet<string> _payoffAttacks;
+    private readonly HashSet<string> _drawAndHighCostCards;
+    private readonly HashSet<string> _dexSources;
+    private readonly HashSet<string> _blockSkills;
 
     private readonly List<CompiledMlpFold> _mlpFolds = new();
 
@@ -261,12 +283,12 @@ public sealed class OverworldValueModel
 
             if (!string.IsNullOrEmpty(asmDir))
             {
-                string champPath = Path.Combine(asmDir, "overworld_value_champion.json");
-                if (File.Exists(champPath))
+                string? benchChar = Environment.GetEnvironmentVariable("STS2TRAINER_BENCH_CHAR")?.Trim();
+                OverworldValueModel? loaded = LoadAutoModelFromDirectory(asmDir, benchChar);
+                if (loaded != null)
                 {
-                    string json = File.ReadAllText(champPath);
-                    _envModel = LoadFromJson(json, "overworld_value_champion.json");
-                    _envModelTag = _envModel != null ? "overworld_value_champion.json" : "NONE";
+                    _envModel = loaded;
+                    _envModelTag = loaded._tag;
                 }
             }
         }
@@ -275,6 +297,38 @@ public sealed class OverworldValueModel
             _envModel = null;
             _envModelTag = "NONE";
         }
+    }
+
+    public static OverworldValueModel? LoadAutoModelFromDirectory(string directory, string? characterId)
+    {
+        if (string.IsNullOrEmpty(directory)) return null;
+        string? charClean = string.IsNullOrWhiteSpace(characterId) ? null : characterId.Trim();
+
+        if (!string.IsNullOrEmpty(charClean))
+        {
+            string charFile = $"overworld_value_{charClean.ToLowerInvariant()}.json";
+            string charPath = Path.Combine(directory, charFile);
+            if (File.Exists(charPath))
+            {
+                OverworldValueModel? m = LoadFromJson(File.ReadAllText(charPath), charFile);
+                if (m != null && m.MatchesCharacter(charClean))
+                {
+                    return m;
+                }
+            }
+        }
+
+        string champPath = Path.Combine(directory, "overworld_value_champion.json");
+        if (File.Exists(champPath))
+        {
+            OverworldValueModel? m = LoadFromJson(File.ReadAllText(champPath), "overworld_value_champion.json");
+            if (m != null && m.MatchesCharacter(charClean))
+            {
+                return m;
+            }
+        }
+
+        return null;
     }
 
     public static void SetOverrideForTesting(OverworldValueModel? model, double? alphaOverride = null)
@@ -360,6 +414,11 @@ public sealed class OverworldValueModel
         }
         _latestRegimeIdx = regIdx;
 
+        _synergySchema = string.IsNullOrWhiteSpace(artifact.SynergySchema)
+            ? "ironclad_v1"
+            : artifact.SynergySchema.Trim().ToLowerInvariant();
+        _baseMaxHp = artifact.BaseMaxHp > 0.0f ? artifact.BaseMaxHp : 80.0f;
+
         _curseIds = LoadSet(artifact.SynergySets, "curse_ids");
         _exhaustEnablers = LoadSet(artifact.SynergySets, "exhaust_enablers");
         _selfHpCards = LoadSet(artifact.SynergySets, "self_hp_cards");
@@ -369,6 +428,18 @@ public sealed class OverworldValueModel
         _highCostCards = LoadSet(artifact.SynergySets, "high_cost_cards");
         _vulnCards = LoadSet(artifact.SynergySets, "vuln_cards");
         _realAttacks = LoadSet(artifact.SynergySets, "real_attacks");
+
+        _shivGenerators = LoadSet(artifact.SynergySets, "shiv_generators");
+        _shivScalers = LoadSet(artifact.SynergySets, "shiv_scalers");
+        _poisonSources = LoadSet(artifact.SynergySets, "poison_sources");
+        _poisonAmplifiers = LoadSet(artifact.SynergySets, "poison_amplifiers");
+        _discardEnablers = LoadSet(artifact.SynergySets, "discard_enablers");
+        _discardPayoffs = LoadSet(artifact.SynergySets, "discard_payoffs");
+        _weakVulnSources = LoadSet(artifact.SynergySets, "weak_vuln_sources");
+        _payoffAttacks = LoadSet(artifact.SynergySets, "payoff_attacks");
+        _drawAndHighCostCards = LoadSet(artifact.SynergySets, "draw_and_highcost_cards");
+        _dexSources = LoadSet(artifact.SynergySets, "dex_sources");
+        _blockSkills = LoadSet(artifact.SynergySets, "block_skills");
 
         if (_blendLrWeight < 1.0 && artifact.MlpFolds != null)
         {
@@ -559,14 +630,20 @@ public sealed class OverworldValueModel
         double actNorm = state.ActIndex / 2.0;
         double floorNorm = state.Floor / 50.0;
         double hpRatio = Math.Clamp((double)state.PlayerHp / Math.Max(1.0, state.PlayerMaxHp), 0.0, 1.0);
-        double maxHpNorm = (state.PlayerMaxHp - 80.0) / 30.0;
+        double maxHpNorm = (state.PlayerMaxHp - _baseMaxHp) / 30.0;
         double goldNorm = Math.Min(Math.Max(0.0, state.Gold), 500.0) / 200.0;
         double maxE = state.MaxEnergy;
+
+        bool isSilentV1 = string.Equals(_synergySchema, "silent_v1", StringComparison.Ordinal);
 
         int upCnt = 0, strikes = 0, defends = 0, curses = 0;
         int exEnablers = 0, selfHpCards = 0, multihitCards = 0, strSources = 0;
         int highCostCards = 0, vulnCards = 0, realAttacks = 0;
         bool hasFnp = false, hasDe = false, hasRupture = false;
+
+        int shivGen = 0, shivScl = 0, poiSrc = 0, poiAmp = 0;
+        int discEnab = 0, discPay = 0, wvSrc = 0, payAtk = 0;
+        int drawHc = 0, dexSrc = 0, blkSkills = 0;
 
         for (int i = 0; i < dlen; i++)
         {
@@ -576,16 +653,33 @@ public sealed class OverworldValueModel
             if (bc.StartsWith("STRIKE_", StringComparison.Ordinal)) strikes++;
             if (bc.StartsWith("DEFEND_", StringComparison.Ordinal)) defends++;
             if (_curseIds.Contains(bc)) curses++;
-            if (_exhaustEnablers.Contains(bc)) exEnablers++;
-            if (bc == "FEEL_NO_PAIN") hasFnp = true;
-            if (bc == "DARK_EMBRACE") hasDe = true;
-            if (_selfHpCards.Contains(bc)) selfHpCards++;
-            if (bc == "RUPTURE") hasRupture = true;
-            if (_multihitCards.Contains(bc)) multihitCards++;
-            if (_strSources.Contains(bc)) strSources++;
-            if (_highCostCards.Contains(bc)) highCostCards++;
-            if (_vulnCards.Contains(bc)) vulnCards++;
-            if (_realAttacks.Contains(bc)) realAttacks++;
+            if (isSilentV1)
+            {
+                if (_shivGenerators.Contains(bc)) shivGen++;
+                if (_shivScalers.Contains(bc)) shivScl++;
+                if (_poisonSources.Contains(bc)) poiSrc++;
+                if (_poisonAmplifiers.Contains(bc)) poiAmp++;
+                if (_discardEnablers.Contains(bc)) discEnab++;
+                if (_discardPayoffs.Contains(bc)) discPay++;
+                if (_weakVulnSources.Contains(bc)) wvSrc++;
+                if (_payoffAttacks.Contains(bc)) payAtk++;
+                if (_drawAndHighCostCards.Contains(bc)) drawHc++;
+                if (_dexSources.Contains(bc)) dexSrc++;
+                if (_blockSkills.Contains(bc)) blkSkills++;
+            }
+            else
+            {
+                if (_exhaustEnablers.Contains(bc)) exEnablers++;
+                if (bc == "FEEL_NO_PAIN") hasFnp = true;
+                if (bc == "DARK_EMBRACE") hasDe = true;
+                if (_selfHpCards.Contains(bc)) selfHpCards++;
+                if (bc == "RUPTURE") hasRupture = true;
+                if (_multihitCards.Contains(bc)) multihitCards++;
+                if (_strSources.Contains(bc)) strSources++;
+                if (_highCostCards.Contains(bc)) highCostCards++;
+                if (_vulnCards.Contains(bc)) vulnCards++;
+                if (_realAttacks.Contains(bc)) realAttacks++;
+            }
             if (_cardIndex.TryGetValue(bc, out int ci))
             {
                 dst[ci] += 1.0f;
@@ -603,7 +697,21 @@ public sealed class OverworldValueModel
                 if (ru.Length == 0 || !seenRelics.Add(ru)) continue;
                 relicCount++;
                 if (_healRelics.Contains(ru)) healRelics++;
-                if (_strSources.Contains(ru)) strSources++;
+                if (isSilentV1)
+                {
+                    if (_shivGenerators.Contains(ru)) shivGen++;
+                    if (_shivScalers.Contains(ru)) shivScl++;
+                    if (_poisonSources.Contains(ru)) poiSrc++;
+                    if (_poisonAmplifiers.Contains(ru)) poiAmp++;
+                    if (_discardEnablers.Contains(ru)) discEnab++;
+                    if (_discardPayoffs.Contains(ru)) discPay++;
+                    if (_weakVulnSources.Contains(ru)) wvSrc++;
+                    if (_dexSources.Contains(ru)) dexSrc++;
+                }
+                else
+                {
+                    if (_strSources.Contains(ru)) strSources++;
+                }
                 if (_relicIndex.TryGetValue(ru, out int ri))
                 {
                     dst[ri] = 1.0f;
@@ -632,14 +740,28 @@ public sealed class OverworldValueModel
         // 8 explicit synergy cross-features (indices 13..20)
         if (_dim > 20)
         {
-            dst[13] = Math.Min(exEnablers, 6) * (hasFnp ? 1.0f : 0.0f);
-            dst[14] = Math.Min(exEnablers, 6) * (hasDe ? 1.0f : 0.0f);
-            dst[15] = Math.Min(selfHpCards, 5) * (hasRupture ? 1.0f : 0.0f);
-            dst[16] = Math.Min(multihitCards, 6) * Math.Min(strSources, 4);
-            dst[17] = (float)(hpRatio * Math.Min(healRelics, 4));
-            dst[18] = (float)(floorNorm * (15.0 / Math.Max(10.0, dlen)));
-            dst[19] = (float)(Math.Max(0.0, maxE - 3.0) * Math.Min(highCostCards, 6));
-            dst[20] = Math.Min(vulnCards, 4) * Math.Min(realAttacks, 8);
+            if (isSilentV1)
+            {
+                dst[13] = Math.Min(shivGen, 6) * Math.Min(shivScl, 4);
+                dst[14] = Math.Min(poiSrc, 6) * Math.Min(poiAmp, 4);
+                dst[15] = Math.Min(discEnab, 6) * Math.Min(discPay, 4);
+                dst[16] = Math.Min(wvSrc, 5) * Math.Min(payAtk, 6);
+                dst[17] = (float)(hpRatio * Math.Min(healRelics, 4));
+                dst[18] = (float)(floorNorm * (15.0 / Math.Max(10.0, dlen)));
+                dst[19] = (float)(Math.Max(0.0, maxE - 3.0) * Math.Min(drawHc, 6));
+                dst[20] = Math.Min(dexSrc, 4) * Math.Min(blkSkills, 8);
+            }
+            else
+            {
+                dst[13] = Math.Min(exEnablers, 6) * (hasFnp ? 1.0f : 0.0f);
+                dst[14] = Math.Min(exEnablers, 6) * (hasDe ? 1.0f : 0.0f);
+                dst[15] = Math.Min(selfHpCards, 5) * (hasRupture ? 1.0f : 0.0f);
+                dst[16] = Math.Min(multihitCards, 6) * Math.Min(strSources, 4);
+                dst[17] = (float)(hpRatio * Math.Min(healRelics, 4));
+                dst[18] = (float)(floorNorm * (15.0 / Math.Max(10.0, dlen)));
+                dst[19] = (float)(Math.Max(0.0, maxE - 3.0) * Math.Min(highCostCards, 6));
+                dst[20] = Math.Min(vulnCards, 4) * Math.Min(realAttacks, 8);
+            }
         }
 
         if (!string.IsNullOrEmpty(state.ActBossId))

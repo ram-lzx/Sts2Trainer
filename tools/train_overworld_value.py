@@ -33,15 +33,34 @@ IRONCLAD_STARTER = [
     "BASH", "ASCENDERS_BANE",
 ]
 
+SILENT_STARTER = [
+    "STRIKE_SILENT", "STRIKE_SILENT", "STRIKE_SILENT", "STRIKE_SILENT", "STRIKE_SILENT",
+    "DEFEND_SILENT", "DEFEND_SILENT", "DEFEND_SILENT", "DEFEND_SILENT", "DEFEND_SILENT",
+    "NEUTRALIZE", "SURVIVOR", "ASCENDERS_BANE",
+]
+
+COMMON_CURSE_IDS = {
+    "ASCENDERS_BANE", "DECAY", "DOUBT", "REGRET", "PAIN", "NORMALITY",
+    "ENTHRALLED", "CLUMSY", "DEBT", "FOLLY", "SHAME", "WRITHE", "PARASITE",
+    "INJURY", "SOOT",
+}
+
+COMMON_HEAL_RELICS = {
+    "BURNING_BLOOD", "BLACK_BLOOD", "MEAT_ON_THE_BONE", "BLOOD_VIAL",
+    "ETERNAL_FEATHER", "ROYAL_PILLOW", "REGAL_PILLOW", "PANTAGRAPH",
+    "MEAL_TICKET", "TOY_ORNITHOPTER", "PAELS_BLOOD", "STRAWBERRY",
+    "PEAR", "MANGO", "WAFFLE", "LEES_WAFFLE", "LOOMING_FRUIT",
+}
+
+COMMON_REMOVAL_CURSES = (
+    "DECAY", "DEBT", "DOUBT", "REGRET", "PAIN", "NORMALITY", "FOLLY", "CLUMSY", "PARASITE",
+)
+
 ACT3_BOSSES = {"QUEEN_BOSS", "TEST_SUBJECT_BOSS", "AEONGLASS_BOSS"}
 
 # Shared static ID sets exported verbatim into JSON so C# and Python compute bit-identical synergy features.
-SYNERGY_SETS: dict[str, list[str]] = {
-    "curse_ids": sorted({
-        "ASCENDERS_BANE", "DECAY", "DOUBT", "REGRET", "PAIN", "NORMALITY",
-        "ENTHRALLED", "CLUMSY", "DEBT", "FOLLY", "SHAME", "WRITHE", "PARASITE",
-        "INJURY", "SOOT",
-    }),
+IRONCLAD_SYNERGY_SETS: dict[str, list[str]] = {
+    "curse_ids": sorted(COMMON_CURSE_IDS),
     "exhaust_enablers": sorted({
         "BURNING_PACT", "TRUE_GRIT", "SECOND_WIND", "FIEND_FIRE", "STOKE",
         "OFFERING", "CORRUPTION", "HAVOC", "BRAND", "ASHWATER", "EXHUME",
@@ -62,12 +81,7 @@ SYNERGY_SETS: dict[str, list[str]] = {
         "FLEX", "LIMIT_BREAK", "MIGHTY_WINGS", "VAJRA", "SHURIKEN",
         "GIRYA", "DU_VU_DOLL", "MUTAGENIC_STRENGTH", "RED_SKULL",
     }),
-    "heal_relics": sorted({
-        "BURNING_BLOOD", "BLACK_BLOOD", "MEAT_ON_THE_BONE", "BLOOD_VIAL",
-        "ETERNAL_FEATHER", "ROYAL_PILLOW", "REGAL_PILLOW", "PANTAGRAPH",
-        "MEAL_TICKET", "TOY_ORNITHOPTER", "PAELS_BLOOD", "STRAWBERRY",
-        "PEAR", "MANGO", "WAFFLE", "LEES_WAFFLE", "LOOMING_FRUIT",
-    }),
+    "heal_relics": sorted(COMMON_HEAL_RELICS),
     "high_cost_cards": sorted({
         "BLUDGEON", "DEMON_FORM", "BARRICADE", "CORRUPTION", "FIEND_FIRE",
         "UPPERCUT", "IMPERVIOUS", "FLAME_BARRIER", "FIGHT_ME", "HOWL_FROM_BEYOND",
@@ -91,6 +105,71 @@ SYNERGY_SETS: dict[str, list[str]] = {
     }),
 }
 
+SILENT_SYNERGY_SETS: dict[str, list[str]] = {
+    "curse_ids": sorted(COMMON_CURSE_IDS),
+    "heal_relics": sorted(COMMON_HEAL_RELICS | {"PANTOGRAPH"}),
+    "shiv_generators": sorted({
+        "BLADE_DANCE", "CLOAK_AND_DAGGER", "INFINITE_BLADES", "STORM_OF_STEEL",
+        "HIDDEN_DAGGERS", "LEADING_STRIKE", "FAN_OF_KNIVES", "KNIFE_TRAP",
+        "BLADE_OF_INK", "UP_MY_SLEEVE", "NINJA_SCROLL",
+    }),
+    "shiv_scalers": sorted({
+        "ACCURACY", "PHANTOM_BLADES", "ENVENOM", "AFTERIMAGE", "FINISHER",
+        "SERPENT_FORM", "STRANGLE", "FAN_OF_KNIVES", "SHURIKEN", "KUNAI",
+        "ORNAMENTAL_FAN", "HELICAL_DART", "NUNCHAKU",
+    }),
+    "poison_sources": sorted({
+        "NOXIOUS_FUMES", "DEADLY_POISON", "BOUNCING_FLASK", "POISONED_STAB",
+        "ENVENOM", "CORROSIVE_WAVE", "HAZE", "SNAKEBITE", "OUTBREAK",
+        "BUBBLE_BUBBLE", "TWISTED_FUNNEL",
+    }),
+    "poison_amplifiers": sorted({
+        "ACCELERANT", "BUBBLE_BUBBLE", "OUTBREAK", "MIRAGE", "BURST",
+        "NIGHTMARE", "SNECKO_SKULL",
+    }),
+    "discard_enablers": sorted({
+        "ACROBATICS", "PREPARED", "CALCULATED_GAMBLE", "SURVIVOR",
+        "DAGGER_THROW", "SHADOW_STEP", "HIDDEN_DAGGERS", "STORM_OF_STEEL",
+        "TOOLS_OF_THE_TRADE", "GAMBLING_CHIP",
+    }),
+    "discard_payoffs": sorted({
+        "TACTICIAN", "REFLEX", "UNTOUCHABLE", "FLICK_FLACK", "MEMENTO_MORI",
+        "RICOCHET", "ABRASIVE", "HAND_TRICK", "MASTER_PLANNER",
+        "TOUGH_BANDAGES", "TINGSHA",
+    }),
+    "weak_vuln_sources": sorted({
+        "NEUTRALIZE", "LEG_SWEEP", "SUCKER_PUNCH", "MALAISE", "EXPOSE",
+        "TRACKING", "ASSASSINATE", "HAZE", "BLADE_OF_INK", "SUPPRESS",
+        "PAPER_KRANE", "PAPER_PHROG", "BAG_OF_MARBLES", "RED_MASK",
+    }),
+    "payoff_attacks": sorted({
+        "PREDATOR", "DASH", "FINISHER", "FLECHETTES", "PINPOINT", "POUNCE",
+        "SKEWER", "BACKSTAB", "ECHOING_SLASH", "GRAND_FINALE", "MURDER",
+        "PRECISE_CUT", "THE_HUNT", "STRANGLE", "DAGGER_SPRAY", "MEMENTO_MORI",
+        "ASSASSINATE",
+    }),
+    "draw_and_highcost_cards": sorted({
+        "ACROBATICS", "BACKFLIP", "EXPERTISE", "CALCULATED_GAMBLE", "PREDATOR",
+        "ADRENALINE", "TOOLS_OF_THE_TRADE", "WELL_LAID_PLANS", "WRAITH_FORM",
+        "SERPENT_FORM", "NIGHTMARE", "BULLET_TIME", "OUTBREAK", "LEG_SWEEP",
+        "BOUNCING_FLASK", "DASH", "FAN_OF_KNIVES", "HAZE", "MALAISE", "SKEWER",
+        "ENVENOM", "SNAKEBITE", "KNIFE_TRAP", "POUNCE", "PINPOINT", "MURDER",
+        "SPEEDSTER", "UP_MY_SLEEVE",
+    }),
+    "dex_sources": sorted({
+        "FOOTWORK", "ABRASIVE", "ANTICIPATE", "AFTERIMAGE", "SHADOWMELD",
+        "WRAITH_FORM", "HELICAL_DART", "KUNAI", "ODDLY_SMOOTH_STONE",
+        "ORNAMENTAL_FAN",
+    }),
+    "block_skills": sorted({
+        "DEFLECT", "BACKFLIP", "LEG_SWEEP", "BLUR", "DODGE_AND_ROLL",
+        "CLOAK_AND_DAGGER", "SURVIVOR", "ESCAPE_PLAN", "HAND_TRICK", "MIRAGE",
+        "PIERCING_WAIL", "UNTOUCHABLE", "SHADOWMELD", "DASH", "DEFEND_SILENT",
+    }),
+}
+
+# Preserve module-level aliases for any external importers targeting Ironclad v1
+SYNERGY_SETS = IRONCLAD_SYNERGY_SETS
 SYNERGY_SETS_FS = {k: frozenset(v) for k, v in SYNERGY_SETS.items()}
 
 MACRO_NAMES = [
@@ -109,7 +188,7 @@ MACRO_NAMES = [
     "macro:max_energy",
 ]
 
-SYNERGY_NAMES = [
+IRONCLAD_SYNERGY_NAMES = [
     "syn:exhaust_fnp",
     "syn:exhaust_de",
     "syn:selfhp_rupture",
@@ -119,6 +198,40 @@ SYNERGY_NAMES = [
     "syn:energy_highcost",
     "syn:vuln_attacks",
 ]
+
+SILENT_SYNERGY_NAMES = [
+    "syn:shiv_scaler",
+    "syn:poison_amp",
+    "syn:discard_sly",
+    "syn:weak_vuln_payoff",
+    "syn:highhp_healrelic",
+    "syn:late_thin",
+    "syn:energy_draw_engine",
+    "syn:dex_defense",
+]
+
+SYNERGY_NAMES = IRONCLAD_SYNERGY_NAMES
+
+CHARACTER_CONFIGS: dict[str, dict[str, Any]] = {
+    "IRONCLAD": {
+        "starter_deck": IRONCLAD_STARTER,
+        "starter_relics": {"BURNING_BLOOD"},
+        "base_max_hp": 80,
+        "removal_fallback": COMMON_REMOVAL_CURSES + ("STRIKE_IRONCLAD", "DEFEND_IRONCLAD"),
+        "synergy_schema": "ironclad_v1",
+        "synergy_names": IRONCLAD_SYNERGY_NAMES,
+        "synergy_sets": IRONCLAD_SYNERGY_SETS,
+    },
+    "SILENT": {
+        "starter_deck": SILENT_STARTER,
+        "starter_relics": {"RING_OF_THE_SNAKE"},
+        "base_max_hp": 70,
+        "removal_fallback": COMMON_REMOVAL_CURSES + ("STRIKE_SILENT", "DEFEND_SILENT"),
+        "synergy_schema": "silent_v1",
+        "synergy_names": SILENT_SYNERGY_NAMES,
+        "synergy_sets": SILENT_SYNERGY_SETS,
+    },
+}
 
 CURATED_CN: dict[str, str] = {
     "STRIKE_IRONCLAD": "打击", "DEFEND_IRONCLAD": "防御", "BASH": "痛击", "ASCENDERS_BANE": "进阶之灾",
@@ -176,6 +289,36 @@ CURATED_CN: dict[str, str] = {
     "GRAPPLE": "擒拿", "DOMINATE": "主宰", "UNRELENTING": "不屈", "TREMOR": "震颤",
     "BELLOWS": "风箱", "LETTER_OPENER": "开信刀", "MERCURY_HOURGLASS": "水银沙漏",
     "CENTENNIAL_PUZZLE": "百年积木", "ART_OF_WAR": "战争艺术", "BURNING_BLOOD": "燃烧之血",
+    # Silent (静默猎手) cards & relics (verified against sts2.dll & 20261229_210335_silent_a10 logs)
+    "STRIKE_SILENT": "打击", "DEFEND_SILENT": "防御",
+    "RING_OF_THE_SNAKE": "蛇之戒指", "TOUGH_BANDAGES": "结实绷带", "TINGSHA": "铜钹",
+    "SNECKO_SKULL": "异蛇头骨", "TWISTED_FUNNEL": "扭曲漏斗", "HELICAL_DART": "螺旋飞镖",
+    "NINJA_SCROLL": "忍者卷轴", "PAPER_KRANE": "纸鹤",
+    "ABRASIVE": "磨蚀", "ACCELERANT": "触媒", "ACCURACY": "精准", "ACROBATICS": "杂技",
+    "ADRENALINE": "肾上腺素", "AFTERIMAGE": "余像", "ANTICIPATE": "预判", "ASSASSINATE": "刺杀",
+    "BACKFLIP": "后空翻", "BACKSTAB": "背刺", "BLADE_DANCE": "刀刃之舞", "BLADE_OF_INK": "墨之刃",
+    "BLUR": "残影", "BOUNCING_FLASK": "弹跳药瓶", "BUBBLE_BUBBLE": "咕嘟冒泡",
+    "BULLET_TIME": "子弹时间", "BURST": "爆发", "CALCULATED_GAMBLE": "计算下注",
+    "CLOAK_AND_DAGGER": "斗篷与匕首", "CORROSIVE_WAVE": "腐蚀波", "DAGGER_SPRAY": "匕首雨",
+    "DAGGER_THROW": "投掷匕首", "DASH": "冲刺", "DEADLY_POISON": "致命毒药", "DEFLECT": "偏折",
+    "DODGE_AND_ROLL": "闪躲翻滚", "ECHOING_SLASH": "回响斩击", "ENVENOM": "涂毒",
+    "ESCAPE_PLAN": "逃脱计划", "EXPERTISE": "独门技术", "EXPOSE": "暴露", "FAN_OF_KNIVES": "刀扇",
+    "FINISHER": "终结技", "FLECHETTES": "飞镖", "FLICK_FLACK": "翻越撑击", "FOOTWORK": "灵动步法",
+    "GRAND_FINALE": "华丽收场", "HAND_TRICK": "手上技法", "HAZE": "迷雾",
+    "HIDDEN_DAGGERS": "隐秘匕首", "INFINITE_BLADES": "无尽刀刃", "KNIFE_TRAP": "刀刃陷阱",
+    "LEADING_STRIKE": "先制打击", "LEG_SWEEP": "扫腿", "MALAISE": "萎靡",
+    "MASTER_PLANNER": "谋划专家", "MEMENTO_MORI": "铭记死亡", "MIRAGE": "蜃景",
+    "MURDER": "谋杀", "NEUTRALIZE": "中和", "NIGHTMARE": "夜魇", "NOXIOUS_FUMES": "毒雾",
+    "OUTBREAK": "毒性爆发", "PHANTOM_BLADES": "幻影之刃", "PIERCING_WAIL": "尖啸",
+    "PINPOINT": "精密瞄准", "POISONED_STAB": "带毒刺击", "POUNCE": "猛扑",
+    "PRECISE_CUT": "精确切击", "PREDATOR": "猎杀者", "PREPARED": "早有准备",
+    "REFLEX": "本能反应", "RICOCHET": "连续反弹", "SERPENT_FORM": "群蛇形态",
+    "SHADOWMELD": "融入暗影", "SHADOW_STEP": "暗影步", "SIDESTEP": "侧步", "SKEWER": "串刺",
+    "SLICE": "切割", "SNAKEBITE": "蛇咬", "SPEEDSTER": "速行者", "STORM_OF_STEEL": "钢铁风暴",
+    "STRANGLE": "紧勒", "SUCKER_PUNCH": "突然一拳", "SUPPRESS": "压制", "SURVIVOR": "生存者",
+    "TACTICIAN": "战术大师", "THE_HUNT": "狩猎", "TOOLS_OF_THE_TRADE": "必备工具",
+    "TRACKING": "跟踪", "UNTOUCHABLE": "触不可及", "UP_MY_SLEEVE": "袖里乾坤",
+    "WELL_LAID_PLANS": "计划妥当", "WRAITH_FORM": "幽魂形态",
 }
 
 REGIME_RECENCY_WEIGHT: dict[str, float] = {
@@ -280,20 +423,18 @@ def replay_run_steps(
     regime = classify_regime(batch_dir.name)
     uid = f"{batch_dir.name}::{seed}"
 
-    # Initial live state
+    # Initial live state driven by CHARACTER_CONFIGS
+    char_cfg = CHARACTER_CONFIGS.get(character, CHARACTER_CONFIGS["IRONCLAD"])
     act_index = 0  # 0-based (matches C# RunState.CurrentActIndex!)
     floor = 0
-    hp = 80
-    max_hp = 80
+    hp = int(char_cfg["base_max_hp"])
+    max_hp = int(char_cfg["base_max_hp"])
     gold = 99
     max_energy = 3
     act_boss_id = ""
-    if character == "IRONCLAD":
-        deck = list(IRONCLAD_STARTER)
-        relics = {"BURNING_BLOOD"}
-    else:
-        deck = []
-        relics = set()
+    deck = list(char_cfg["starter_deck"])
+    relics = set(char_cfg["starter_relics"])
+    removal_fallback = char_cfg["removal_fallback"]
 
     cn_names: dict[str, str] = {}
     steps: list[dict[str, Any]] = []
@@ -419,7 +560,7 @@ def replay_run_steps(
                 elif ikind == "Relic" and iid:
                     relics.add(iid)
                 elif ikind == "CardRemoval":
-                    for rem_id in ("ASCENDERS_BANE", "DECAY", "STRIKE_IRONCLAD", "DEFEND_IRONCLAD"):
+                    for rem_id in removal_fallback:
                         if _remove_one_card(deck, rem_id):
                             break
         elif k == "choose_relic":
@@ -544,7 +685,14 @@ def build_step_features(
     steps: list[dict[str, Any]],
     min_card_freq: int,
     min_relic_freq: int,
+    char_cfg: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], list[int], dict[str, Any]]:
+    cfg = char_cfg or CHARACTER_CONFIGS["IRONCLAD"]
+    synergy_schema = str(cfg["synergy_schema"])
+    synergy_names = list(cfg["synergy_names"])
+    synergy_sets_fs = {k: frozenset(v) for k, v in cfg["synergy_sets"].items()}
+    base_max_hp = float(cfg["base_max_hp"])
+
     card_runs: dict[str, set[str]] = collections.defaultdict(set)
     relic_runs: dict[str, set[str]] = collections.defaultdict(set)
     boss_runs: dict[str, set[str]] = collections.defaultdict(set)
@@ -563,7 +711,7 @@ def build_step_features(
     relic_vocab = sorted(r for r, s in relic_runs.items() if len(s) >= min_relic_freq)
     boss_vocab = sorted(b for b, s in boss_runs.items() if len(s) >= 10)
 
-    scaled_names = MACRO_NAMES + SYNERGY_NAMES
+    scaled_names = MACRO_NAMES + synergy_names
     feature_names = (
         scaled_names
         + [f"card:{c}" for c in card_vocab]
@@ -579,7 +727,7 @@ def build_step_features(
     run_uids = np.array([st["run_uid"] for st in steps], dtype=object)
 
     macro_n = len(MACRO_NAMES)
-    syn_n = len(SYNERGY_NAMES)
+    syn_n = len(synergy_names)
     scaled_n = macro_n + syn_n
 
     card_idx = {c: i + scaled_n for i, c in enumerate(card_vocab)}
@@ -590,15 +738,30 @@ def build_step_features(
     reg_off = boss_off + len(boss_vocab)
     reg_idx = {reg: i + reg_off for i, reg in enumerate(regimes)}
 
-    curse_set = SYNERGY_SETS_FS["curse_ids"]
-    ex_set = SYNERGY_SETS_FS["exhaust_enablers"]
-    selfhp_set = SYNERGY_SETS_FS["self_hp_cards"]
-    mh_set = SYNERGY_SETS_FS["multihit_cards"]
-    str_set = SYNERGY_SETS_FS["str_sources"]
-    heal_set = SYNERGY_SETS_FS["heal_relics"]
-    hc_set = SYNERGY_SETS_FS["high_cost_cards"]
-    vuln_set = SYNERGY_SETS_FS["vuln_cards"]
-    ratk_set = SYNERGY_SETS_FS["real_attacks"]
+    curse_set = synergy_sets_fs["curse_ids"]
+    heal_set = synergy_sets_fs["heal_relics"]
+
+    # Ironclad v1 sets
+    ex_set = synergy_sets_fs.get("exhaust_enablers", frozenset())
+    selfhp_set = synergy_sets_fs.get("self_hp_cards", frozenset())
+    mh_set = synergy_sets_fs.get("multihit_cards", frozenset())
+    str_set = synergy_sets_fs.get("str_sources", frozenset())
+    hc_set = synergy_sets_fs.get("high_cost_cards", frozenset())
+    vuln_set = synergy_sets_fs.get("vuln_cards", frozenset())
+    ratk_set = synergy_sets_fs.get("real_attacks", frozenset())
+
+    # Silent v1 sets
+    shiv_gen_set = synergy_sets_fs.get("shiv_generators", frozenset())
+    shiv_scl_set = synergy_sets_fs.get("shiv_scalers", frozenset())
+    poi_src_set = synergy_sets_fs.get("poison_sources", frozenset())
+    poi_amp_set = synergy_sets_fs.get("poison_amplifiers", frozenset())
+    disc_enab_set = synergy_sets_fs.get("discard_enablers", frozenset())
+    disc_pay_set = synergy_sets_fs.get("discard_payoffs", frozenset())
+    wv_src_set = synergy_sets_fs.get("weak_vuln_sources", frozenset())
+    pay_atk_set = synergy_sets_fs.get("payoff_attacks", frozenset())
+    draw_hc_set = synergy_sets_fs.get("draw_and_highcost_cards", frozenset())
+    dex_src_set = synergy_sets_fs.get("dex_sources", frozenset())
+    blk_skill_set = synergy_sets_fs.get("block_skills", frozenset())
 
     feat_run_sets: list[set[str]] = [set() for _ in range(d)]
 
@@ -610,7 +773,7 @@ def build_step_features(
         act_norm = float(st["act_index"]) / 2.0
         floor_norm = float(st["floor"]) / 50.0
         hp_ratio = min(1.0, max(0.0, float(st["hp"]) / max(1.0, float(st["max_hp"]))))
-        max_hp_norm = (float(st["max_hp"]) - 80.0) / 30.0
+        max_hp_norm = (float(st["max_hp"]) - base_max_hp) / 30.0
         gold_norm = min(max(0.0, float(st["gold"])), 500.0) / 200.0
         max_e = float(st["max_energy"])
 
@@ -629,6 +792,18 @@ def build_step_features(
         vuln_cards = 0
         real_attacks = 0
 
+        shiv_gen = 0
+        shiv_scl = 0
+        poi_src = 0
+        poi_amp = 0
+        disc_enab = 0
+        disc_pay = 0
+        wv_src = 0
+        pay_atk = 0
+        draw_hc = 0
+        dex_src = 0
+        blk_skills = 0
+
         for raw_c in deck:
             if raw_c.endswith("+"):
                 up_cnt += 1
@@ -639,37 +814,83 @@ def build_step_features(
                 defends += 1
             if bc in curse_set:
                 curses += 1
-            if bc in ex_set:
-                ex_enablers += 1
-            if bc == "FEEL_NO_PAIN":
-                has_fnp = True
-            if bc == "DARK_EMBRACE":
-                has_de = True
-            if bc in selfhp_set:
-                self_hp_cards += 1
-            if bc == "RUPTURE":
-                has_rupture = True
-            if bc in mh_set:
-                multihit_cards += 1
-            if bc in str_set:
-                str_sources += 1
-            if bc in hc_set:
-                high_cost_cards += 1
-            if bc in vuln_set:
-                vuln_cards += 1
-            if bc in ratk_set:
-                real_attacks += 1
+            if synergy_schema == "silent_v1":
+                if bc in shiv_gen_set:
+                    shiv_gen += 1
+                if bc in shiv_scl_set:
+                    shiv_scl += 1
+                if bc in poi_src_set:
+                    poi_src += 1
+                if bc in poi_amp_set:
+                    poi_amp += 1
+                if bc in disc_enab_set:
+                    disc_enab += 1
+                if bc in disc_pay_set:
+                    disc_pay += 1
+                if bc in wv_src_set:
+                    wv_src += 1
+                if bc in pay_atk_set:
+                    pay_atk += 1
+                if bc in draw_hc_set:
+                    draw_hc += 1
+                if bc in dex_src_set:
+                    dex_src += 1
+                if bc in blk_skill_set:
+                    blk_skills += 1
+            else:
+                if bc in ex_set:
+                    ex_enablers += 1
+                if bc == "FEEL_NO_PAIN":
+                    has_fnp = True
+                if bc == "DARK_EMBRACE":
+                    has_de = True
+                if bc in selfhp_set:
+                    self_hp_cards += 1
+                if bc == "RUPTURE":
+                    has_rupture = True
+                if bc in mh_set:
+                    multihit_cards += 1
+                if bc in str_set:
+                    str_sources += 1
+                if bc in hc_set:
+                    high_cost_cards += 1
+                if bc in vuln_set:
+                    vuln_cards += 1
+                if bc in ratk_set:
+                    real_attacks += 1
             ci = card_idx.get(bc)
             if ci is not None:
                 X[i, ci] += 1.0
 
         heal_relics = 0
+        seen_relics: set[str] = set()
         for rel in relics:
             ru = rel.upper()
+            if not ru or ru in seen_relics:
+                continue
+            seen_relics.add(ru)
             if ru in heal_set:
                 heal_relics += 1
-            if ru in str_set:
-                str_sources += 1
+            if synergy_schema == "silent_v1":
+                if ru in shiv_gen_set:
+                    shiv_gen += 1
+                if ru in shiv_scl_set:
+                    shiv_scl += 1
+                if ru in poi_src_set:
+                    poi_src += 1
+                if ru in poi_amp_set:
+                    poi_amp += 1
+                if ru in disc_enab_set:
+                    disc_enab += 1
+                if ru in disc_pay_set:
+                    disc_pay += 1
+                if ru in wv_src_set:
+                    wv_src += 1
+                if ru in dex_src_set:
+                    dex_src += 1
+            else:
+                if ru in str_set:
+                    str_sources += 1
             ri = rel_idx.get(ru)
             if ri is not None:
                 X[i, ri] = 1.0
@@ -686,18 +907,28 @@ def build_step_features(
         X[i, 8] = float(strikes)
         X[i, 9] = float(defends)
         X[i, 10] = float(curses)
-        X[i, 11] = float(len(relics))
+        X[i, 11] = float(len(seen_relics))
         X[i, 12] = max_e
 
         # 8 explicit synergy cross-features
-        X[i, 13] = float(min(ex_enablers, 6)) * (1.0 if has_fnp else 0.0)
-        X[i, 14] = float(min(ex_enablers, 6)) * (1.0 if has_de else 0.0)
-        X[i, 15] = float(min(self_hp_cards, 5)) * (1.0 if has_rupture else 0.0)
-        X[i, 16] = float(min(multihit_cards, 6)) * float(min(str_sources, 4))
-        X[i, 17] = hp_ratio * float(min(heal_relics, 4))
-        X[i, 18] = floor_norm * (15.0 / max(10.0, float(dlen)))
-        X[i, 19] = max(0.0, max_e - 3.0) * float(min(high_cost_cards, 6))
-        X[i, 20] = float(min(vuln_cards, 4)) * float(min(real_attacks, 8))
+        if synergy_schema == "silent_v1":
+            X[i, 13] = float(min(shiv_gen, 6)) * float(min(shiv_scl, 4))
+            X[i, 14] = float(min(poi_src, 6)) * float(min(poi_amp, 4))
+            X[i, 15] = float(min(disc_enab, 6)) * float(min(disc_pay, 4))
+            X[i, 16] = float(min(wv_src, 5)) * float(min(pay_atk, 6))
+            X[i, 17] = hp_ratio * float(min(heal_relics, 4))
+            X[i, 18] = floor_norm * (15.0 / max(10.0, float(dlen)))
+            X[i, 19] = max(0.0, max_e - 3.0) * float(min(draw_hc, 6))
+            X[i, 20] = float(min(dex_src, 4)) * float(min(blk_skills, 8))
+        else:
+            X[i, 13] = float(min(ex_enablers, 6)) * (1.0 if has_fnp else 0.0)
+            X[i, 14] = float(min(ex_enablers, 6)) * (1.0 if has_de else 0.0)
+            X[i, 15] = float(min(self_hp_cards, 5)) * (1.0 if has_rupture else 0.0)
+            X[i, 16] = float(min(multihit_cards, 6)) * float(min(str_sources, 4))
+            X[i, 17] = hp_ratio * float(min(heal_relics, 4))
+            X[i, 18] = floor_norm * (15.0 / max(10.0, float(dlen)))
+            X[i, 19] = max(0.0, max_e - 3.0) * float(min(high_cost_cards, 6))
+            X[i, 20] = float(min(vuln_cards, 4)) * float(min(real_attacks, 8))
 
         bid = st["act_boss_id"].upper()
         bi = boss_idx.get(bid)
@@ -720,6 +951,8 @@ def build_step_features(
         "synergy_count": syn_n,
         "scaled_count": scaled_n,
         "regime_offset": reg_off,
+        "synergy_schema": synergy_schema,
+        "base_max_hp": int(base_max_hp),
     }
     return X, y, run_uids, feature_names, feature_run_counts, meta
 
@@ -852,10 +1085,10 @@ def fit_residual_mlp_weighted(
     seed: int = 42,
     h1: int = 48,
     h2: int = 16,
-    wd: float = 0.08,
-    lr: float = 0.012,
-    epochs: int = 140,
-    dropout: float = 0.30,
+    wd: float = 0.35,
+    lr: float = 0.0025,
+    epochs: int = 60,
+    dropout: float = 0.45,
 ) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
     n, d = X_tr.shape
@@ -873,12 +1106,12 @@ def fit_residual_mlp_weighted(
     m = {k: np.zeros_like(v) for k, v in params.items()}
     v = {k: np.zeros_like(v) for k, v in params.items()}
 
-    best_loss = float("inf")
+    best_loss = weighted_log_loss(y_va, predict_mlp(params, X_va), w_va)
     best_params = {k: val.copy() for k, val in params.items()}
     beta1, beta2, eps = 0.9, 0.999, 1e-8
     batch_size = min(512, n)
     step_t = 0
-    patience = 22
+    patience = 12
     bad = 0
 
     for ep in range(epochs):
@@ -974,8 +1207,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train zero-leak step-level Overworld Value Model V_theta(s_t).")
     parser.add_argument("--character", default="IRONCLAD")
     parser.add_argument("--ascension", type=int, default=10)
-    parser.add_argument("--out-model", default=str(OUT_DIR / "overworld_value_v1.json"))
-    parser.add_argument("--out-report", default=str(OUT_DIR / "overworld_value_v1_report.md"))
+    parser.add_argument("--out-model", default=None)
+    parser.add_argument("--out-report", default=None)
     parser.add_argument("--min-card-freq", type=int, default=15)
     parser.add_argument("--min-relic-freq", type=int, default=12)
     parser.add_argument("--ips-clip", type=float, default=4.0)
@@ -984,13 +1217,16 @@ def main() -> None:
 
     t0 = time.time()
     character = args.character.upper()
-    out_model_path = pathlib.Path(args.out_model)
-    out_report_path = pathlib.Path(args.out_report)
+    if character not in CHARACTER_CONFIGS:
+        raise SystemExit(f"Unsupported character '{character}'. Configured: {sorted(CHARACTER_CONFIGS)}")
+    char_cfg = CHARACTER_CONFIGS[character]
+    out_model_path = pathlib.Path(args.out_model) if args.out_model else OUT_DIR / f"overworld_value_{character.lower()}.json"
+    out_report_path = pathlib.Path(args.out_report) if args.out_report else OUT_DIR / f"overworld_value_{character.lower()}_report.md"
     out_model_path.parent.mkdir(parents=True, exist_ok=True)
     out_report_path.parent.mkdir(parents=True, exist_ok=True)
 
     runs, steps, cn_map = load_all_steps(character, args.ascension, args.max_steps_per_run)
-    if len(runs) < 20 or len(steps) < 100:
+    if len(runs) < 10 or len(steps) < 50:
         raise SystemExit(f"Insufficient training data: runs={len(runs)}, steps={len(steps)}")
 
     print(f"Loaded {len(runs)} valid {character} A{args.ascension} runs -> {len(steps)} causal step snapshots across {len({r['batch'] for r in runs})} batch(es).")
@@ -1001,7 +1237,7 @@ def main() -> None:
         print(f"  regime={reg:<16} runs={len(sub):<4} win_rate={wr*100:.1f}% recency_w={REGIME_RECENCY_WEIGHT.get(reg, 1.0)}")
 
     sample_w = compute_sample_weights(runs, steps, args.ips_clip)
-    X, y, run_uids, feat_names, feat_run_counts, meta = build_step_features(steps, args.min_card_freq, args.min_relic_freq)
+    X, y, run_uids, feat_names, feat_run_counts, meta = build_step_features(steps, args.min_card_freq, args.min_relic_freq, char_cfg)
     n, d = X.shape
     macro_n = meta["macro_count"]
     syn_n = meta["synergy_count"]
@@ -1091,7 +1327,7 @@ def main() -> None:
     pm[reg_off:] = 0.05
     w_full, b_full = fit_weighted_logistic_l2(X_full_s, y, sample_w, lam=best_lam, penalty_mask=pm)
 
-    latest_mask = np.array([st["regime"] in ("explore_v45", "sl_v44", "sl_v43") for st in steps])
+    latest_mask = np.array([REGIME_RECENCY_WEIGHT.get(st["regime"], 2.0) >= 2.0 for st in steps])
 
     def summarize(name: str, preds: np.ndarray) -> dict[str, float]:
         # Run-level average AUC (aggregates step predictions within each run_uid)
@@ -1166,6 +1402,8 @@ def main() -> None:
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "character": character,
         "ascension": args.ascension,
+        "synergy_schema": meta["synergy_schema"],
+        "base_max_hp": meta["base_max_hp"],
         "num_runs": len(runs),
         "num_steps": n,
         "macro_count": macro_n,
@@ -1176,7 +1414,7 @@ def main() -> None:
         "best_lambda": best_lam,
         "blend_lr_weight": best_blend_w,
         "metrics": metrics,
-        "synergy_sets": SYNERGY_SETS,
+        "synergy_sets": char_cfg["synergy_sets"],
         "feature_names": feat_names,
         "feature_run_counts": feat_run_counts,
         "scaler_mean": [round(float(x), 6) for x in mu_full],
