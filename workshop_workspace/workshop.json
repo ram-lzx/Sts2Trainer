@@ -1,8 +1,8 @@
 {
   "title": "Sts2Trainer - 模块化战术教练 (局内牌序 / 协同抓牌 / 路线事件 / 可选辉眼与AI)",
-  "description": "Modular Slay the Spire 2 tactical coach (v4.5.0): Full Silent adaptation (Shiv/Poison/Discard/Sly physics + overworld drafting/relic/rest evaluation), enemy SlowPower exact multiplication & non-commutative card ordering, per-character decoupled ML overworld value framework (with strict cross-character isolation), A10 dual-Boss verified turn solver, live Shop UI, optional 2/3-turn Clairvoyant lookahead, and optional streaming AI.",
+  "description": "Modular Slay the Spire 2 tactical coach (v4.5.1): Bundled Ironclad 88.2% (105/119) A10 dual-Boss ML champion model (up from 74.2% via 2 rounds of zero-leak step-level self-iteration, isolated per character so Silent and others are unaffected), per-character decoupled ML loop & garbled-text fix, plus full Silent adaptation, SlowPower exact ordering, live Shop UI, optional 2/3-turn Clairvoyant lookahead, and optional streaming AI.",
   "visibility": "public",
-  "changeNote": "v4.5.0: Added full Silent adaptation (P0 physics sim for Shiv/Poison/Discard/Sly/exclusive powers & potions, plus Silent draft/relic/rest evaluation); fixed enemy SlowPower exact multiplication and non-commutative play ordering (utility/low-damage first, heavy hits last) with tactic hints; added per-character decoupled overworld ML value framework with strict cross-character guard and bounded residual fusion (silently falls back to pure rules when no model file is present).",
+  "changeNote": "v4.5.1: Bundled Ironclad champion model overworld_value_ironclad.json (A10 dual-Boss blind win rate lifted from 74.2% [89/120] to 88.2% [105/119] across 2 rounds of zero-leak step-level ML self-iteration, strictly isolated per character so Silent and other characters are unaffected); finalized per-character decoupled ML auto-iteration loop & fixed garbled text in generated reports/outputs; excluded legacy generic overworld_value_champion.json from deployment.",
   "tags": [],
   "dependencies": [],
   "contentDescriptors": []

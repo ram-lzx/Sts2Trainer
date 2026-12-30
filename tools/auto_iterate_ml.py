@@ -27,11 +27,16 @@ from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "ml_models"
-CHAMPION_PATH = MODELS_DIR / "overworld_value_champion.json"
+LEGACY_CHAMPION_PATH = MODELS_DIR / "overworld_value_champion.json"
 LIVE_MOD_DIR = pathlib.Path(r"D:\Steam\steamapps\common\Slay the Spire 2\mods\Sts2Trainer")
-HISTORY_PATH = MODELS_DIR / "iteration_history.jsonl"
-SCOREBOARD_PATH = MODELS_DIR / "iteration_scoreboard.md"
 ACT3_BOSSES = {"QUEEN_BOSS", "TEST_SUBJECT_BOSS", "AEONGLASS_BOSS"}
+
+
+def _utf8_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
 
 
 def run_cmd_capture_jsonl(cmd: list[str]) -> tuple[int, pathlib.Path | None]:
@@ -39,6 +44,7 @@ def run_cmd_capture_jsonl(cmd: list[str]) -> tuple[int, pathlib.Path | None]:
     proc = subprocess.Popen(
         cmd,
         cwd=str(ROOT),
+        env=_utf8_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -147,16 +153,16 @@ def atomic_promote(src_model: pathlib.Path, dst_champion: pathlib.Path) -> None:
     shutil.copy2(src_model, tmp_path)
     os.replace(tmp_path, dst_champion)
     if LIVE_MOD_DIR.exists():
-        live_dst = LIVE_MOD_DIR / "overworld_value_champion.json"
+        live_dst = LIVE_MOD_DIR / dst_champion.name
         live_tmp = live_dst.with_suffix(".json.tmp")
         shutil.copy2(src_model, live_tmp)
         os.replace(live_tmp, live_dst)
         print(f"[AUTO] Hot-copied champion to live mod dir: {live_dst}", flush=True)
 
 
-def write_scoreboard(history: list[dict[str, Any]]) -> None:
+def write_scoreboard(history: list[dict[str, Any]], scoreboard_path: pathlib.Path, character: str) -> None:
     lines = [
-        "# Overworld ML 自迭代记分板（Champion vs Challenger）",
+        f"# Overworld ML 自迭代记分板（{character} · Champion vs Challenger）",
         "",
         "| 轮次 | 时间 | 探索ε | 冠军胜率 | 挑战者胜率 | Δ胜率 | 配对净胜 (挑战/冠军) | F48均血 (冠→挑) | 报错率 | 结果 |",
         "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -172,7 +178,7 @@ def write_scoreboard(history: list[dict[str, Any]]) -> None:
             f"`{h['champ_f48_hp']:.1f}` → `{h['chal_f48_hp']:.1f}` | "
             f"`{h['chal_err_rate']*100:.1f}%` | {status} |"
         )
-    SCOREBOARD_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    scoreboard_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -196,26 +202,35 @@ def main() -> int:
     args = parser.parse_args()
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    char_upper = args.character.strip().upper()
+    char_slug = char_upper.lower()
+    champion_path = MODELS_DIR / f"overworld_value_{char_slug}.json"
+    history_path = MODELS_DIR / f"iteration_history_{char_slug}.jsonl"
+    scoreboard_path = MODELS_DIR / f"iteration_scoreboard_{char_slug}.md"
     run_bench_script = str(ROOT / "tools" / "run_benchmark.py")
     train_script = str(ROOT / "tools" / "train_overworld_value.py")
 
-    if args.bootstrap_champion and not CHAMPION_PATH.exists():
-        print("[AUTO] Bootstrapping initial champion from historical logs...", flush=True)
-        boot_report = MODELS_DIR / "overworld_value_champion_report.md"
+    if char_slug == "ironclad" and not champion_path.exists() and LEGACY_CHAMPION_PATH.exists():
+        shutil.copy2(LEGACY_CHAMPION_PATH, champion_path)
+        print(f"[AUTO] Seeded {champion_path.name} from legacy {LEGACY_CHAMPION_PATH.name}", flush=True)
+
+    if args.bootstrap_champion and not champion_path.exists():
+        print(f"[AUTO] Bootstrapping initial {char_upper} champion from historical logs...", flush=True)
+        boot_report = MODELS_DIR / f"overworld_value_{char_slug}_report.md"
         rc = subprocess.call([
             sys.executable, train_script,
-            "--character", args.character,
+            "--character", char_upper,
             "--ascension", str(args.ascension),
-            "--out-model", str(CHAMPION_PATH),
+            "--out-model", str(champion_path),
             "--out-report", str(boot_report),
-        ], cwd=str(ROOT))
+        ], cwd=str(ROOT), env=_utf8_env())
         if rc != 0:
             print("[AUTO] Bootstrap training failed.", file=sys.stderr)
             return rc
 
     history: list[dict[str, Any]] = []
-    if HISTORY_PATH.exists():
-        for ln in HISTORY_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+    if history_path.exists():
+        for ln in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
             if ln.strip():
                 try:
                     history.append(json.loads(ln))
@@ -226,16 +241,16 @@ def main() -> int:
     for k in range(1, args.max_iters + 1):
         ts = datetime.datetime.now().strftime("%m%d%H%M")
         eps_k = round(args.explore_eps * (args.explore_decay ** (k - 1)), 4)
-        champ_arg = str(CHAMPION_PATH) if CHAMPION_PATH.exists() else "NONE"
-        chal_path = MODELS_DIR / f"challenger_iter_{k}.json"
-        chal_report = MODELS_DIR / f"challenger_iter_{k}_report.md"
+        champ_arg = str(champion_path) if champion_path.exists() else "NONE"
+        chal_path = MODELS_DIR / f"challenger_{char_slug}_iter_{k}.json"
+        chal_report = MODELS_DIR / f"challenger_{char_slug}_iter_{k}_report.md"
 
-        print(f"\n========== ML SELF-ITERATION {k}/{args.max_iters} (champion={champ_arg}, eps={eps_k}) ==========", flush=True)
+        print(f"\n========== ML SELF-ITERATION {k}/{args.max_iters} [{char_upper}] (champion={champ_arg}, eps={eps_k}) ==========", flush=True)
 
         # Phase 1: Exploration collection
         explore_cmd = [
             sys.executable, run_bench_script,
-            "--character", args.character,
+            "--character", char_upper,
             "--ascension", str(args.ascension),
             "--workers", str(args.workers),
             "--clairvoyant",
@@ -244,7 +259,7 @@ def main() -> int:
             "--ml-alpha", str(args.ml_alpha),
             "--explore-eps", str(eps_k),
             "--explore-temp", str(args.explore_temp),
-            "--seed-prefix", f"MLXP_I{k}_{ts}_",
+            "--seed-prefix", f"MLXP_{char_upper[:2]}_I{k}_{ts}_",
             "--count", str(args.explore_runs),
         ]
         if args.game_exe:
@@ -256,21 +271,21 @@ def main() -> int:
         # Phase 2: Train challenger
         train_cmd = [
             sys.executable, train_script,
-            "--character", args.character,
+            "--character", char_upper,
             "--ascension", str(args.ascension),
             "--out-model", str(chal_path),
             "--out-report", str(chal_report),
         ]
-        rc_tr = subprocess.call(train_cmd, cwd=str(ROOT))
+        rc_tr = subprocess.call(train_cmd, cwd=str(ROOT), env=_utf8_env())
         if rc_tr != 0 or not chal_path.exists():
             print(f"[AUTO] ERROR: training challenger failed (rc={rc_tr}). Stopping.", file=sys.stderr)
             return rc_tr or 1
 
         # Phase 3: Paired blind gate (identical unseen seeds, explore_eps=0)
-        blind_seeds = [f"MLBLIND_I{k}_{ts}_{i}" for i in range(1, args.eval_runs + 1)]
+        blind_seeds = [f"MLBLIND_{char_upper[:2]}_I{k}_{ts}_{i}" for i in range(1, args.eval_runs + 1)]
         champ_eval_cmd = [
             sys.executable, run_bench_script,
-            "--character", args.character,
+            "--character", char_upper,
             "--ascension", str(args.ascension),
             "--workers", str(args.workers),
             "--clairvoyant",
@@ -282,7 +297,7 @@ def main() -> int:
         ]
         chal_eval_cmd = [
             sys.executable, run_bench_script,
-            "--character", args.character,
+            "--character", char_upper,
             "--ascension", str(args.ascension),
             "--workers", str(args.workers),
             "--clairvoyant",
@@ -299,8 +314,8 @@ def main() -> int:
         _, champ_jsonl = run_cmd_capture_jsonl(champ_eval_cmd)
         _, chal_jsonl = run_cmd_capture_jsonl(chal_eval_cmd)
 
-        champ_stat = summarize_eval_batch(champ_jsonl, args.character, args.ascension)
-        chal_stat = summarize_eval_batch(chal_jsonl, args.character, args.ascension)
+        champ_stat = summarize_eval_batch(champ_jsonl, char_upper, args.ascension)
+        chal_stat = summarize_eval_batch(chal_jsonl, char_upper, args.ascension)
         paired, chal_only, champ_only, mcnemar_net = compute_mcnemar_net(champ_stat["by_seed"], chal_stat["by_seed"])
 
         wr_gain = chal_stat["win_rate"] - champ_stat["win_rate"]
@@ -318,15 +333,16 @@ def main() -> int:
         )
 
         if promoted:
-            atomic_promote(chal_path, CHAMPION_PATH)
+            atomic_promote(chal_path, champion_path)
             consecutive_rejects = 0
-            print(f"[AUTO] PROMOTED challenger_iter_{k}.json -> overworld_value_champion.json (dWR={wr_gain*100:+.1f}%, net={mcnemar_net:+d})", flush=True)
+            print(f"[AUTO] PROMOTED {chal_path.name} -> {champion_path.name} (dWR={wr_gain*100:+.1f}%, net={mcnemar_net:+d})", flush=True)
         else:
             consecutive_rejects += 1
-            print(f"[AUTO] REJECTED challenger_iter_{k}.json (dWR={wr_gain*100:+.1f}%, net={mcnemar_net:+d}, err={chal_stat['err_rate']*100:.1f}%, consecutive={consecutive_rejects})", flush=True)
+            print(f"[AUTO] REJECTED {chal_path.name} (dWR={wr_gain*100:+.1f}%, net={mcnemar_net:+d}, err={chal_stat['err_rate']*100:.1f}%, consecutive={consecutive_rejects})", flush=True)
 
         rec = {
             "iter": k,
+            "character": char_upper,
             "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
             "champion_before": champ_arg,
             "challenger": str(chal_path),
@@ -349,9 +365,9 @@ def main() -> int:
             "promoted": promoted,
         }
         history.append(rec)
-        with HISTORY_PATH.open("a", encoding="utf-8") as fh:
+        with history_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        write_scoreboard(history)
+        write_scoreboard(history, scoreboard_path, char_upper)
 
         if consecutive_rejects >= args.max_consecutive_rejects:
             print(f"[AUTO] Early stop: reached {consecutive_rejects} consecutive rejected iterations.", flush=True)

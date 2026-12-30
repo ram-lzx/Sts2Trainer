@@ -6,9 +6,9 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>Sts2Trainer</AssemblyName>
     <RootNamespace>Sts2Trainer</RootNamespace>
-    <Version>4.5.0</Version>
-    <AssemblyVersion>4.5.0.0</AssemblyVersion>
-    <FileVersion>4.5.0.0</FileVersion>
+    <Version>4.5.1</Version>
+    <AssemblyVersion>4.5.1.0</AssemblyVersion>
+    <FileVersion>4.5.1.0</FileVersion>
     <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">D:\Steam\steamapps\common\Slay the Spire 2</Sts2GameDir>
     <Sts2DataDir>$(Sts2GameDir)\data_sts2_windows_x86_64</Sts2DataDir>
   </PropertyGroup>
@@ -37,10 +37,14 @@
     <PropertyGroup>
       <ModDeployDir>$(Sts2GameDir)\mods\Sts2Trainer</ModDeployDir>
     </PropertyGroup>
+    <ItemGroup>
+      <_PerCharMlModels Include="..\..\ml_models\overworld_value_*.json"
+                        Exclude="..\..\ml_models\*_v0.json;..\..\ml_models\*_preview.json;..\..\ml_models\overworld_value_champion.json" />
+    </ItemGroup>
     <MakeDir Directories="$(ModDeployDir)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ModDeployDir)" />
     <Copy SourceFiles="Sts2Trainer.json" DestinationFolder="$(ModDeployDir)" />
-    <Copy SourceFiles="..\..\ml_models\overworld_value_champion.json" DestinationFolder="$(ModDeployDir)" Condition="Exists('..\..\ml_models\overworld_value_champion.json')" />
-    <Message Importance="High" Text="[Sts2Trainer] Deployed $(TargetFileName) and Sts2Trainer.json to $(ModDeployDir)" />
+    <Copy SourceFiles="@(_PerCharMlModels)" DestinationFolder="$(ModDeployDir)" Condition="'@(_PerCharMlModels)' != ''" />
+    <Message Importance="High" Text="[Sts2Trainer] Deployed $(TargetFileName), Sts2Trainer.json, and @(_PerCharMlModels->'%(Filename)%(Extension)') to $(ModDeployDir)" />
   </Target>
 </Project>
